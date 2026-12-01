@@ -51,3 +51,29 @@ non-blocking seams (breaks every host that has not been taught to inject), and
 The same transport core is shared with the single-UDP-owner work; see
 `UDP_SINGLE_OWNER_DESIGN.md`. A non-owner worker never opens a socket and so
 never waits at all.
+
+## Cycle teardown on disable (phlix-anidb-051 / S-anidb-36)
+
+The provider memoizes one host-contract adapter, and the adapter needs the
+provider to serve the external-id triad. A strong backref would make the pair
+a reference cycle: its members die only when PHP's cycle collector runs —
+non-deterministic in a resident worker, and the host registry can keep the
+adapter registered across a disable. Teardown is explicit on both edges
+instead:
+
+| Edge | Ownership | Teardown |
+|------|-----------|----------|
+| provider → adapter | strong memo (`$adapter`) | dropped in `onDisable()`, so each disable→enable cycle registers a fresh adapter bound to the re-opened session |
+| adapter → provider | `\WeakReference` | resolves to null once the provider is reaped; the orphaned adapter degrades every call to `[]` and cannot resurrect or drive a dead session |
+
+The fd/flock release path was already explicit and stays destructor-independent:
+`onDisable()` → `UdpClient::close()` → transport close +
+`FileUdpCoordinator::release()` (`flock LOCK_UN` + `fclose` + handle clear).
+
+Pinned by `tests/Unit/ProviderCycleTeardownTest.php`: a contender coordinator
+takes over the owner lock immediately after `onDisable()` with every object
+still referenced (no unset, no GC — determinism, not collection); after
+disable→enable the memo holds a NEW adapter; and with the adapter referenced
+but the provider's last strong owner-reference dropped, the provider is
+reclaimed by refcount (`gc_collect_cycles()` finds zero cycles to collect)
+while the orphaned adapter answers empty.

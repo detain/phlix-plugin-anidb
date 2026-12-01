@@ -60,16 +60,36 @@ final class AnidbMetadataProviderAdapter implements MetadataProviderInterface
     public const SOURCE_NAME = 'anidb';
 
     /**
-     * The wrapped AniDB provider that owns the UDP session and lookup logic.
+     * The wrapped AniDB provider that owns the UDP session and lookup logic,
+     * held WEAK on purpose (review phlix-anidb-051): the provider memoizes
+     * this adapter, so a strong backref here would form a reference cycle
+     * whose reclamation is deferred to PHP's cycle collector — non-
+     * deterministic in a resident worker, and the host registry may hand out
+     * this adapter long after a disable. With a WeakReference the pair is
+     * acyclic: once the host drops the provider it is reaped immediately by
+     * refcount, and an orphaned adapter degrades every call to `[]` rather
+     * than resurrecting — or driving — a dead session.
+     *
+     * @var \WeakReference<AnidbMetadataProvider>
      */
-    private AnidbMetadataProvider $provider;
+    private \WeakReference $providerRef;
 
     /**
      * @param AnidbMetadataProvider $provider Live, already-enabled provider.
      */
     public function __construct(AnidbMetadataProvider $provider)
     {
-        $this->provider = $provider;
+        $this->providerRef = \WeakReference::create($provider);
+    }
+
+    /**
+     * Resolve the weak backref to a live provider, or null once it has been
+     * reaped (the adapter outliving its provider is the disable/replace
+     * window; calls in that window answer "not found").
+     */
+    private function provider(): ?AnidbMetadataProvider
+    {
+        return $this->providerRef->get();
     }
 
     /**
@@ -89,12 +109,17 @@ final class AnidbMetadataProviderAdapter implements MetadataProviderInterface
      */
     public function search(string $query, array $options = []): array
     {
-        $aid = $this->provider->resolveAidByTitle($query);
+        $provider = $this->provider();
+        if ($provider === null) {
+            return [];
+        }
+
+        $aid = $provider->resolveAidByTitle($query);
         if ($aid === null) {
             return [];
         }
 
-        $details = $this->provider->fetchAnimeMetadata($aid);
+        $details = $provider->fetchAnimeMetadata($aid);
         if ($details === []) {
             // We have an AID but could not enrich it; still return a usable stub
             // so the host can call getDetails() with the id.
@@ -137,7 +162,12 @@ final class AnidbMetadataProviderAdapter implements MetadataProviderInterface
             return [];
         }
 
-        return $this->provider->fetchAnimeMetadata($aid);
+        $provider = $this->provider();
+        if ($provider === null) {
+            return [];
+        }
+
+        return $provider->fetchAnimeMetadata($aid);
     }
 
     /**
@@ -159,7 +189,12 @@ final class AnidbMetadataProviderAdapter implements MetadataProviderInterface
             return [];
         }
 
-        $details = $this->provider->fetchAnimeMetadata($aid);
+        $provider = $this->provider();
+        if ($provider === null) {
+            return [];
+        }
+
+        $details = $provider->fetchAnimeMetadata($aid);
         $poster = $details['poster_url'] ?? null;
         if (!is_string($poster) || $poster === '') {
             return [];

@@ -184,6 +184,10 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
      * {@see registerWithMetadataManager()} path and the
      * {@see MetadataSourceInterface} triad below so a single object owns the
      * external-id ⇄ AID translation.
+     *
+     * The adapter points back here through a WeakReference (no strong ⇄
+     * cycle); {@see onDisable()} clears this memo so every enable cycle after
+     * a disable builds a fresh adapter (review phlix-anidb-051).
      */
     private ?AnidbMetadataProviderAdapter $adapter = null;
 
@@ -770,12 +774,22 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
      * stuck at true poisoned the provider — every later lookup skipped
      * open() and sent into a closed transport (review ANI-3).
      *
+     * Drops the memoized host-contract adapter as well (review
+     * phlix-anidb-051): the adapter's backref here is a WeakReference, so the
+     * pair forms no reference cycle and the provider's reclamation never
+     * waits for the cycle collector; clearing the memo guarantees the next
+     * enable registers a fresh adapter bound to the re-opened session rather
+     * than re-handing-out the object the host registry deregistered. A stale
+     * adapter kept by a slow host degrades to empty results, it cannot drive
+     * the replacement session.
+     *
      * @return void
      */
     public function onDisable(): void
     {
         $this->udpSession->close();
         $this->connected = false;
+        $this->adapter = null;
     }
 
     /**

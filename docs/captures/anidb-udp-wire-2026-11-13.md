@@ -60,3 +60,17 @@ then the "Not captured" list above stands.
   the pending verb, inside the bounded budget; red-first desync tests in
   `SocketUdpClientTest`) asserts no 231 shape. Blocked on AniDB client-name
   registration (`504 CLIENT BANNED` above); no further AUTH was attempted.
+
+## Follow-up note: shipped identity since this capture (2026-12-01)
+
+The AUTH row above recorded the then-shipped identity
+`client=phlix&clientver=1` verbatim and stands as history. Per review
+phlix-anidb-049 the identity strings no longer drift: `clientver=` and the
+title-dump `User-Agent` version are pinned in lock-step with the
+`plugin.json` version (constants `UdpClient::CLIENT_NAME` /
+`UdpClient::CLIENT_VERSION`, aliased by `TitleDumpIndexer::USER_AGENT`;
+enforced by `AnidbClientIdentitySingleSourceTest`). This changes telemetry
+truth, not the verdict: the client name remains unregistered, so AUTH on any
+current build is still expected to answer `504 CLIENT BANNED` until the owner
+registers a client with AniDB. README "Upstream status" carries the same
+disclosure where operators look.

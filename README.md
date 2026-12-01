@@ -12,6 +12,22 @@ This plugin fetches structured anime metadata from [AniDB](https://anidb.net/) u
 1. **UDP API** (`api.anidb.net:9000`) — fetch anime details, descriptions, episodes
 2. **Daily title dump** (`anime-titles.dat.gz`) — fast offline title→AID lookups without hitting the API
 
+## Upstream status — UDP live lookup is BANNED (504) pending client registration
+
+AniDB answers this plugin's `AUTH` datagram with `504 CLIENT BANNED`: the
+client identity it sends (`client=phlix`, `clientver` pinned to this plugin's
+manifest version) has never been registered with AniDB, and unregistered
+names are refused. Wire-verified 2026-11-13 — see
+[`docs/captures/anidb-udp-wire-2026-11-13.md`](docs/captures/anidb-udp-wire-2026-11-13.md).
+
+Consequences until a client registration with AniDB lands (an owner/vendor
+action, not a setting in this plugin): every **UDP API** capability below —
+live metadata, descriptions, episode detail, ratings — fails with the ban
+error and returns no data. The **daily title dump** is a plain HTTPS download
+that needs no session, is unaffected, and keeps working, so offline title→AID
+resolution still succeeds. Install and configure with exactly this
+expectation; the title dump is currently the whole working surface.
+
 ## Features
 
 - **Title dump search** — offline exact/prefix/contains match search across all AniDB anime titles (exact hits resolve in O(1) from a lowercase-title index built once per load; near-misses are ranked by length similarity — not fuzzy matching)
@@ -127,6 +143,7 @@ resident Workerman worker.
 ## AniDB Protocol Notes
 
 - **Protocol**: UDP (not HTTP) to `api.anidb.net:9000`
+- **Client registration**: the shipped `client=phlix` identity is not registered with AniDB, so `AUTH` is refused with `504 CLIENT BANNED` — live UDP lookup does not work until registration lands (see "Upstream status")
 - **Flood protection**: ≤ 0.5 packets/sec after first 5, minimum 4 seconds between packets
 - **Session**: valid 35 minutes; keep-alive with PING every ~30 minutes (the server answers a bare `PING` with `300 PONG`)
 - **Flood ban**: reusing the same local UDP port is critical to avoid IP-level bans

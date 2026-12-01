@@ -21,7 +21,7 @@
             "secret": true,
             "tier": "standard",
             "label": "AniDB UDP API Key",
-            "description": "The UDP \"API Key\" (a.k.a. API password) you set in your AniDB profile under Settings → Account → API. This is SEPARATE from your website login password.",
+            "description": "The UDP \"API Key\" (a.k.a. API password) you set in your AniDB profile under Settings → Account → API. This is SEPARATE from your website login password. UPSTREAM STATUS: UDP live lookup is currently BANNED by AniDB (AUTH answers 504 CLIENT BANNED) pending registration of this plugin's client identity — until that registration lands, API-backed lookups return no data (the offline title dump is unaffected). See README \"Upstream status\".",
             "link": "https://anidb.net/software/api",
             "link_text": "AniDB API docs"
         },

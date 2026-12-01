@@ -11,6 +11,7 @@ declare(strict_types=1);
 namespace Phlix\Anidb\TitleDump;
 
 use Phlix\Anidb\AnimeResponseParser;
+use Phlix\Anidb\Udp\UdpClient;
 use RuntimeException;
 use Workerman\Http\Client;
 
@@ -103,6 +104,21 @@ final class TitleDumpIndexer
     public const ALLOW_HTTP_DUMP_MIRROR_ENV = 'PHLIX_ANIDB_ALLOW_HTTP_DUMP_MIRROR';
 
     /**
+     * User-Agent sent on the title-dump download.
+     *
+     * phlix-anidb-049: the fossil value named version {@code 1.0} while the
+     * package was already 0.x, so mirror-side UA logs saw an identity no
+     * release ever had. The version segment now aliases
+     * {@see \Phlix\Anidb\Udp\UdpClient::CLIENT_VERSION} — the same
+     * manifest-locked single source the AUTH command consumes — exactly as
+     * {@see self::MAX_AID} aliases the parser's ceiling, so the UDP and HTTP
+     * identities can never drift from each other; AnidbClientIdentitySingleSourceTest
+     * pins that source against the plugin.json {@code version} and proves the
+     * value {@see self::dumpRequestOptions()} actually puts on the wire.
+     */
+    public const USER_AGENT = 'phlix-anidb-plugin/' . UdpClient::CLIENT_VERSION;
+
+    /**
      * Build the Workerman\Http\Client constructor options for the dump fetch.
      *
      * M-ANIDB-08 (review anidb__secaudit M1): the vendored pool creates every
@@ -186,7 +202,7 @@ final class TitleDumpIndexer
             'method'  => 'GET',
             'headers' => [
                 'Accept-Encoding' => 'gzip, deflate',
-                'User-Agent'      => 'phlix-anidb-plugin/1.0',
+                'User-Agent'      => self::USER_AGENT,
             ],
             'allow_redirects' => ['max' => 0],
         ];

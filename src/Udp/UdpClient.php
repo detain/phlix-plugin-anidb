@@ -62,6 +62,40 @@ final class UdpClient
     public const API_PORT = 9000;
 
     /**
+     * AniDB client name sent in AUTH (the {@see self::AUTH_COMMAND_TEMPLATE}
+     * {@code client=} field) — the identity AniDB tracks registrations by.
+     *
+     * phlix-anidb-001: this name is NOT registered with AniDB today, so AUTH
+     * is answered {@code 504 CLIENT BANNED} on any shipped version; the
+     * README ("Upstream status") and plugin.json disclose that openly instead
+     * of presenting live UDP lookup as working. Registering a client name is
+     * the owner-side cure; if the registered name ever differs, this constant
+     * and the wire capture docs move together with it.
+     */
+    public const CLIENT_NAME = 'phlix';
+
+    /**
+     * AniDB client version sent in AUTH (the {@code clientver=} field).
+     *
+     * phlix-anidb-049: the shipped string used to be the fossil {@code 1}
+     * while the package was already 0.x — AniDB-side telemetry and ban
+     * analysis saw an identity that no release ever had. It is now kept in
+     * lock-step with the plugin.json {@code version} by
+     * AnidbClientIdentitySingleSourceTest, which reads the manifest, pins the
+     * constant against it, and proves AUTH builds its wire string from this
+     * constant (no second literal to drift).
+     */
+    public const CLIENT_VERSION = '0.4.1';
+
+    /**
+     * AUTH datagram template ({@code sprintf} shape). Identity fields are
+     * filled from {@see self::CLIENT_NAME} / {@see self::CLIENT_VERSION};
+     * credentials come from settings and are urlencoded at the call site.
+     */
+    private const AUTH_COMMAND_TEMPLATE =
+        'AUTH user=%s&pass=%s&protover=3&client=%s&clientver=%s';
+
+    /**
      * Max bytes of an unexpected AUTH-failure body kept in an exception.
      */
     private const AUTH_FAILURE_BODY_MAX = 120;
@@ -372,9 +406,11 @@ final class UdpClient
         $this->negotiateEncryption();
 
         $cmd = sprintf(
-            'AUTH user=%s&pass=%s&protover=3&client=phlix&clientver=1',
+            self::AUTH_COMMAND_TEMPLATE,
             urlencode($this->settings['username']),
-            urlencode($this->settings['api_key'])
+            urlencode($this->settings['api_key']),
+            self::CLIENT_NAME,
+            self::CLIENT_VERSION
         );
 
         // Send AUTH directly — bypass sendCommand() which appends '&s='.

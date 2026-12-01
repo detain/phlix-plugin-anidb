@@ -58,6 +58,17 @@ The plugin is unsigned by design. Install via the Phlix admin UI:
   (`class_exists`-guarded); outside a Workerman runtime (plain CLI, unit
   tests) the download is skipped rather than blocking, and the UDP path
   serves. See "AniDB Protocol Notes".
+- **Phlix server (capability)** - enrichment needs a server built **after the
+  v1.2.3 tag**. On 1.2.0-1.2.3 installs the plugin still installs, configures
+  and enables (it appears in the admin), but no host code there consults or
+  consumes AniDB metadata: the plugin-source consultation and background
+  enricher that drive consumption landed on `phlix-server` master *after*
+  v1.2.3 was tagged, and every host build through v1.2.3 self-reports version
+  `1.2.3` (`Version::STRING` is frozen there), so `plugin.json` cannot express
+  a `phlix_min_server_version` that separates the two eras. The declared floor
+  (`1.2.0`) therefore covers install/enable mechanics only. On 1.2.0-1.2.3
+  nothing errors and nothing is logged - items simply never receive AniDB
+  metadata.
 
 ### Non-blocking behaviour (resident worker)
 

@@ -7,7 +7,32 @@ it today.
 > since LANDED.** The plugin self-registers a host-contract adapter, and the
 > server now drives plugin metadata sources end-to-end (see
 > "Server-side consumption (landed)" below). Cross-repo line numbers are avoided
-> on purpose — they drift; anchors below are file + symbol.
+> on purpose — they drift; anchors below are file + symbol. **Capability note:**
+> the consumption routes described below exist only on server builds **after the
+> v1.2.3 tag** — see "Server version capability" immediately below.
+
+## Server version capability
+
+End-to-end consumption as described in this document needs a Phlix server built
+**after the v1.2.3 tag**:
+
+- The host machinery that actually consults plugin metadata sources —
+  `SourceRegistry` → `PluginSourceConsultation` — and the background
+  `PluginMetadataEnricher` landed on `phlix-server` master after v1.2.3 was
+  tagged (the consultation era opened 2026-07-21, commit `aa16e46f`;
+  `PluginSourceConsultation.php` does not exist at the v1.2.3 tag itself).
+- `Phlix\Common\Version::STRING` (`phlix-server/src/Common/Version.php`) is
+  frozen at `1.2.3`, so every host build through v1.2.3 self-reports `1.2.3`.
+  The manifest gate compares against that value and cannot separate a
+  pre-consultation `1.2.3` build from a post-consultation one.
+
+Consequence: `phlix_min_server_version: "1.2.0"` in `plugin.json` gates
+install/enable mechanics only. On a 1.2.0-1.2.3 host the plugin installs,
+configures and enables normally, but the host never consults it and items never
+receive AniDB metadata — silently, with no error and no log line. An honest
+capability floor becomes expressible only once a released tag after the
+consultation era exists; the version-bump half of this work is routed to the
+phlix-server tag ritual (finding phlix-anidb-022).
 
 ## How the host invokes this plugin (Option A)
 

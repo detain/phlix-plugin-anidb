@@ -1,5 +1,11 @@
 <?php
 
+/**
+ * Tests that the sys_get_temp_dir() cache fallback is validated like every other route (ANI-S12).
+ *
+ * @copyright 2026 Joe Huss <detain@interserver.net>
+ * @license   MIT
+ */
 declare(strict_types=1);
 
 namespace Phlix\Anidb\Tests\Unit;

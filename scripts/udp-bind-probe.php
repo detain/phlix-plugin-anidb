@@ -10,6 +10,9 @@
  *
  * Start two `listen` processes on the same port, then run `send` and see which
  * label(s) report receipt. Sends only to 127.0.0.1; never contacts AniDB.
+ *
+ * @copyright 2026 Joe Huss <detain@interserver.net>
+ * @license   MIT
  */
 
 declare(strict_types=1);

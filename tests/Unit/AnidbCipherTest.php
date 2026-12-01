@@ -1,5 +1,11 @@
 <?php
 
+/**
+ * Tests for the AniDB UDP ENCRYPT type 1 cipher (ANI-S19).
+ *
+ * @copyright 2026 Joe Huss <detain@interserver.net>
+ * @license   MIT
+ */
 declare(strict_types=1);
 
 namespace Phlix\Anidb\Tests\Unit;

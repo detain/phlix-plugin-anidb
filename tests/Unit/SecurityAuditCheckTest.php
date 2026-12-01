@@ -62,6 +62,17 @@ use PHPUnit\Framework\TestCase;
  *     and the literal `'audit'` must occur nowhere else in the script — an
  *     inline argv would leave the constant, and every assertion reading it,
  *     intact while auditing a different command (C2-review hole H2).
+ *  9. **The child drain is interleaved and bounded.** phlix-anidb-052: the old
+ *     spawn read stdout to EOF before touching stderr, so a child writing more
+ *     than the 64 KiB pipe buffer to stderr while stdout stayed open deadlocked
+ *     the gate — and a stalled child hung the runner forever.
+ *     {@see testAChattyStderrChildDoesNotDeadlockTheGate()} replays the exact
+ *     shape through a fake composer,
+ *     {@see testAStalledChildHitsItsBoundAndFailsLoudly()} pins the deadline,
+ *     and {@see testTheDrainIsInterleavedAndBounded()} keeps the structure
+ *     honest. All three run under an EXTERNAL wall-clock bound
+ *     ({@see runGateBounded()}) so a regression reddens the suite instead of
+ *     hanging CI — the harness must never inherit the deadlock it tests for.
  *
  * ## 2026-10-07 hardening port (owner-ratified, S440 census closure)
  *
@@ -729,6 +740,89 @@ final class SecurityAuditCheckTest extends TestCase
     }
 
     // -----------------------------------------------------------------------
+    // The child drain is interleaved and the spawn is bounded (phlix-anidb-052).
+    // -----------------------------------------------------------------------
+
+    public function testAChattyStderrChildDoesNotDeadlockTheGate(): void
+    {
+        $composer = $this->fakeComposer(stderrChatterBytes: 131_072);
+        $lock     = $this->lock(self::MIN_PACKAGES, self::MIN_DEV_PACKAGES);
+
+        $result = $this->runGateBounded(60.0, null, $lock, ['COMPOSER_BIN' => $composer]);
+
+        self::assertSame(
+            0,
+            $result['exit'],
+            'exit -1 means the gate exceeded its external wall-clock bound: it is back to draining '
+            . 'stdout to EOF before stderr, so a composer chatty on stderr past the 64 KiB pipe '
+            . 'buffer deadlocks the pair (phlix-anidb-052). Output so far:' . $result['output'],
+        );
+        self::assertStringContainsString('Security audit passed.', $result['output']);
+        self::assertStringContainsString(
+            sprintf(
+                'No security advisories affecting the %d locked package(s)',
+                self::MIN_PACKAGES + self::MIN_DEV_PACKAGES,
+            ),
+            $result['output'],
+        );
+    }
+
+    public function testAStalledChildHitsItsBoundAndFailsLoudly(): void
+    {
+        $composer = $this->fakeComposer(stallOnAudit: true);
+        $lock     = $this->lock(self::MIN_PACKAGES, self::MIN_DEV_PACKAGES);
+
+        $result = $this->runGateBounded(30.0, null, $lock, [
+            'COMPOSER_BIN'                  => $composer,
+            'AUDIT_PROCESS_TIMEOUT_SECONDS' => '2',
+        ]);
+
+        self::assertNotSame(
+            -1,
+            $result['exit'],
+            'the gate must decide the stall itself and report it — exit -1 would mean the external '
+            . 'harness bound fired first, i.e. the timeout is not wired. Output:' . $result['output'],
+        );
+        self::assertSame(1, $result['exit'], $result['output']);
+        self::assertStringContainsString('::error::composer audit produced no output', $result['output']);
+        self::assertStringContainsString('exit=124', $result['output']);
+        self::assertStringContainsString('exceeded its 2 second bound', $result['output']);
+        self::assertGreaterThanOrEqual(1.5, $result['wall'], 'the bound must actually be waited out, not short-circuited');
+        self::assertLessThan(25.0, $result['wall'], 'a bounded timeout must finish well inside the external harness bound');
+    }
+
+    public function testTheDrainIsInterleavedAndBounded(): void
+    {
+        $source = (string) file_get_contents(self::SCRIPT);
+        $body   = $this->functionBody($source, 'runProcess');
+
+        self::assertStringNotContainsString(
+            'stream_get_contents',
+            $body,
+            'phlix-anidb-052: reading one pipe to completion before the other is the deadlock. '
+            . 'runProcess() must drain stdout and stderr interleaved, never in order.',
+        );
+
+        self::assertMatchesRegularExpression(
+            '/stream_select\s*\(/',
+            $body,
+            'The interleaved drain must be driven by stream_select() over both pipes.',
+        );
+
+        self::assertMatchesRegularExpression(
+            '/proc_terminate\s*\(/',
+            $body,
+            'The bound must be enforced: a child outliving its deadline is terminated, not awaited.',
+        );
+
+        self::assertMatchesRegularExpression(
+            '/const PROCESS_TIMEOUT_SECONDS = 300;/',
+            $source,
+            'Raising or deleting the default bound re-opens the hang; pin it like the corpus floors.',
+        );
+    }
+
+    // -----------------------------------------------------------------------
     // Helpers.
     // -----------------------------------------------------------------------
 
@@ -773,6 +867,157 @@ final class SecurityAuditCheckTest extends TestCase
         fclose($pipes[2]);
 
         return ['exit' => proc_close($process), 'output' => $stdout . $stderr];
+    }
+
+    /**
+     * Write a fake composer binary (shebang + chmod 0755) into the scratch dir.
+     *
+     * It answers `--version` like Composer 2.40.0. When $stderrChatterBytes is
+     * set it floods STDERR with that many bytes BEFORE writing the audit JSON to
+     * STDOUT — the exact phlix-anidb-052 deadlock shape for a parent that reads
+     * stdout to EOF first. When $stallOnAudit it answers nothing and sleeps.
+     */
+    private function fakeComposer(int $stderrChatterBytes = 0, bool $stallOnAudit = false): string
+    {
+        if ($stallOnAudit) {
+            $auditBody = 'sleep(600);';
+        } elseif ($stderrChatterBytes > 0) {
+            $auditBody = <<<PHP
+                fwrite(STDERR, str_repeat('x', {$stderrChatterBytes}));
+                fflush(STDERR);
+                fwrite(STDOUT, '{"advisories":[]}');
+                PHP;
+        } else {
+            $auditBody = 'fwrite(STDOUT, \'{"advisories":[]}\');';
+        }
+
+        $path = $this->workDir . '/fake-composer-' . bin2hex(random_bytes(4)) . '.php';
+
+        $source = <<<PHP
+            #!/usr/bin/env php
+            <?php
+            \$argv = \$_SERVER['argv'];
+
+            if (in_array('--version', \$argv, true)) {
+                fwrite(STDOUT, "Composer version 2.40.0 2026-01-01 00:00:00\\n");
+                exit(0);
+            }
+
+            {$auditBody}
+            exit(0);
+            PHP;
+
+        file_put_contents($path, $source);
+        self::assertTrue(chmod($path, 0o755));
+
+        return $path;
+    }
+
+    /**
+     * Run the gate under an EXTERNAL wall-clock bound, merging both streams.
+     *
+     * The deadlock fixtures must not be able to hang phpunit: runGate() reads
+     * stdout to EOF before stderr (the very shape under test), so a regressed
+     * gate would hang the runner. This runner interleaves its own drain and
+     * kills the gate at the deadline; exit -1 is the deadlock verdict.
+     *
+     * @param array<string, string> $env
+     *
+     * @return array{exit: int, output: string, wall: float}
+     */
+    private function runGateBounded(float $wallSeconds, ?string $payloadPath, ?string $lockPath = null, array $env = []): array
+    {
+        $command = ['php', self::SCRIPT];
+
+        if ($payloadPath !== null) {
+            $command[] = $payloadPath;
+
+            if ($lockPath !== null) {
+                $command[] = $lockPath;
+            }
+        } elseif ($lockPath !== null) {
+            $command[] = '';
+            $command[] = $lockPath;
+        }
+
+        $descriptors = [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']];
+        $pipes       = [];
+        $start       = microtime(true);
+        $process     = proc_open(
+            $command,
+            $descriptors,
+            $pipes,
+            null,
+            $env === [] ? null : $env + ['PATH' => (string) getenv('PATH')],
+        );
+
+        self::assertNotFalse($process, 'could not start the gate script');
+
+        fclose($pipes[0]);
+        stream_set_blocking($pipes[1], false);
+        stream_set_blocking($pipes[2], false);
+
+        $deadline = $start + $wallSeconds;
+        $open     = [1 => $pipes[1], 2 => $pipes[2]];
+        $output   = '';
+        $timedOut = false;
+
+        while ($open !== []) {
+            $remaining = $deadline - microtime(true);
+
+            if ($remaining <= 0.0) {
+                $timedOut = true;
+                break;
+            }
+
+            $read   = $open;
+            $write  = null;
+            $except = null;
+
+            if (@stream_select($read, $write, $except, (int) $remaining, min(999_999, (int) round(($remaining - (int) $remaining) * 1_000_000))) === false) {
+                continue;
+            }
+
+            foreach ($read as $fd => $stream) {
+                $chunk = fread($stream, 8192);
+
+                if ($chunk === false) {
+                    unset($open[$fd]);
+                    continue;
+                }
+
+                $output .= $chunk;
+
+                if (feof($stream)) {
+                    unset($open[$fd]);
+                }
+            }
+        }
+
+        if (!$timedOut) {
+            $status = proc_get_status($process);
+
+            while ($status['running'] === true && microtime(true) < $deadline) {
+                usleep(20_000);
+                $status = proc_get_status($process);
+            }
+
+            $timedOut = $status['running'] === true;
+        }
+
+        if ($timedOut) {
+            proc_terminate($process);
+            usleep(100_000);
+        }
+
+        fclose($pipes[1]);
+        fclose($pipes[2]);
+
+        return [
+            'exit'   => $timedOut ? -1 : proc_close($process),
+            'output' => $output,
+            'wall'   => microtime(true) - $start,
+        ];
     }
 
     /**

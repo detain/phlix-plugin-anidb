@@ -90,7 +90,9 @@
  * offline, without a network round-trip to Packagist.
  *
  * Environment:
- *   COMPOSER_BIN  path to the composer binary (default: `composer` on PATH)
+ *   COMPOSER_BIN                   path to the composer binary (default: `composer` on PATH)
+ *   AUDIT_PROCESS_TIMEOUT_SECONDS  wall-clock bound in seconds for each spawned child
+ *                                  (default: PROCESS_TIMEOUT_SECONDS). Lowered by tests only.
  *
  * Exit codes: 0 = no blocking finding. 1 = a security advisory was found, OR the
  * audit could not run over a credible corpus (which is a failure, not a skip).
@@ -120,6 +122,17 @@ const MIN_COMPOSER_VERSION = '2.4.0';
  * audit ever ran.
  */
 const AUDIT_ARGUMENTS = ['audit', '--locked', '--format=json', '--no-interaction'];
+
+/**
+ * Wall-clock bound, in seconds, for each child process {@see runProcess()}
+ * spawns (the version probe and the audit itself).
+ *
+ * phlix-anidb-052: an audit that never finishes is an audit that measured
+ * nothing, and the gate previously waited on it forever. A stalled child is
+ * now terminated at the deadline and reported as exit 124, which every caller
+ * already folds into a loud failure — cannot-complete fails, it does not hang.
+ */
+const PROCESS_TIMEOUT_SECONDS = 300;
 
 /**
  * Floor for the total number of locked packages the audit covers.
@@ -178,6 +191,27 @@ function annotate(string $level, string $headline, string ...$detail): void
 /**
  * Run a command without a shell and capture both streams separately.
  *
+ * ## Why the drain is interleaved (phlix-anidb-052)
+ *
+ * The previous shape read stdout to EOF and only then read stderr. A child
+ * that writes more than the kernel pipe buffer (64 KiB on Linux) to stderr
+ * while its stdout is still open blocks on the stderr write; the parent is
+ * simultaneously blocked reading stdout, waiting for the child to close it.
+ * Neither side can proceed — a deadlock. `composer audit` is chatty on stderr
+ * exactly when it has most to say, so the hang lands on the worst day. Both
+ * pipes are therefore drained together with a non-blocking `stream_select()`
+ * loop, in any interleaving the child chooses.
+ *
+ * ## Why the spawn is bounded
+ *
+ * A child that stalls outright (wedged in a socket to an unreachable advisory
+ * repository, say) must fail the gate, never hang the runner. The whole spawn
+ * gets a wall-clock deadline ({@see PROCESS_TIMEOUT_SECONDS}, overridable via
+ * `AUDIT_PROCESS_TIMEOUT_SECONDS` for tests); on expiry the child is
+ * terminated, an explanatory note is appended to stderr, and the exit code is
+ * reported as 124. Callers treat non-zero exit plus empty stdout as "the audit
+ * did not run", which is the correct, loud verdict for a timeout.
+ *
  * @param list<string> $command
  *
  * @return array{stdout: string, stderr: string, exit: int}
@@ -199,13 +233,96 @@ function runProcess(array $command): array
 
     fclose($pipes[0]);
 
-    $stdout = (string) stream_get_contents($pipes[1]);
-    $stderr = (string) stream_get_contents($pipes[2]);
+    $override = getenv('AUDIT_PROCESS_TIMEOUT_SECONDS');
+    $bound    = PROCESS_TIMEOUT_SECONDS;
+
+    if (is_string($override) && (int) $override > 0) {
+        $bound = (int) $override;
+    }
+
+    stream_set_blocking($pipes[1], false);
+    stream_set_blocking($pipes[2], false);
+
+    $stdout   = '';
+    $stderr   = '';
+    $deadline = microtime(true) + $bound;
+    $open     = [1 => $pipes[1], 2 => $pipes[2]];
+    $timedOut = false;
+
+    while ($open !== []) {
+        $remaining = $deadline - microtime(true);
+
+        if ($remaining <= 0.0) {
+            $timedOut = true;
+            break;
+        }
+
+        $seconds      = (int) floor($remaining);
+        $microseconds = min(999_999, (int) round(($remaining - $seconds) * 1_000_000));
+
+        $read   = $open;
+        $write  = null;
+        $except = null;
+
+        if (@stream_select($read, $write, $except, $seconds, $microseconds) === false) {
+            continue; // signal-interrupted select; the deadline still bounds the loop
+        }
+
+        foreach ($read as $fd => $stream) {
+            $chunk = fread($stream, 8192);
+
+            if ($chunk === false) {
+                unset($open[$fd]);
+                continue;
+            }
+
+            if ($fd === 1) {
+                $stdout .= $chunk;
+            } else {
+                $stderr .= $chunk;
+            }
+
+            if (feof($stream)) {
+                unset($open[$fd]);
+            }
+        }
+    }
+
+    if (!$timedOut) {
+        // Output has drained, but the child may still be running with its pipes
+        // closed — proc_close() would then wait on it UNBOUNDED. Reap within the
+        // same deadline instead.
+        $status = proc_get_status($process);
+
+        while ($status['running'] === true && $deadline - microtime(true) > 0.0) {
+            usleep(10_000);
+            $status = proc_get_status($process);
+        }
+
+        $timedOut = $status['running'] === true;
+    }
+
+    if ($timedOut) {
+        proc_terminate($process);
+
+        $grace = microtime(true) + 5.0;
+
+        while (proc_get_status($process)['running'] === true && microtime(true) < $grace) {
+            usleep(10_000);
+        }
+
+        $stderr .= sprintf(
+            "\n[security-audit-check] the child process exceeded its %d second bound and was terminated.",
+            $bound,
+        );
+    }
 
     fclose($pipes[1]);
     fclose($pipes[2]);
 
-    return ['stdout' => $stdout, 'stderr' => $stderr, 'exit' => proc_close($process)];
+    $exit = proc_close($process);
+
+    return ['stdout' => $stdout, 'stderr' => $stderr, 'exit' => $timedOut ? 124 : $exit];
 }
 
 /**

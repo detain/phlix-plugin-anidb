@@ -39,14 +39,14 @@
             "default": "https://anidb.net/api/anime-titles.dat.gz",
             "tier": "advanced",
             "label": "Title Dump URL",
-             "description": "Source URL for the anime-titles.dat.gz file. Optional; change only if using a mirror. Must be HTTPS. AniDB sits behind Cloudflare, which answers plain-HTTP requests with a 403, so a plain-HTTP mirror is refused (no download) unless the server environment sets PHLIX_ANIDB_ALLOW_HTTP_DUMP_MIRROR=1."
+            "description": "Source URL for the anime-titles.dat.gz file. Optional; change only if using a mirror. Must be HTTPS. AniDB sits behind Cloudflare, which answers plain-HTTP requests with a 403, so a plain-HTTP mirror is refused (no download) unless the server environment sets PHLIX_ANIDB_ALLOW_HTTP_DUMP_MIRROR=1."
         },
         "cache_dir": {
             "type": "string",
             "required": false,
             "tier": "advanced",
             "label": "Title Dump Cache Directory",
-             "description": "Absolute path of the writable directory holding the title-dump index. It MUST live outside the read-only plugin tree. It MUST NOT be world-writable, because the index is served from it. A relative path, a non-string value, or an existing world-writable directory is refused at plugin construction. Leave unset to fall back to the PHLIX_ANIDB_CACHE_DIR environment variable, then sys_get_temp_dir()/phlix-plugin-anidb."
+            "description": "Absolute path of the writable directory holding the title-dump index. It MUST live outside the read-only plugin tree. It MUST NOT be world-writable, because the index is served from it. A relative path, a non-string value, or an existing world-writable directory is refused at plugin construction. Leave unset to fall back to the PHLIX_ANIDB_CACHE_DIR environment variable, then sys_get_temp_dir()/phlix-plugin-anidb."
         }
     },
     "signature": null

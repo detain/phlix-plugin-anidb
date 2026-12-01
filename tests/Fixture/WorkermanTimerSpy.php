@@ -18,7 +18,8 @@ namespace Workerman;
  * declare workerman/workerman as a dependency — it couples to the host's copy
  * via `class_exists()`).
  *
- * ⚠ This file declares the REAL FQCN `Workerman\Timer`, so it is deliberately
+ * ⚠ This file declares the REAL FQCNs `Workerman\Timer` and
+ * `Workerman\Worker`, so it is deliberately
  * NOT autoloadable (tests/ is PSR-4 mapped to `Phlix\Anidb\Tests\`) and must be
  * `require_once`d only from a process-isolated test. Loading it in the shared
  * PHPUnit process would flip `class_exists(\Workerman\Timer::class)` for every
@@ -139,5 +140,36 @@ final class Timer
         for ($i = 0; $i < $times; ++$i) {
             $func(...$args);
         }
+    }
+}
+
+/**
+ * Stand-in for the parts of the real {@see \Workerman\Worker} that
+ * {@see \Phlix\Anidb\Udp\CooperativeWaiter} consults to decide whether
+ * Workerman is actually PUMPING this process (phlix-anidb-038): in the real
+ * class, `$globalEvent` is null in a plain CLI/master context and is set —
+ * and handed to `Timer::init()` — only once a worker process initializes its
+ * event loop. Here a test simply assigns it to fake either state.
+ *
+ * ⚠ Declares the REAL FQCN like {@see Timer} above, so this file must stay
+ * `require_once`d only from a process-isolated test.
+ *
+ * @internal Test fixture only.
+ */
+final class Worker
+{
+    /**
+     * Non-null models "Workerman is pumping" (any object stands in for the
+     * real Workerman\Events\EventInterface instance; the waiter only checks
+     * identity with null).
+     */
+    public static mixed $globalEvent = null;
+
+    /**
+     * Clear all recorded state.
+     */
+    public static function reset(): void
+    {
+        self::$globalEvent = null;
     }
 }

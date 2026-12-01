@@ -17,11 +17,19 @@ namespace Phlix\Anidb\Udp;
  * or any Revolt host) a wait suspends the current Fiber and schedules its
  * resumption on the event loop, so the worker keeps serving other requests
  * during AniDB's flood-protection delay and during UDP reply polling. The
- * event-loop primitive is discovered, never declared as a dependency:
+ * event-loop primitive is discovered, never declared as a dependency, and the
+ * loop ACTUALLY PUMPING this process wins over one merely installed (ANI-S24,
+ * phlix-anidb-038: inside a Workerman worker the Revolt class can be autoload
+ * present while nothing ever runs a Revolt driver, so suspending there parks
+ * the fiber forever):
  *
- *  1. `Revolt\EventLoop` (suspension + delay) when present;
- *  2. otherwise `Workerman\Timer::add($s, $resume, [], false)` (one-shot — the
- *     4th argument defaults to persistent=true) with a raw Fiber suspend.
+ *  1. when Workerman is pumping (`Workerman\Worker::$globalEvent` is set — the
+ *     same object `Timer::init()` received), `Workerman\Timer::add($s, $resume,
+ *     [], false)` (one-shot — the 4th argument defaults to persistent=true)
+ *     with a raw Fiber suspend;
+ *  2. otherwise `Revolt\EventLoop` (suspension + delay) when present;
+ *  3. otherwise the Workerman Timer arm again whenever the class is present
+ *     (a host that starts pumping after construction still resolves timers).
  *
  * Outside a Fiber (CLI, tests, a dedicated blocking worker) there is no loop
  * to yield to; the wait then degrades to a bounded `usleep` and
@@ -42,8 +50,9 @@ final class CooperativeWaiter implements CooperativeWaiterInterface
     /**
      * @param (\Closure(float): void)|null $suspend Host-supplied "suspend the
      *     current Fiber for N seconds via the event loop" closure. Null
-     *     auto-detects Revolt, then Workerman\Timer; none found means blocking
-     *     fallback.
+     *     auto-detects the pumping loop first: Workerman while its event loop
+     *     is initialized, then Revolt when present, then the Workerman Timer
+     *     arm whenever that class exists; none found means blocking fallback.
      */
     public function __construct(?\Closure $suspend = null)
     {
@@ -78,38 +87,84 @@ final class CooperativeWaiter implements CooperativeWaiterInterface
     }
 
     /**
-     * Discover the host's event-loop suspension primitive.
+     * Discover the host's event-loop suspension primitive, preferring the loop
+     * that is actually running this process over one merely installed.
      *
      * @return (\Closure(float): void)|null
      */
     private static function detectSuspend(): ?\Closure
     {
+        // A Workerman worker whose event loop is initialized will fire its own
+        // timers; a Revolt driver nobody calls run() on never fires, so the
+        // pumping context wins even when both classes exist (phlix-anidb-038).
+        if (self::workermanIsPumping()) {
+            return self::workermanSuspend();
+        }
+
         if (class_exists(\Revolt\EventLoop::class)) {
-            return static function (float $seconds): void {
-                $suspension = \Revolt\EventLoop::getSuspension();
-                \Revolt\EventLoop::delay($seconds, static function () use ($suspension): void {
-                    $suspension->resume();
-                });
-                $suspension->suspend();
-            };
+            return self::revoltSuspend();
         }
 
         if (class_exists(\Workerman\Timer::class)) {
-            return static function (float $seconds): void {
-                $fiber = \Fiber::getCurrent();
-                if ($fiber === null) {
-                    return;
-                }
-                // persistent=false: one-shot (Timer::add defaults to repeating).
-                \Workerman\Timer::add($seconds, static function () use ($fiber): void {
-                    if ($fiber->isSuspended()) {
-                        $fiber->resume();
-                    }
-                }, [], false);
-                \Fiber::suspend();
-            };
+            return self::workermanSuspend();
         }
 
         return null;
+    }
+
+    /**
+     * Is this process pumped by Workerman? {@see \Workerman\Worker::$globalEvent}
+     * is null in a plain CLI/master context and set (and handed to
+     * Timer::init()) only once a worker process initializes its event loop.
+     */
+    private static function workermanIsPumping(): bool
+    {
+        if (!class_exists(\Workerman\Timer::class) || !class_exists(\Workerman\Worker::class)) {
+            return false;
+        }
+
+        return \Workerman\Worker::$globalEvent !== null;
+    }
+
+    /**
+     * @return (\Closure(float): void)|null Null when Revolt is not loaded.
+     */
+    private static function revoltSuspend(): ?\Closure
+    {
+        if (!class_exists(\Revolt\EventLoop::class)) {
+            return null;
+        }
+
+        return static function (float $seconds): void {
+            $suspension = \Revolt\EventLoop::getSuspension();
+            \Revolt\EventLoop::delay($seconds, static function () use ($suspension): void {
+                $suspension->resume();
+            });
+            $suspension->suspend();
+        };
+    }
+
+    /**
+     * @return (\Closure(float): void)|null Null when Workerman\Timer is not loaded.
+     */
+    private static function workermanSuspend(): ?\Closure
+    {
+        if (!class_exists(\Workerman\Timer::class)) {
+            return null;
+        }
+
+        return static function (float $seconds): void {
+            $fiber = \Fiber::getCurrent();
+            if ($fiber === null) {
+                return;
+            }
+            // persistent=false: one-shot (Timer::add defaults to repeating).
+            \Workerman\Timer::add($seconds, static function () use ($fiber): void {
+                if ($fiber->isSuspended()) {
+                    $fiber->resume();
+                }
+            }, [], false);
+            \Fiber::suspend();
+        };
     }
 }

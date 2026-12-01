@@ -16,9 +16,9 @@ use PHPUnit\Framework\Attributes\RunInSeparateProcess;
 use PHPUnit\Framework\TestCase;
 
 /**
- * The fixtures declare the REAL FQCNs (Revolt\EventLoop, Workerman\Timer), so
- * every case runs in its own process: loading them in the shared process would
- * flip class_exists() for the rest of the suite.
+ * The fixtures declare the REAL FQCNs (Revolt\EventLoop, Workerman\Timer,
+ * Workerman\Worker), so every case runs in its own process: loading them in
+ * the shared process would flip class_exists() for the rest of the suite.
  */
 final class CooperativeWaiterAutodetectTest extends TestCase
 {
@@ -78,11 +78,14 @@ final class CooperativeWaiterAutodetectTest extends TestCase
 
     #[RunInSeparateProcess]
     #[PreserveGlobalState(false)]
-    public function test_revolt_wins_over_workerman_when_both_are_present(): void
+    public function test_revolt_wins_over_workerman_when_both_are_present_but_workerman_is_not_pumping(): void
     {
         require_once self::FIXTURES . 'RevoltEventLoopSpy.php';
         require_once self::FIXTURES . 'WorkermanTimerSpy.php';
         \Workerman\Timer::reset();
+        \Workerman\Worker::reset();
+        \Revolt\EventLoop::reset();
+        $this->assertNull(\Workerman\Worker::$globalEvent, 'Workerman classes loaded but loop not initialized');
         $waiter = new CooperativeWaiter();
 
         $fiber = new \Fiber(static function () use ($waiter): void {
@@ -92,6 +95,45 @@ final class CooperativeWaiterAutodetectTest extends TestCase
 
         $this->assertSame([1.0], \Revolt\EventLoop::$delays);
         $this->assertSame([], \Workerman\Timer::$registrations);
+    }
+
+    /**
+     * phlix-anidb-038: inside a Workerman worker the Revolt class can be
+     * autoload-present while nothing ever runs a Revolt driver — suspending on
+     * it parks the fiber forever — so a pumping Workerman context wins.
+     */
+    #[RunInSeparateProcess]
+    #[PreserveGlobalState(false)]
+    public function test_pumping_workerman_wins_over_revolt_when_both_are_present(): void
+    {
+        require_once self::FIXTURES . 'RevoltEventLoopSpy.php';
+        require_once self::FIXTURES . 'WorkermanTimerSpy.php';
+        \Workerman\Timer::reset();
+        \Revolt\EventLoop::reset();
+        // Any non-null handle models the initialized event loop the real
+        // Worker passes to Timer::init() once a worker process starts pumping.
+        \Workerman\Worker::$globalEvent = new \stdClass();
+        \Workerman\Timer::$autoRun = false;
+        $waiter = new CooperativeWaiter();
+
+        $done = false;
+        $fiber = new \Fiber(function () use ($waiter, &$done): void {
+            $this->assertTrue($waiter->canYield());
+            $waiter->wait(1.0);
+            $done = true;
+        });
+        $fiber->start();
+
+        $this->assertSame([], \Revolt\EventLoop::$delays, 'the never-pumped Revolt arm must not be chosen');
+        $this->assertCount(1, \Workerman\Timer::$registrations);
+        $this->assertSame(1.0, \Workerman\Timer::$registrations[0]['interval']);
+        $this->assertFalse(\Workerman\Timer::$registrations[0]['persistent'], 'must be one-shot');
+        $this->assertTrue($fiber->isSuspended());
+        $this->assertFalse($done);
+
+        \Workerman\Timer::runQueued();
+        $this->assertTrue($fiber->isTerminated());
+        $this->assertTrue($done);
     }
 
     #[RunInSeparateProcess]

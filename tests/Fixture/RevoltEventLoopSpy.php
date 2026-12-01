@@ -81,4 +81,14 @@ final class EventLoop
             $cb();
         }
     }
+
+    /**
+     * Clear all recorded state (each test runs in its own process, but the
+     * assertions are written to be meaningful regardless of load order).
+     */
+    public static function reset(): void
+    {
+        self::$delays = [];
+        self::$queued = [];
+    }
 }

@@ -249,6 +249,10 @@ final class SettingsNormalizationTest extends TestCase
                 'username' => 'u',
                 'api_key' => 'k',
                 'title_dump_url' => 'http://anidb.net/api/anime-titles.dat.gz',
+                // Private cache dir (phlix-anidb-046): the one-shot claim
+                // marker now lives in the cache dir, and must not depend on
+                // (or pollute) the shared temp fallback between suite runs.
+                'cache_dir' => $dir,
             ]);
 
             $this->assertSame('https://anidb.net/api/anime-titles.dat.gz', $settings['title_dump_url']);
@@ -258,7 +262,9 @@ final class SettingsNormalizationTest extends TestCase
             $this->assertStringContainsString('migrated stored title_dump_url', $logged);
         } finally {
             ini_set('error_log', is_string($previous) ? $previous : '');
-            @unlink($logFile);
+            foreach (glob($dir . '/*') ?: [] as $artifact) {
+                @unlink($artifact);
+            }
             @rmdir($dir);
         }
     }

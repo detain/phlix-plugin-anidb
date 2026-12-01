@@ -161,7 +161,11 @@ final class TitleDumpUrlForLogTest extends TestCase
             $this->assertStringNotContainsString('sup3rs3cr3t', $logged);
         } finally {
             ini_set('error_log', is_string($previous) ? $previous : '');
-            @unlink($logFile);
+            // phlix-anidb-046: the one-shot notice claims a marker file in the
+            // same (cache) dir as the log — purge all artifacts, then the dir.
+            foreach (glob($dir . '/*') ?: [] as $artifact) {
+                @unlink($artifact);
+            }
             @rmdir($dir);
         }
     }
@@ -198,7 +202,11 @@ final class TitleDumpUrlForLogTest extends TestCase
             );
         } finally {
             ini_set('error_log', is_string($previous) ? $previous : '');
-            @unlink($logFile);
+            // phlix-anidb-046: the one-shot notice claims a marker file in the
+            // same (cache) dir as the log — purge all artifacts, then the dir.
+            foreach (glob($dir . '/*') ?: [] as $artifact) {
+                @unlink($artifact);
+            }
             @rmdir($dir);
         }
     }

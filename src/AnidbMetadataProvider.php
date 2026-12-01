@@ -13,7 +13,6 @@ namespace Phlix\Anidb;
 use Phlix\Anidb\Dto\AnimeDto;
 use Phlix\Anidb\Parser\EpisodeExtractor;
 use Phlix\Anidb\Parser\FilenameTitleExtractor;
-use Phlix\Anidb\TitleDump\TitleDumpIndexer;
 use Phlix\Anidb\TitleDump\TitleDumpManager;
 use Phlix\Anidb\TitleDump\TitleDumpUrlMigration;
 use Phlix\Anidb\Udp\CooperativeWaiter;
@@ -241,26 +240,18 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
         // default alone: the loader merges array_merge($defaults, $stored), so
         // an install that already persisted the dead
         // `http://anidb.net/api/anime-titles.dat.gz` (403 from Cloudflare, hence
-        // a 2-byte title_index.json) would keep it forever. Pure string work —
-        // no I/O, safe in a resident-memory worker constructor.
+        // a 2-byte title_index.json) would keep it forever. The string work is
+        // pure; the operator notice below is claimed against the cache dir and
+        // fires at most once per fossil value (phlix-anidb-046), not once per
+        // construction.
         $configuredDumpUrl = $settings['title_dump_url'] ?? null;
         $effectiveDumpUrl = TitleDumpUrlMigration::resolve($configuredDumpUrl);
-        if (
+        $migratedDumpUrlFrom =
             is_string($configuredDumpUrl)
             && trim($configuredDumpUrl) !== ''
             && $configuredDumpUrl !== $effectiveDumpUrl
-        ) {
-            // PG-159: both sides render through the single URL scrubber —
-            // migration preserves userinfo across the http->https swap, so
-            // the old verbatim echo landed an operator-embedded credential
-            // pair in the shared error log.
-            error_log(sprintf(
-                'AnidbMetadataProvider: migrated stored title_dump_url "%s" -> "%s" '
-                . '(AniDB answers plain HTTP with 403)',
-                TitleDumpIndexer::urlForLog($configuredDumpUrl),
-                TitleDumpIndexer::urlForLog($effectiveDumpUrl),
-            ));
-        }
+                ? $configuredDumpUrl
+                : null;
 
         // PG-157 (review anidb__srphp #8[m]): the map used to be stored RAW,
         // so the declared `array{username: string, ...}` shape above was
@@ -281,6 +272,20 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
         $this->settings['use_title_dump'] = self::normalizeFlag($settings, 'use_title_dump', true);
         $this->settings['title_dump_url'] = $effectiveDumpUrl;
         $this->cacheDir = $this->resolveCacheDir($settings, $cacheDir);
+        // phlix-anidb-046: emit the migration notice ONE-SHOT per fossil value.
+        // The claim marker lives in the cache dir (the plugin's only
+        // sanctioned writable state), so worker restarts and repeat
+        // constructions no longer re-log a fossil the operator has already
+        // been told about; the stored row itself is intentionally NOT
+        // rewritten from the plugin (no contract-level settings-write seam —
+        // see the TitleDumpUrlMigration class docblock for the seam read).
+        if ($migratedDumpUrlFrom !== null) {
+            TitleDumpUrlMigration::noticeMigrationOnce(
+                $this->cacheDir,
+                $migratedDumpUrlFrom,
+                $effectiveDumpUrl,
+            );
+        }
         $this->waiter = $waiter ?? new CooperativeWaiter();
         $this->udpClient = $udpClient ?? new SocketUdpClient(
             UdpClient::API_HOST,

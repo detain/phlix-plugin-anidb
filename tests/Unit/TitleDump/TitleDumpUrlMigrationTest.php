@@ -29,9 +29,39 @@ use PHPUnit\Framework\Attributes\DataProvider;
  * existing install: the MANIFEST DEFAULT must be https, and a value already
  * PERSISTED as http must be migrated on the way into the plugin (the host merges
  * array_merge($defaults, $stored), so the stored value otherwise wins forever).
+ *
+ * phlix-anidb-046 adds the third law: because the persisted fossil row stays
+ * http (there is no settings-WRITE seam a plugin may call portably — see the
+ * TitleDumpUrlMigration class docblock), the operator notice must fire ONE-SHOT
+ * per install per fossil value, not once per construction. That is pinned in
+ * the ONE-SHOT OPERATOR NOTICE section; the scrubbed message itself stays
+ * verbatim-tested in TitleDumpUrlForLogTest.
  */
 final class TitleDumpUrlMigrationTest extends TestCase
 {
+    /** @var list<string> scratch cache dirs created by the running test */
+    private array $scratchDirs = [];
+
+    /** @var string|false error_log ini value as the suite left it */
+    private string|false $originalErrorLog = false;
+
+    protected function setUp(): void
+    {
+        $this->originalErrorLog = ini_get('error_log');
+    }
+
+    protected function tearDown(): void
+    {
+        ini_set('error_log', is_string($this->originalErrorLog) ? $this->originalErrorLog : '');
+        foreach ($this->scratchDirs as $dir) {
+            foreach (glob($dir . '/*') ?: [] as $artifact) {
+                @unlink($artifact);
+            }
+            @rmdir($dir);
+        }
+        $this->scratchDirs = [];
+    }
+
     // -------------------------------------------------------------------------
     // MANIFEST DEFAULT
     // -------------------------------------------------------------------------
@@ -150,21 +180,32 @@ final class TitleDumpUrlMigrationTest extends TestCase
     public function test_stored_http_setting_reaches_the_title_dump_manager_as_https(): void
     {
         // Exactly what an already-installed server (prod) hands the plugin: the
-        // manifest default is only consulted for keys that are NOT stored.
-        $provider = new AnidbMetadataProvider([
-            'username' => 'testuser',
-            'api_key' => 'testkey',
-            'use_title_dump' => true,
-            'title_dump_url' => 'http://anidb.net/api/anime-titles.dat.gz',
-        ]);
+        // manifest default is only consulted for keys that are NOT stored. A
+        // private cache_dir keeps the one-shot notice marker (phlix-anidb-046)
+        // this construction claims out of the shared temp fallback — and since
+        // the dir is fresh, this build owns the notice, so sink error_log into
+        // the scratch dir instead of letting the line hit the test runner.
+        $cacheDir = $this->scratchDir();
+        $previousErrorLog = ini_set('error_log', $cacheDir . '/error.log');
+        try {
+            $provider = new AnidbMetadataProvider([
+                'username' => 'testuser',
+                'api_key' => 'testkey',
+                'use_title_dump' => true,
+                'cache_dir' => $cacheDir,
+                'title_dump_url' => 'http://anidb.net/api/anime-titles.dat.gz',
+            ]);
 
-        $provider->onEnable(new NoServicesContainer());
+            $provider->onEnable(new NoServicesContainer());
 
-        $this->assertSame(
-            'https://anidb.net/api/anime-titles.dat.gz',
-            self::titleDumpUrlOf($provider),
-            'a stored plain-http AniDB URL was handed to the downloader unchanged',
-        );
+            $this->assertSame(
+                'https://anidb.net/api/anime-titles.dat.gz',
+                self::titleDumpUrlOf($provider),
+                'a stored plain-http AniDB URL was handed to the downloader unchanged',
+            );
+        } finally {
+            ini_set('error_log', is_string($previousErrorLog) ? $previousErrorLog : '');
+        }
     }
 
     public function test_stored_mirror_setting_is_handed_through_untouched(): void
@@ -199,6 +240,133 @@ final class TitleDumpUrlMigrationTest extends TestCase
     }
 
     // -------------------------------------------------------------------------
+    // ONE-SHOT OPERATOR NOTICE (phlix-anidb-046)
+    // -------------------------------------------------------------------------
+
+    public function test_notice_logs_first_claim_and_stays_silent_afterwards(): void
+    {
+        $dir = $this->scratchDir();
+        $logFile = $this->pointErrorLogSink($dir);
+
+        $configured = 'http://anidb.net/api/anime-titles.dat.gz';
+        $effective = TitleDumpUrlMigration::resolve($configured);
+
+        // First claim: the notice fires — and says it fired.
+        $this->assertTrue(TitleDumpUrlMigration::noticeMigrationOnce($dir, $configured, $effective));
+        // Every later boot in this process: silent.
+        $this->assertFalse(TitleDumpUrlMigration::noticeMigrationOnce($dir, $configured, $effective));
+        $this->assertFalse(TitleDumpUrlMigration::noticeMigrationOnce($dir, $configured, $effective));
+
+        $logged = (string) file_get_contents($logFile);
+        $this->assertSame(
+            1,
+            substr_count($logged, 'migrated stored title_dump_url'),
+            'a migrated stored url must announce once, not once per construction',
+        );
+        $this->assertStringContainsString(
+            '"http://anidb.net/api/anime-titles.dat.gz" -> "https://anidb.net/api/anime-titles.dat.gz"',
+            $logged,
+        );
+        $this->assertFileExists(TitleDumpUrlMigration::migrationNoticeMarker($dir, $configured));
+    }
+
+    public function test_notice_marker_is_keyed_per_fossil_value_and_leaks_nothing(): void
+    {
+        $first = 'http://anidb.net/api/anime-titles.dat.gz';
+        $second = 'http://api.anidb.net/api/anime-titles.dat.gz';
+
+        $dir = $this->scratchDir();
+        $logFile = $this->pointErrorLogSink($dir);
+
+        $this->assertTrue(TitleDumpUrlMigration::noticeMigrationOnce($dir, $first, TitleDumpUrlMigration::resolve($first)));
+        // A DIFFERENT fossil gets its own claim — each one needs its own repair
+        // row, so each one gets its own notice.
+        $this->assertTrue(TitleDumpUrlMigration::noticeMigrationOnce($dir, $second, TitleDumpUrlMigration::resolve($second)));
+
+        $logged = (string) file_get_contents($logFile);
+        $this->assertSame(2, substr_count($logged, 'migrated stored title_dump_url'));
+
+        // Path shape: prefix + value hash — never the raw configured string
+        // (which may carry userinfo, PG-159 class), and trailing slashes on the
+        // cache dir must not fork the identity of the marker.
+        $marker = TitleDumpUrlMigration::migrationNoticeMarker($dir, $first);
+        $this->assertStringStartsWith($dir . '/title-dump-url-notice-', $marker);
+        $this->assertStringEndsWith('.flag', $marker);
+        $this->assertStringNotContainsString('anidb.net', $marker);
+        $this->assertNotSame($marker, TitleDumpUrlMigration::migrationNoticeMarker($dir, $second));
+        $this->assertSame($marker, TitleDumpUrlMigration::migrationNoticeMarker($dir . '/', $first));
+    }
+
+    public function test_notice_stays_silent_for_a_marker_left_by_an_earlier_boot(): void
+    {
+        $configured = 'http://anidb.net/api/anime-titles.dat.gz';
+        $dir = $this->scratchDir();
+        // Pretend a previous worker process already made the claim: the marker
+        // is exactly what survives a restart to keep the log quiet.
+        touch(TitleDumpUrlMigration::migrationNoticeMarker($dir, $configured));
+
+        $logFile = $this->pointErrorLogSink($dir);
+
+        $this->assertFalse(
+            TitleDumpUrlMigration::noticeMigrationOnce($dir, $configured, TitleDumpUrlMigration::resolve($configured)),
+        );
+        // No notice fired, so error_log never even created the sink file.
+        $this->assertStringNotContainsString(
+            'migrated stored title_dump_url',
+            (@file_get_contents($logFile) ?: ''),
+        );
+    }
+
+    public function test_notice_logs_every_construction_when_the_marker_cannot_persist(): void
+    {
+        $dir = $this->scratchDir();
+        $blocked = $dir . '/occupied';
+        file_put_contents($blocked, '');
+        // Parent is a FILE — the marker directory can never exist.
+        $cacheDir = $blocked . '/cache';
+
+        $logFile = $this->pointErrorLogSink($dir);
+        $configured = 'http://anidb.net/api/anime-titles.dat.gz';
+
+        // Fail-loud posture (phlix-anidb-046): when the one-shot claim cannot
+        // be persisted, fall back to the old every-construction notice rather
+        // than silently swallow the only hint the repair is due.
+        $this->assertTrue(TitleDumpUrlMigration::noticeMigrationOnce($cacheDir, $configured, TitleDumpUrlMigration::resolve($configured)));
+        $this->assertTrue(TitleDumpUrlMigration::noticeMigrationOnce($cacheDir, $configured, TitleDumpUrlMigration::resolve($configured)));
+
+        $this->assertSame(
+            2,
+            substr_count((string) file_get_contents($logFile), 'migrated stored title_dump_url'),
+        );
+    }
+
+    public function test_provider_emits_the_migration_notice_once_across_constructions(): void
+    {
+        $dir = $this->scratchDir();
+        $logFile = $this->pointErrorLogSink($dir);
+
+        $settings = [
+            'username' => 'u',
+            'api_key' => 'k',
+            'use_title_dump' => true,
+            'cache_dir' => $dir,
+            'title_dump_url' => 'http://anidb.net/api/anime-titles.dat.gz',
+        ];
+
+        // Two constructions, one install: the worker-restart shape that made
+        // the notice permanent noise before this step (phlix-anidb-046).
+        new AnidbMetadataProvider($settings);
+        new AnidbMetadataProvider($settings);
+
+        $logged = (string) file_get_contents($logFile);
+        $this->assertSame(
+            1,
+            substr_count($logged, 'migrated stored title_dump_url'),
+            'phlix-anidb-046: no per-construction notice after the first migration',
+        );
+    }
+
+    // -------------------------------------------------------------------------
     // Helpers
     // -------------------------------------------------------------------------
 
@@ -218,6 +386,34 @@ final class TitleDumpUrlMigrationTest extends TestCase
         $url = $urlProp->getValue($manager);
 
         return is_string($url) ? $url : '';
+    }
+
+    /**
+     * Fresh private cache dir — every notice test owns its own marker, so no
+     * test depends on (or pollutes) the shared temp fallback or another test's
+     * claim. Removed by tearDown().
+     */
+    private function scratchDir(): string
+    {
+        $dir = sys_get_temp_dir() . '/anidb_oneshot_' . bin2hex(random_bytes(8));
+        mkdir($dir, 0700, true);
+        $this->scratchDirs[] = $dir;
+
+        return $dir;
+    }
+
+    /**
+     * Sink error_log() into $dir and hand back the sink path. PHPUnit 12
+     * re-redirects error_log() to its own capture file after setUp(), so the
+     * sink must be pointed INSIDE each test, immediately before the emitting
+     * action (see UdpClientOriginMemoTtlTest's note on the same hazard).
+     */
+    private function pointErrorLogSink(string $dir): string
+    {
+        $logFile = $dir . '/error.log';
+        ini_set('error_log', $logFile);
+
+        return $logFile;
     }
 
     private static function manifestPath(): string

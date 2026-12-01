@@ -93,8 +93,8 @@ Configure these in the Phlix admin **Plugins → Configure** dialog.
 | `username` | string | **Yes** | — | Your AniDB account username. [Register free](https://anidb.net/). |
 | `api_key` | string (secret) | **Yes** | — | The UDP **API Key** (API password) set in your AniDB profile under Settings → Account → API — separate from your login password. See the [AniDB API docs](https://anidb.net/software/api). |
 | `use_title_dump` | boolean | No | `true` | Download the daily title dump for fast, offline search (reduces rate-limited API calls). |
-| `title_dump_url` | string | No | `https://anidb.net/api/anime-titles.dat.gz` | URL to `anime-titles.dat.gz`; change only for a mirror. Must be **HTTPS** — AniDB's Cloudflare front answers plain HTTP with 403, and any other plain-HTTP URL is refused (no download, a `REFUSING` log line) unless the server environment sets `PHLIX_ANIDB_ALLOW_HTTP_DUMP_MIRROR=1` — see "Protocol & credential posture". A stored `http://…anidb.net/…` value from before 0.4.1 is migrated to https automatically. |
-| `cache_dir` | string | No | — | Absolute path of a writable directory for the title-dump index. It **must** live outside the read-only plugin tree (systemd sandbox) and **must not** be world-writable (the index is served from it). A relative path, a non-string value, or an existing world-writable directory is refused at construction with a loud error. Unset falls back to the `PHLIX_ANIDB_CACHE_DIR` environment variable (same rule), then the system temp dir. |
+| `title_dump_url` | string | No | `https://anidb.net/api/anime-titles.dat.gz` | URL to `anime-titles.dat.gz`. Change only for a mirror. Must be **HTTPS**. AniDB's Cloudflare front answers plain HTTP with 403, so any other plain-HTTP URL is refused (no download, a `REFUSING` log line) unless the server environment sets `PHLIX_ANIDB_ALLOW_HTTP_DUMP_MIRROR=1`. See "Protocol & credential posture". A stored `http://…anidb.net/…` value from before 0.4.1 is migrated to https automatically. |
+| `cache_dir` | string | No | — | Absolute path of a writable directory for the title-dump index. It **must** live outside the read-only plugin tree (systemd sandbox). It **must not** be world-writable, because the index is served from it. A relative path, a non-string value, or an existing world-writable directory is refused at construction with a loud error. Unset falls back to the `PHLIX_ANIDB_CACHE_DIR` environment variable (same rule), then the system temp dir. |
 
 The title-dump index is written to a writable cache directory outside the plugin tree, resolved in this order: constructor argument → `cache_dir` setting → the `PHLIX_ANIDB_CACHE_DIR` environment variable → `sys_get_temp_dir()/phlix-plugin-anidb`.
 
@@ -198,17 +198,17 @@ See the [AniDB UDP API docs](https://wiki.anidb.net/UDP_API_Definition) for full
     'original_name' => 'Crest of the Stars',     // English official title (or kanji)
     'overview'      => 'A space opera...',       // Description (fetched separately)
     'year'          => 1999,                     // First release year
-    'genres'        => [],                        // Always empty — categories not in the fetched amask
+    'genres'        => [],                       // Always empty — categories not in the fetched amask
     'rating'        => 8.53,                     // AniDB rating (0-10)
     'vote_count'    => 3225,                     // Number of votes
     'poster_url'    => 'https://cdn-eu.anidb.net/images/main/1.jpg',  // null if no picname
     'fanart_url'    => null,                     // Not provided by AniDB
     'episodes'      => 13,                       // Episode count (null if unknown)
-    'type'          => 'tv',                      // Normalized type (tv, movie, ova, etc.)
+    'type'          => 'tv',                     // Normalized type (tv, movie, ova, etc.)
     'anidb_id'      => 1,                        // AniDB AID
     'titles'        => ['Seikai no Monshou', 'Crest of the Stars', '星界の紋章'],
     'status'        => 'Finished',               // Finished / Currently Airing / Upcoming
-    'runtime_ticks'  => null,                     // Not provided by AniDB
+    'runtime_ticks' => null,                     // Not provided by AniDB
     'studio'        => null,                     // No studio field; AniDB's studio data lives in categories (not fetched)
     'studios'       => [],                       // Same, as a list
     'source'        => null,                     // Source material, when known

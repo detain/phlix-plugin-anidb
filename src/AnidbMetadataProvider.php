@@ -103,8 +103,10 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
      *
      * Allows {@see enforceFloodProtection()} to yield to the event loop instead
      * of blocking with `usleep` when a non-blocking implementation (e.g.
-     * Workerman\Timer) is available in the host. Defaults to {@see CooperativeWaiter} (async-native: yields to the event loop in a Fiber host)
-     * for backward compatibility; inject a no-op/stub in tests.
+     * Workerman\Timer) is available in the host. Defaults to
+     * {@see CooperativeWaiter} — the async-native default: it yields to the event
+     * loop in a Fiber host, and degrades to a bounded blocking wait only when no
+     * loop is reachable (CLI, a dedicated worker). Inject a no-op/stub in tests.
      */
     private WaiterInterface $waiter;
 
@@ -150,7 +152,8 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
     private ?TitleDumpManager $titleDumpManager = null;
 
     /**
-     * Path to cached title dump file.
+     * Writable directory holding the title-dump index and plugin cache state
+     * (lock, ledger, markers) — a directory, never a single file path.
      */
     private string $cacheDir;
 
@@ -199,8 +202,9 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
      *     original inline-socket behavior. Inject a fake in tests to drive
      *     AUTH/command/retry logic without the network.
      * @param WaiterInterface|null $waiter Waiter seam for flood-protection delays.
-     *     Defaults to {@see CooperativeWaiter} (async-native: yields to the event loop in a Fiber host). Inject a no-op/stub in tests to
-     *     verify computed wait times without real wall-clock delays.
+     *     Defaults to {@see CooperativeWaiter} (async-native: yields to the event
+     *     loop in a Fiber host). Inject a no-op/stub in tests to verify computed
+     *     wait times without real wall-clock delays.
      * @param AnimeResponseParser|null $animeParser Parser seam for 230 ANIME responses.
      *     Defaults to {@see AnimeResponseParser}. Inject a mock in tests.
      * @param FilenameTitleExtractor|null $filenameExtractor Seam for title extraction.

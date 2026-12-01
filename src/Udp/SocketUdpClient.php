@@ -175,7 +175,7 @@ final class SocketUdpClient implements UdpClientInterface, EncryptableTransportI
         // (the old @var resource|null fiction is what the phpstan ignores hid).
         $socket = @socket_create(AF_INET, SOCK_DGRAM, SOL_UDP);
         if ($socket === false) {
-            throw new \RuntimeException('Failed to create UDP socket: ' . socket_strerror(socket_last_error()));
+            throw new \RuntimeException('SocketUdpClient: failed to create UDP socket: ' . socket_strerror(socket_last_error()));
         }
         $this->socket = $socket;
 
@@ -220,7 +220,7 @@ final class SocketUdpClient implements UdpClientInterface, EncryptableTransportI
             $err = $lastError;
             $this->close();
             throw new \RuntimeException(
-                "Failed to bind UDP socket to any port in window {$this->localPort}-{$windowEnd}: {$err}"
+                "SocketUdpClient: failed to bind UDP socket to any port in window {$this->localPort}-{$windowEnd}: {$err}"
             );
         }
 
@@ -241,7 +241,7 @@ final class SocketUdpClient implements UdpClientInterface, EncryptableTransportI
     public function send(string $data): ?string
     {
         if ($this->socket === null) {
-            throw new \RuntimeException('UDP socket not open');
+            throw new \RuntimeException('SocketUdpClient: UDP socket not open');
         }
 
         // Expected result codes key off the PLAINTEXT command; the wire form

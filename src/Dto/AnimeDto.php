@@ -223,6 +223,9 @@ readonly class AnimeDto
         return false;
     }
 
+    /**
+     * @param mixed $value
+     */
     private static function toNullableString(mixed $value): ?string
     {
         if ($value === null) {

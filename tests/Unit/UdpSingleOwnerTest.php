@@ -2,6 +2,7 @@
 
 /**
  * ANI-S23: single-UDP-owner election + joint pacing seam tests (no network).
+ * Fail-closed election + cached negatives (phlix-anidb-017, phlix-anidb-047).
  *
  * @copyright 2026 Joe Huss <detain@interserver.net>
  * @license   MIT
@@ -18,6 +19,10 @@ use PHPUnit\Framework\TestCase;
 
 final class UdpSingleOwnerTest extends TestCase
 {
+    private const OWNER_FILE = 'anidb-udp-owner.lock';
+    private const LEDGER_FILE = 'anidb-udp-ledger';
+    private const REPROBE_FRAG = 'is not openable';
+
     private string $dir;
 
     protected function setUp(): void
@@ -29,9 +34,17 @@ final class UdpSingleOwnerTest extends TestCase
     protected function tearDown(): void
     {
         foreach (glob($this->dir . '/*') ?: [] as $f) {
-            @unlink($f);
+            is_dir($f) ? $this->rrmdir($f) : @unlink($f);
         }
         @rmdir($this->dir);
+    }
+
+    private function rrmdir(string $path): void
+    {
+        foreach (glob($path . '/*') ?: [] as $f) {
+            is_dir($f) ? $this->rrmdir($f) : @unlink($f);
+        }
+        @rmdir($path);
     }
 
     public function test_exactly_one_of_n_contenders_becomes_owner(): void
@@ -116,23 +129,200 @@ final class UdpSingleOwnerTest extends TestCase
         $this->assertSame(1, $transport->opens, 'transport opens once per ownership');
     }
 
-    public function test_unwritable_dir_degrades_to_standalone(): void
+    /**
+     * phlix-anidb-017 conviction: an unopenable election lock must fail CLOSED
+     * — the old arm returned true and made every degraded worker a standalone
+     * "owner" (14 workers, 14 source ports, the multi-port ban pattern).
+     * Red at the parent on every ownership assertion.
+     */
+    public function test_unopenable_owner_lock_fails_closed_never_standalone(): void
     {
         $file = $this->dir . '/not-a-dir';
         file_put_contents($file, 'x');
-        $c = new FileUdpCoordinator($file);
+        $log = $this->dir . '/refusal.log';
+        $c = new FileUdpCoordinator($file, static fn (): float => 1000.0);
 
-        $prev = ini_set('error_log', '/dev/null');
+        $prev = ini_set('error_log', $log);
         try {
             $this->assertFalse($c->isOwner(), 'no ownership before the first election attempt');
-            $this->assertTrue($c->tryBecomeOwner());
-            $this->assertTrue($c->isOwner(), 'degraded standalone mode acts as owner');
-            // A repeat attempt (log-once already spent) must stay owner.
-            $this->assertTrue($c->tryBecomeOwner());
-            $this->assertTrue($c->isOwner());
+            $this->assertFalse($c->tryBecomeOwner(), 'unopenable election lock refuses ownership (fail closed)');
+            $this->assertFalse($c->isOwner(), 'degraded never acts as owner');
+            // Repeat attempts stay refused: the fixed clock sits inside the
+            // cached reprobe window, and a healed-path surprise must not flip
+            // a degraded worker into ownership.
+            $this->assertFalse($c->tryBecomeOwner());
+            $this->assertFalse($c->tryBecomeOwner());
+
+            $logged = (string) file_get_contents($log);
+            $this->assertStringContainsString(self::REPROBE_FRAG, $logged);
+            $this->assertSame(1, substr_count($logged, self::REPROBE_FRAG), 'refusal is named once per process');
         } finally {
             ini_set('error_log', (string) $prev);
         }
+    }
+
+    /**
+     * phlix-anidb-047 acceptance probe: the fail-closed refusal is cached for
+     * one packet interval, asserted through the filesystem side effect of the
+     * probe (the lock file only appears when an open actually happens). After
+     * the window elapses the healed path is opened again and ownership is won.
+     * Red at the parent, which re-probed (and in this shape, would succeed)
+     * on every single call.
+     */
+    public function test_degraded_refusal_is_cached_for_one_packet_interval(): void
+    {
+        $sub = $this->dir . '/locked';
+        mkdir($sub, 0700);
+        chmod($sub, 0500); // readable/searchable, not writable: fopen('c') fails EACCES
+        $lock = $sub . '/' . self::OWNER_FILE;
+        $now = 1000.0;
+        $c = new FileUdpCoordinator($sub, static function () use (&$now): float {
+            return $now;
+        });
+
+        $prev = ini_set('error_log', $this->dir . '/refusal.log');
+        try {
+            $this->assertFalse($c->tryBecomeOwner());
+            chmod($sub, 0700); // the path heals immediately after the first refusal
+
+            $this->assertFalse($c->tryBecomeOwner(), 'a cached refusal must not re-probe within the interval');
+            clearstatcache();
+            $this->assertFileDoesNotExist($lock, 'no open attempt happened while cached');
+
+            $now = 1004.001; // past OWNER_LOCK_REPROBE_SEC (the AniDB minimum packet interval)
+            $this->assertTrue($c->tryBecomeOwner(), 'one reprobe per interval, then the healed lock is won');
+            clearstatcache();
+            $this->assertFileExists($lock);
+        } finally {
+            chmod($sub, 0700);
+            ini_set('error_log', (string) $prev);
+        }
+    }
+
+    /**
+     * phlix-anidb-017 back-pressure: the degraded state is tied to the flood
+     * ledger. A worker that cannot prove it is not part of a 14-owner fan-out
+     * must never stamp solo reservations into the shared pacing window; the
+     * full-interval pay IS the back-pressure. Red at the parent, where the
+     * degraded (or just ownerless) worker returned 0.0 and wrote the ledger.
+     */
+    public function test_degraded_coordinator_never_stamps_the_shared_ledger(): void
+    {
+        // The lock path is occupied by a directory: fopen('c') fails EISDIR
+        // while the LEDGER would be perfectly openable — degraded is the only
+        // thing that can stop the reservation.
+        mkdir($this->dir . '/' . self::OWNER_FILE);
+        $c = new FileUdpCoordinator($this->dir, static fn (): float => 1000.0);
+
+        $prev = ini_set('error_log', $this->dir . '/refusal.log');
+        try {
+            $this->assertFalse($c->tryBecomeOwner());
+            $this->assertSame(4.0, $c->reserveSendSlot(4.0), 'degraded pays the full interval alone');
+            $this->assertSame(4.0, $c->reserveSendSlot(4.0));
+            clearstatcache();
+            $this->assertFileDoesNotExist(
+                $this->dir . '/' . self::LEDGER_FILE,
+                'a degraded worker never touches the shared flood ledger',
+            );
+        } finally {
+            ini_set('error_log', (string) $prev);
+        }
+    }
+
+    /**
+     * Client-end fail-closed: with a degraded coordinator the transport must
+     * never open and sends must fall back to null (cache/offline path).
+     * Red at the parent: the old degraded arm claimed ownership, opened the
+     * socket, and sentCommand proceeded into the auth flow.
+     */
+    public function test_client_refuses_transport_when_coordinator_fails_closed(): void
+    {
+        $file = $this->dir . '/not-a-dir';
+        file_put_contents($file, 'x');
+        $coordinator = new FileUdpCoordinator($file);
+
+        $transport = new CountingTransport();
+        $client = new UdpClient(
+            ['username' => 'u', 'api_key' => 'k'],
+            $transport,
+            new NoWaitWaiter(),
+            null,
+            null,
+            $coordinator,
+        );
+
+        $prev = ini_set('error_log', $this->dir . '/refusal.log');
+        try {
+            $client->open();
+            $this->assertNull($client->sendCommand('ANIME aid=1'));
+            $this->assertSame(0, $transport->opens);
+            $this->assertSame(0, $transport->sends);
+        } finally {
+            ini_set('error_log', (string) $prev);
+        }
+    }
+
+    /**
+     * phlix-anidb-047 conviction: a worker that lost the flock parks its open
+     * handle, so repeats of tryBecomeOwner cost one flock() — not the
+     * open→flock→close sequence. Proven by side effect: after the owner's file
+     * is unlinked, a FRESH PROBE would recreate the lock file and win the
+     * flock (the parent did exactly that); the cached observer creates nothing.
+     * Prompt takeover (ANI-S23) still lands immediately once the old holder
+     * releases, via the probe re-open on the healed path.
+     */
+    public function test_parked_observer_answers_without_reopening_the_lock_file(): void
+    {
+        $lock = $this->dir . '/' . self::OWNER_FILE;
+        $a = new FileUdpCoordinator($this->dir);
+        $b = new FileUdpCoordinator($this->dir);
+        $this->assertTrue($a->tryBecomeOwner());
+        $this->assertFalse($b->tryBecomeOwner());
+
+        unlink($lock);
+        $this->assertFalse($b->tryBecomeOwner(), 'the parked observer must not re-probe while the lock is still held');
+        clearstatcache();
+        $this->assertFileDoesNotExist($lock, 'no cached re-check may create the lock file');
+
+        $a->release();
+        $this->assertTrue($b->tryBecomeOwner(), 'takeover stays prompt once the lock frees');
+        $this->assertTrue($b->isOwner());
+    }
+
+    /**
+     * Observer promotion integrity: winning a flock on an ORPHANED inode after
+     * the lock file was replaced underneath would fake a second owner while a
+     * fresh holder owns the real path. The dev/ino guard discards the observer
+     * instead; the worker falls through to a normal probe. Green at the parent
+     * by different machinery — this test pins the guard as a mutation convict.
+     */
+    public function test_parked_observer_never_promotes_to_a_replaced_inode(): void
+    {
+        $lock = $this->dir . '/' . self::OWNER_FILE;
+        $orphan = $this->dir . '/' . self::OWNER_FILE . '.orphan';
+        $a = new FileUdpCoordinator($this->dir);
+        $this->assertTrue($a->tryBecomeOwner());
+
+        $b = new FileUdpCoordinator($this->dir);
+        $this->assertFalse($b->tryBecomeOwner()); // observer parked on the original inode
+
+        rename($lock, $orphan);          // original inode leaves the path, still locked by $a
+        file_put_contents($lock, '');    // a replacement inode at the path, unlocked
+        $a->release();                   // original inode's flock frees — a naive re-check would grab it
+
+        $c = new FileUdpCoordinator($this->dir);
+        $this->assertTrue($c->tryBecomeOwner(), 'a fresh worker owns the replacement inode');
+
+        $this->assertFalse($b->tryBecomeOwner(), 'the observer must not promote onto a different inode than the path names');
+        $this->assertFalse($b->isOwner());
+        $this->assertSame(
+            1,
+            (int) $a->isOwner() + (int) $b->isOwner() + (int) $c->isOwner(),
+            'exactly one owner while $c holds the socket',
+        );
+
+        $c->release();
+        $this->assertTrue($b->tryBecomeOwner(), 'after the replacement frees, $b wins it through a fresh probe');
     }
 
     /**
@@ -159,7 +349,7 @@ final class UdpSingleOwnerTest extends TestCase
             $this->assertLessThan(2.0, $elapsed, 'the LOCK_NB retry window must bound the wait');
             $this->assertSame(
                 '',
-                (string) file_get_contents($this->dir . '/anidb-udp-ledger'),
+                (string) file_get_contents($this->dir . '/' . self::LEDGER_FILE),
                 'a declined reservation writes no slot into the shared ledger',
             );
 
@@ -191,7 +381,7 @@ final class UdpSingleOwnerTest extends TestCase
             $this->assertSame(0.0, $coordinator->reserveSendSlot(4.0), 'empty ledger reserves now');
             $this->assertSame(
                 '1000.000000',
-                (string) file_get_contents($this->dir . '/anidb-udp-ledger'),
+                (string) file_get_contents($this->dir . '/' . self::LEDGER_FILE),
                 'the retry that won must have run the read-modify-write',
             );
             // No decline ever logged: the error_log file was never created; absence is the assertion.
@@ -228,7 +418,7 @@ PHP;
         $readyPath = $this->dir . '/ledger-decoy.ready';
         file_put_contents($scriptPath, $script);
 
-        $proc = proc_open([PHP_BINARY, $scriptPath, $this->dir . '/anidb-udp-ledger', $readyPath, (string) $holdUs], [], $pipes);
+        $proc = proc_open([PHP_BINARY, $scriptPath, $this->dir . '/' . self::LEDGER_FILE, $readyPath, (string) $holdUs], [], $pipes);
         $this->assertNotFalse($proc, 'could not start the ledger decoy');
 
         $deadline = microtime(true) + 5.0;

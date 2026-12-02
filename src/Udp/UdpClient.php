@@ -345,7 +345,13 @@ final class UdpClient
      * With a coordinator, exactly one process host-wide owns the socket; the
      * rest never open one and every send returns null (callers fall back to
      * the offline title dump / cache). Ownership is retried on each call so a
-     * surviving worker takes over when the owner dies.
+     * surviving worker takes over when the owner dies. Since phlix-anidb-017
+     * a refusal also covers the case where the election lock itself cannot be
+     * opened: the coordinator fails CLOSED, and opening a transport here
+     * would be exactly the standalone fan-out this gate exists to prevent.
+     * Negatives are cached per packet interval (phlix-anidb-047) — a parked
+     * observer handle keeps takeover prompt while losing workers stop paying
+     * for an open/flock/close sequence on every send.
      */
     public function ensureOwnership(): bool
     {

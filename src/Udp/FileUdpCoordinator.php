@@ -1,7 +1,8 @@
 <?php
 
 /**
- * flock()-based {@see UdpCoordinatorInterface}.
+ * flock()-based {@see UdpCoordinatorInterface}: fail-closed owner election
+ * with a cached negative (phlix-anidb-017, phlix-anidb-047).
  *
  * @copyright 2026 Joe Huss <detain@interserver.net>
  * @license   MIT
@@ -15,7 +16,19 @@ namespace Phlix\Anidb\Udp;
  *
  * - Ownership: a non-blocking exclusive flock on `anidb-udp-owner.lock`, held
  *   for the life of the owning process. The kernel releases it when the owner
- *   dies, so a surviving worker takes over on its next attempt.
+ *   dies, so a surviving worker takes over on its next attempt. The election
+ *   FAILS CLOSED (phlix-anidb-017): when the lock cannot be opened nobody
+ *   owns the socket and sends are refused. Degrading to "standalone owner"
+ *   — the old behaviour — turned every worker into an owner at once: ~14
+ *   processes, 14 source ports, exactly the multi-port pattern AniDB bans.
+ * - Cached negatives (phlix-anidb-047): a worker that loses the flock parks
+ *   its open handle as an OBSERVER and re-checks it with a single flock()
+ *   call per attempt (promotion also verifies the path still names the
+ *   inode it locked, so a replaced lock file can never be "owned" by two
+ *   processes). This keeps prompt takeover (ANI-S23) while removing the
+ *   open→flock→close probe sequence from every non-owner send. A worker that
+ *   could not open the lock at all caches that refusal for one packet
+ *   interval (`OWNER_LOCK_REPROBE_SEC`).
  * - Ledger: `anidb-udp-ledger` holds the wall-clock time of the last reserved
  *   slot. Reservation runs under an exclusive flock so concurrent processes
  *   serialise: each gets `max(now, last + interval)` and writes it back. The
@@ -35,6 +48,15 @@ final class FileUdpCoordinator implements UdpCoordinatorInterface
     private const LEDGER_FILE = 'anidb-udp-ledger';
 
     /**
+     * How long a failed "open the election lock" probe is cached before the
+     * lock path is opened again (phlix-anidb-047). One packet interval: no
+     * send may legally happen faster than this anyway, so re-probing more
+     * often buys nothing while every uncached attempt costs the full
+     * mkdir/fopen/flock/close sequence on every worker's send gate.
+     */
+    private const OWNER_LOCK_REPROBE_SEC = 4.0;
+
+    /**
      * Bounded non-blocking attempts to take the ledger lock before the
      * reservation is declined (phlix-anidb-018). Five attempts spread over
      * ~160 ms serialise the microsecond-scale read-modify-write of healthy
@@ -47,13 +69,33 @@ final class FileUdpCoordinator implements UdpCoordinatorInterface
     /** @var resource|null */
     private $ownerHandle = null;
 
+    /**
+     * Handle parked by a probe that opened the lock file but lost the flock
+     * (phlix-anidb-047): kept open so the next attempt re-checks ownership
+     * with one flock() call instead of an open sequence.
+     *
+     * @var resource|null
+     */
+    private $observerHandle = null;
+
     private bool $degradedLogged = false;
 
     /** True once the ledger-decline notice has been logged (log-once, as for the degraded owner lock). */
     private bool $ledgerDeclineLogged = false;
 
-    /** True once coordination proved impossible; this process then runs standalone (acts as owner). */
+    /**
+     * True while the election lock could not be opened (phlix-anidb-017).
+     * Cleared by the next successful open. A degraded process never owns the
+     * socket, and {@see self::reserveSendSlot()} refuses to stamp the shared
+     * ledger while degraded.
+     */
     private bool $degraded = false;
+
+    /**
+     * Not-before horizon (clock-seam time) for the next open attempt after a
+     * failed one; 0.0 means "no cached refusal" (phlix-anidb-047).
+     */
+    private float $degradedReprobeNotBefore = 0.0;
 
     /** @var callable(): float */
     private $clock;
@@ -73,43 +115,42 @@ final class FileUdpCoordinator implements UdpCoordinatorInterface
             return true;
         }
 
-        if (!is_dir($this->dir)) {
-            @mkdir($this->dir, 0700, true);
-        }
-
-        $handle = @fopen($this->dir . '/' . self::OWNER_FILE, 'c');
-        if ($handle === false) {
-            // Coordination is impossible (unwritable dir). Degrade to the
-            // pre-ANI-S23 standalone behaviour rather than disable AniDB for
-            // every worker; log once per process.
-            $this->degraded = true;
-            if (!$this->degradedLogged) {
-                $this->degradedLogged = true;
-                error_log('AniDB UDP: owner lock unavailable in "' . $this->dir
-                    . '"; running without cross-process single-owner election.');
+        if ($this->observerHandle !== null) {
+            if ($this->promoteObserver()) {
+                return true;
             }
-
-            return true;
+            if ($this->observerHandle !== null) {
+                // Still locked by someone else: one flock() was all it cost.
+                return false;
+            }
+            // Observer discarded (lock file replaced underneath us): fall
+            // through and probe the path again.
         }
 
-        if (!flock($handle, LOCK_EX | LOCK_NB)) {
-            fclose($handle);
-
+        if (($this->clock)() < $this->degradedReprobeNotBefore) {
+            // Cached fail-closed refusal (phlix-anidb-047): the lock path was
+            // unopenable less than one packet interval ago.
             return false;
         }
 
-        $this->ownerHandle = $handle;
-
-        return true;
+        return $this->probeOwnership();
     }
 
     public function isOwner(): bool
     {
-        return $this->ownerHandle !== null || $this->degraded;
+        return $this->ownerHandle !== null;
     }
 
     public function reserveSendSlot(float $intervalSec): float
     {
+        if ($this->degraded) {
+            // Degraded state is tied to the flood ledger (phlix-anidb-017):
+            // while we cannot even prove we are not one of fourteen standalone
+            // "owners", a solo reservation must not be written into the shared
+            // pacing window. Paying the full interval alone is the back-pressure.
+            return $intervalSec;
+        }
+
         $handle = @fopen($this->dir . '/' . self::LEDGER_FILE, 'c+');
         if ($handle === false) {
             // Cannot read the shared ledger: pay the full interval rather
@@ -152,6 +193,87 @@ final class FileUdpCoordinator implements UdpCoordinatorInterface
         } finally {
             fclose($handle);
         }
+    }
+
+    /**
+     * Run the mkdir/open/flock sequence once: win the lock, park as observer,
+     * or (lock unopenable) fail closed for one reprobe window.
+     */
+    private function probeOwnership(): bool
+    {
+        if (!is_dir($this->dir)) {
+            @mkdir($this->dir, 0700, true);
+        }
+
+        $handle = @fopen($this->dir . '/' . self::OWNER_FILE, 'c');
+        if ($handle === false) {
+            // phlix-anidb-017: fail CLOSED. Coordination cannot be proven and
+            // the election lock cannot be opened, so this process refuses
+            // ownership; the send gate then falls back to cache/offline data
+            // exactly like any other non-owner. The old arm returned true and
+            // made every degraded worker a standalone owner, fan-out the
+            // single-owner election exists to prevent.
+            $this->degraded = true;
+            if (!$this->degradedLogged) {
+                $this->degradedLogged = true;
+                error_log('AniDB UDP: owner lock in "' . $this->dir
+                    . '" is not openable; refusing AniDB sends until the election lock heals (fail-closed, no standalone fan-out).');
+            }
+            $this->degradedReprobeNotBefore = ($this->clock)() + self::OWNER_LOCK_REPROBE_SEC;
+
+            return false;
+        }
+
+        // A successful open proves the lock path is healthy again.
+        $this->degraded = false;
+        $this->degradedReprobeNotBefore = 0.0;
+
+        if (!flock($handle, LOCK_EX | LOCK_NB)) {
+            // phlix-anidb-047: park the handle instead of closing it. The
+            // next attempt re-checks this same lock with one flock() syscall,
+            // which keeps takeover prompt (ANI-S23) while the cached
+            // negative removes the open sequence from every send gate.
+            $this->observerHandle = $handle;
+
+            return false;
+        }
+
+        $this->ownerHandle = $handle;
+
+        return true;
+    }
+
+    /**
+     * Try to turn the parked observer handle into ownership without re-opening
+     * anything (phlix-anidb-047). Returns false and either keeps the observer
+     * parked (still locked) or discards it (the path no longer names the
+     * locked inode, so "owning" it would be a fiction — two processes on one
+     * socket file cannot both be owner once a replacement is in play).
+     */
+    private function promoteObserver(): bool
+    {
+        $observer = $this->observerHandle;
+        if ($observer === null) {
+            return false;
+        }
+
+        if (!flock($observer, LOCK_EX | LOCK_NB)) {
+            return false;
+        }
+
+        $path = @stat($this->dir . '/' . self::OWNER_FILE);
+        $open = fstat($observer);
+        if ($path === false || $open === false || $path['dev'] !== $open['dev'] || $path['ino'] !== $open['ino']) {
+            fclose($observer);
+            $this->observerHandle = null;
+
+            return false;
+        }
+
+        $this->ownerHandle = $observer;
+        $this->observerHandle = null;
+
+        return true;
     }
 
     /**

@@ -63,8 +63,13 @@ Consumption happens through the host metadata registry instead:
 3. **Consumption.** The host's `SourceRegistry` is consulted during
    metadata resolution by `Phlix\Media\Metadata\Resolution\PluginSourceConsultation`
    and drained in the background by `Phlix\Media\Metadata\Enrichment\PluginMetadataEnricher`;
-   both call the registered source's `search()`, `getDetails()` and
-   `getImages()` — exactly the triad the adapter implements. This is the only
+   the consultation path currently drives `search()` → `getDetails()` on the
+   registered source (details mapped through `FieldMappers::fromGeneric`, with
+   ratings extracted). The contract's third leg — `getImages()`, declared by
+   `Phlix\Shared\Metadata\MetadataSourceInterface` and bridged by the adapter —
+   is NOT yet consumed by the plugin-source path: the only host consumer of
+   `getImages()` is the container `MetadataManager`, and it calls that on
+   built-in providers, not plugin sources. This is the only
    route: the plugin no longer registers anything with the container
    `MetadataManager` (that path was a speculative self-registration the host
    never needed once the typed SourceRegistry route landed).

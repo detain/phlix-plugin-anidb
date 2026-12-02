@@ -19,7 +19,7 @@ phlix-plugin-anidb/
 ├── plugin.json
 ├── src/
 │   ├── AnidbMetadataProvider.php      # Implements LifecycleInterface + lookup()
-│   ├── AnidbMetadataProviderAdapter.php  # Adapter for MetadataManager interface
+│   ├── AnidbMetadataProviderAdapter.php  # Adapter for the host MetadataProviderInterface (SourceRegistry route)
 │   ├── Udp/
 │   │   ├── UdpClient.php              # High-level UDP session client (AUTH, flood protection, 506 retry)
 │   │   ├── UdpClientInterface.php     # Transport seam interface

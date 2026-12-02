@@ -14,9 +14,17 @@ use Phlix\Media\Metadata\MetadataProviderInterface;
 
 /**
  * Host-interface adapter that exposes {@see AnidbMetadataProvider} through the
- * server's {@see \Phlix\Media\Metadata\MetadataProviderInterface} contract so
- * the host {@see \Phlix\Media\Metadata\MetadataManager} can actually consume
- * AniDB metadata.
+ * server's {@see \Phlix\Media\Metadata\MetadataProviderInterface} contract.
+ * The adapter is reached solely through the provider's
+ * {@see \Phlix\Shared\Metadata\MetadataSourceInterface} triad: the provider's
+ * `search()` / `getDetails()` / `getImages()` bridge here via
+ * {@see AnidbMetadataProvider::adapter()}, and the host's
+ * `PluginLoader::enable()` registers the PROVIDER (not this adapter) into the
+ * server's `SourceRegistry`. This adapter is NOT registered with the container
+ * `MetadataManager` — the former speculative self-registration was removed
+ * (the container manager has no `unregisterProvider()`, and the typed
+ * SourceRegistry route is the one the host actually drives; see
+ * `docs/HOST_INTEGRATION.md`).
  *
  * ## Why an adapter (and not implement the interface on the provider directly)?
  *

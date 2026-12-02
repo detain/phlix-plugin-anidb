@@ -14,6 +14,7 @@ use Phlix\Anidb\AnidbMetadataProvider;
 use Phlix\Anidb\Dto\AnimeDto;
 use Phlix\Anidb\Udp\UdpClient;
 use Phlix\Anidb\Udp\UdpClientInterface;
+use Phlix\Anidb\Udp\UdpCoordinatorInterface;
 use Phlix\Anidb\Udp\WaiterInterface;
 use PHPUnit\Framework\TestCase;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -921,9 +922,22 @@ final class AnidbMetadataProviderMethodsTest extends TestCase
             ['500 LOGIN FAILED', '200 SESSIONKEY LOGIN ACCEPTED', '203 LOGGED OUT'],
         );
 
-        $provider = new AnidbMetadataProvider(
-            ['username' => 'user.a', 'api_key' => 'key.a', 'use_title_dump' => false, 'title_dump_url' => 'http://example.com/anime-titles.dat.gz'],
-        );
+        // Hermetic ledger: this test's arithmetic is about the PER-INSTANCE
+        // floor/cooldown clock, so its ladder must reserve in a FRESH shared
+        // ledger (first press pays zero wait); otherwise another test's stamp
+        // in the default cache dir shifts the fake clock and blurs the 60 s
+        // cooldown boundary this test pins.
+        $dir = sys_get_temp_dir() . '/anidb-floor-' . bin2hex(random_bytes(6));
+        mkdir($dir, 0700);
+
+        try {
+            $provider = new AnidbMetadataProvider([
+                'username' => 'user.a',
+                'api_key' => 'key.a',
+                'cache_dir' => $dir,
+                'use_title_dump' => false,
+                'title_dump_url' => 'http://example.com/anime-titles.dat.gz',
+            ]);
 
         $first = $provider->testCredentials([], $ladder['transport'], $ladder['waiter'], $ladder['clock']);
         $this->assertFalse($first['success']);
@@ -959,6 +973,12 @@ final class AnidbMetadataProviderMethodsTest extends TestCase
         $this->assertTrue($fourth['success']);
         $this->assertCount(3, $ladder['transport']->sent, 'AUTH, (retry)AUTH, LOGOUT');
         $this->assertSame(1, $ladder['transport']->openCount, 'the ladder client persisted across all four presses');
+        } finally {
+            foreach (glob($dir . '/*') ?: [] as $f) {
+                @unlink($f);
+            }
+            @rmdir($dir);
+        }
     }
 
     /**
@@ -988,16 +1008,193 @@ final class AnidbMetadataProviderMethodsTest extends TestCase
     }
 
     /**
+     * MAJOR-1 fix pin (verdict S-anidb-30-r1): EVERY datagram the ladder
+     * sends must first reserve a slot through the pacing coordinator —
+     * including the very first packet, which the fresh client's own gate
+     * never delays. The fake coordinator records through a shared by-ref
+     * event log, so the strict [reserve, send, reserve, send] interleave
+     * proves order AND completeness, and it proves the election-free law
+     * of the pacing-only wrapper: any tryBecomeOwner()/isOwner()/release()
+     * that reached the coordinator would appear in the same log and
+     * shatter the sequence (the adapter must answer election locally).
+     */
+    public function test_test_credentials_ladder_reserves_a_shared_slot_before_every_datagram(): void
+    {
+        $events = [];
+        $record = static function (string $event) use (&$events): void {
+            $events[] = $event;
+        };
+
+        $ladder = self::credentialTestScaffold(
+            ['200 SESSIONKEY LOGIN ACCEPTED', '203 LOGGED OUT'],
+            static function () use ($record): void {
+                $record('send');
+            },
+        );
+        $probe = self::pacingProbe(static function () use ($record): void {
+            $record('reserve');
+        });
+
+        $provider = new AnidbMetadataProvider(
+            ['username' => 'typed.user', 'api_key' => 'typed.key', 'use_title_dump' => false, 'title_dump_url' => 'http://example.com/anime-titles.dat.gz'],
+        );
+
+        $result = $provider->testCredentials(
+            [],
+            $ladder['transport'],
+            $ladder['waiter'],
+            $ladder['clock'],
+            $probe,
+        );
+
+        $this->assertTrue($result['success']);
+        $this->assertSame(
+            ['reserve', 'send', 'reserve', 'send'],
+            $events,
+            'every ladder datagram is preceded by exactly one ledger reservation, and nothing else consults the coordinator',
+        );
+        $this->assertSame(2, $probe->reservations);
+        $this->assertSame(0, $probe->electionCalls, 'the pacing-only wrapper must never delegate the election');
+        $this->assertSame(0, $probe->releases, 'the ladder must never release the live session election lock');
+    }
+
+    /**
+     * MAJOR-1 host-shape pin: the Test host (PHP-DI make()) builds a FRESH
+     * provider per press, so the per-instance floor stamp starts empty and
+     * only the on-disk anidb-udp-ledger can pace a rebuilt ladder against
+     * the packets its predecessor sent. Press one through provider A (no
+     * transport injected → the ctor's shared FileUdpCoordinator), then a
+     * brand-new provider B over the same cache dir: B's very first ladder
+     * packet must pay a ledger reservation of one full interval. The absence
+     * of an owner-lock file pins the companion law — pacing enrollment
+     * happened WITHOUT touching the election.
+     */
+    public function test_a_fresh_provider_ladder_defers_to_the_ledger_written_by_the_previous_instance(): void
+    {
+        $dir = sys_get_temp_dir() . '/anidb-ledger-cross-' . bin2hex(random_bytes(6));
+        $this->assertTrue(mkdir($dir, 0700, true) || is_dir($dir));
+
+        try {
+            $settings = [
+                'username' => 'stored.user',
+                'api_key' => 'stored.key',
+                'use_title_dump' => false,
+                'title_dump_url' => 'http://example.com/anime-titles.dat.gz',
+                'cache_dir' => $dir,
+            ];
+
+            $first = self::credentialTestScaffold(['500 LOGIN FAILED']);
+            $providerA = new AnidbMetadataProvider($settings);
+            $resultA = $providerA->testCredentials([], $first['transport'], $first['waiter'], $first['clock']);
+            $this->assertFalse($resultA['success']);
+            $this->assertSame([], $first['waiter']->waits, 'a fresh ledger costs no reservation');
+            $this->assertFileExists($dir . '/anidb-udp-ledger', 'the reservation survives the instance on disk');
+
+            $second = self::credentialTestScaffold(['500 LOGIN FAILED']);
+            $providerB = new AnidbMetadataProvider($settings);
+            $resultB = $providerB->testCredentials([], $second['transport'], $second['waiter'], $second['clock']);
+            $this->assertFalse($resultB['success']);
+
+            $paid = array_sum($second['waiter']->waits);
+            $this->assertGreaterThan(3.0, $paid, 'the rebuilt ladder must defer behind the previous instance\'s ledger slot');
+            $this->assertLessThanOrEqual(4.0, $paid, 'one flood interval is the ceiling for a single cross-instance reservation');
+            $this->assertCount(1, $second['transport']->sent, 'the reservation was paid, then the packet went out');
+
+            $this->assertFileDoesNotExist(
+                $dir . '/anidb-udp-owner.lock',
+                'ledger pacing must not consult the owner election (the ladder is pacing-only enrolled)',
+            );
+        } finally {
+            @unlink($dir . '/anidb-udp-ledger');
+            @rmdir($dir);
+        }
+    }
+
+    /**
+     * MINOR-2 arms: 503 CLIENT VERSION OUTDATED is a refusal but NOT a
+     * ban-class line — the README "Upstream status" pointer belongs to the
+     * 504/555 regex only.
+     */
+    public function test_test_credentials_outdated_client_failure_carries_no_readme_pointer(): void
+    {
+        $ladder = self::credentialTestScaffold(['503 CLIENT VERSION OUTDATED']);
+
+        $provider = new AnidbMetadataProvider(
+            ['username' => 'typed.user', 'api_key' => 'typed.key', 'use_title_dump' => false, 'title_dump_url' => 'http://example.com/anime-titles.dat.gz'],
+        );
+
+        $result = $provider->testCredentials([], $ladder['transport'], $ladder['waiter'], $ladder['clock']);
+
+        $this->assertFalse($result['success']);
+        $this->assertSame('AniDB AUTH failed: client version outdated', $result['message']);
+        $this->assertStringNotContainsString('README', $result['message']);
+    }
+
+    /**
+     * MINOR-2 arms: 555 BANNED exercises the SECOND alternative of the
+     * pointer regex (the 504 pin above only proves the first) — the
+     * temporary-ban line must append the README "Upstream status" pointer
+     * with the scrubbed server detail in between.
+     */
+    public function test_test_credentials_temp_ban_failure_takes_the_second_pointer_alternative(): void
+    {
+        $ladder = self::credentialTestScaffold(['555 BANNED flood detected']);
+
+        $provider = new AnidbMetadataProvider(
+            ['username' => 'typed.user', 'api_key' => 'typed.key', 'use_title_dump' => false, 'title_dump_url' => 'http://example.com/anime-titles.dat.gz'],
+        );
+
+        $result = $provider->testCredentials([], $ladder['transport'], $ladder['waiter'], $ladder['clock']);
+
+        $this->assertFalse($result['success']);
+        $this->assertSame(
+            'AniDB AUTH failed: temporarily banned — BANNED flood detected'
+            . ' — see the plugin README, section "Upstream status".',
+            $result['message'],
+        );
+    }
+
+    /**
+     * MINOR-2 arms: a null (timed-out) AUTH reply surfaces the UDP stack's
+     * own no-response line with no pointer, and — unlike the permanent 5xx
+     * refusals — arms no cooldown: the next press past the floor gets a
+     * fresh ladder attempt, not the suppression refusal. The timeout is
+     * transient by UdpClient's notePermanentAuthRefusal taxonomy, and the
+     * button must inherit that posture.
+     */
+    public function test_test_credentials_timeout_reply_is_transient_and_arms_no_cooldown(): void
+    {
+        $ladder = self::credentialTestScaffold([null, '200 SESSIONKEY LOGIN ACCEPTED', '203 LOGGED OUT']);
+
+        $provider = new AnidbMetadataProvider(
+            ['username' => 'typed.user', 'api_key' => 'typed.key', 'use_title_dump' => false, 'title_dump_url' => 'http://example.com/anime-titles.dat.gz'],
+        );
+
+        $first = $provider->testCredentials([], $ladder['transport'], $ladder['waiter'], $ladder['clock']);
+        $this->assertFalse($first['success']);
+        $this->assertSame('AniDB AUTH: no response (timeout or network failure)', $first['message']);
+        $this->assertStringNotContainsString('README', $first['message']);
+        $this->assertCount(1, $ladder['transport']->sent);
+
+        $ladder['state']->t = 1005.0;
+        $second = $provider->testCredentials([], $ladder['transport'], $ladder['waiter'], $ladder['clock']);
+        $this->assertTrue($second['success'], 'a timeout must not arm the post-refusal cooldown');
+        $this->assertSame(1, $ladder['transport']->openCount, 'the ladder client persisted across the retry');
+    }
+
+    /**
      * Shared scaffolding for the credential-test ladder: a recording fake
      * transport, a fast-forwarding waiter and a matching hand-settable clock.
      * The waiter advances the shared clock by exactly the requested seconds,
      * so the 4 s flood gate converges instantly instead of spinning wall time.
+     * The optional $onSend closure lets a test observe the send/reserve
+     * interleaving across two objects (closure-captured by reference).
      *
      * @param list<string|null> $responses Scripted AUTH-stage replies.
      *
-     * @return array{transport: UdpClientInterface&object{sent: list<string>, openCount: int, closed: bool}, waiter: WaiterInterface, clock: (callable(): float), state: \stdClass}
+     * @return array{transport: UdpClientInterface&object{sent: list<string>, openCount: int, closed: bool}, waiter: WaiterInterface&object{waits: list<float>}, clock: (callable(): float), state: \stdClass}
      */
-    private static function credentialTestScaffold(array $responses): array
+    private static function credentialTestScaffold(array $responses, ?\Closure $onSend = null): array
     {
         $state = new \stdClass();
         $state->t = 1000.0;
@@ -1007,24 +1204,31 @@ final class AnidbMetadataProviderMethodsTest extends TestCase
         };
 
         $waiter = new class ($state) implements WaiterInterface {
+            /** @var list<float> Seconds the flood gate asked to sleep. */
+            public array $waits = [];
+
             public function __construct(private \stdClass $state)
             {
             }
 
             public function wait(float $seconds): void
             {
+                $this->waits[] = $seconds;
                 $this->state->t += $seconds;
             }
         };
 
-        $transport = new class ($responses) implements UdpClientInterface {
+        $onSend ??= static function (): void {
+        };
+
+        $transport = new class ($responses, $onSend) implements UdpClientInterface {
             /** @var list<string> */
             public array $sent = [];
             public int $openCount = 0;
             public bool $closed = false;
 
             /** @param list<string|null> $responses */
-            public function __construct(private array $responses)
+            public function __construct(private array $responses, private \Closure $onSend)
             {
             }
 
@@ -1035,6 +1239,7 @@ final class AnidbMetadataProviderMethodsTest extends TestCase
 
             public function send(string $data): ?string
             {
+                ($this->onSend)();
                 $this->sent[] = $data;
 
                 return array_shift($this->responses);
@@ -1057,5 +1262,54 @@ final class AnidbMetadataProviderMethodsTest extends TestCase
         };
 
         return ['transport' => $transport, 'waiter' => $waiter, 'clock' => $clock, 'state' => $state];
+    }
+
+    /**
+     * A fake pacing coordinator that timestamps every interaction through the
+     * given recorder closure (tests share the recorder with their fake
+     * transport, so order across the two objects is observable) and counts
+     * the election/release calls that the LadderPacingCoordinator must
+     * answer locally and never delegate.
+     *
+     * @return UdpCoordinatorInterface&object{reservations: int, electionCalls: int, releases: int}
+     */
+    private static function pacingProbe(\Closure $onReserve): UdpCoordinatorInterface
+    {
+        return new class ($onReserve) implements UdpCoordinatorInterface {
+            public int $reservations = 0;
+            public int $electionCalls = 0;
+            public int $releases = 0;
+
+            public function __construct(private \Closure $onReserve)
+            {
+            }
+
+            public function tryBecomeOwner(): bool
+            {
+                $this->electionCalls++;
+
+                return true;
+            }
+
+            public function isOwner(): bool
+            {
+                $this->electionCalls++;
+
+                return true;
+            }
+
+            public function reserveSendSlot(float $intervalSec): float
+            {
+                $this->reservations++;
+                ($this->onReserve)();
+
+                return 0.0;
+            }
+
+            public function release(): void
+            {
+                $this->releases++;
+            }
+        };
     }
 }

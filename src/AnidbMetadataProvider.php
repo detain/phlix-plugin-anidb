@@ -17,9 +17,11 @@ use Phlix\Anidb\TitleDump\TitleDumpManager;
 use Phlix\Anidb\TitleDump\TitleDumpUrlMigration;
 use Phlix\Anidb\Udp\CooperativeWaiter;
 use Phlix\Anidb\Udp\FileUdpCoordinator;
+use Phlix\Anidb\Udp\LadderPacingCoordinator;
 use Phlix\Anidb\Udp\SocketUdpClient;
 use Phlix\Anidb\Udp\UdpClient;
 use Phlix\Anidb\Udp\UdpClientInterface;
+use Phlix\Anidb\Udp\UdpCoordinatorInterface;
 use Phlix\Anidb\Udp\WaiterInterface;
 use Phlix\Shared\Metadata\MetadataSourceInterface;
 use Phlix\Shared\Plugin\LifecycleInterface;
@@ -92,15 +94,19 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
      * Minimum interval between admin credential tests, in seconds
      * (phlix-anidb-029).
      *
-     * AniDB's 555 exists to punish burst traffic, and every packet a test
-     * costs is 4 s apart INSIDE the ladder client — but each Test-button call
-     * arrives at the provider fresh, so a per-process stamp keeps repeated
-     * presses from bypassing even that floor. Named to mirror the UDP stack's
-     * own flood-protection interval; the ladder client is deliberately NOT
-     * enrolled in the cross-process owner election (it is an extra socket and
-     * must not be gated by unrelated lookup traffic), so this floor is the
-     * test path's own courtesy — documented in the README "Testing
-     * credentials" section.
+     * AniDB's 555 exists to punish burst traffic. The pacing guarantee that
+     * holds ACROSS presses is the shared anidb-udp-ledger: the ladder client
+     * is enrolled through {@see LadderPacingCoordinator}, so every ladder
+     * datagram reserves ≥4 s against all other AniDB traffic on this host
+     * even when the host builds a fresh provider per Test-button call. This
+     * stamp is the additional PER-INSTANCE courtesy: while one provider
+     * instance stays alive, repeated presses are refused outright — zero
+     * packets — instead of each paying ledger waits for datagrams the admin
+     * just re-clicked. The ladder client is deliberately NOT enrolled in the
+     * cross-process owner election (it is an extra socket and must not be
+     * gated by unrelated lookup traffic); its spacing is a host-wide ledger
+     * matter. Named to mirror the UDP stack's own flood-protection interval;
+     * documented in the README "Testing credentials" section.
      */
     private const CREDENTIAL_TEST_MIN_INTERVAL_SEC = 4.0;
 
@@ -207,6 +213,18 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
     private ?array $credentialTestSessionCreds = null;
 
     private float $lastCredentialTestAt = 0.0;
+
+    /**
+     * The shared pacing coordinator built by the constructor for the default
+     * (production) transport, or null when a transport/session was injected.
+     *
+     * Kept as a property (verdict S-anidb-30-r1, MAJOR-1) so the credential
+     * ladder can reserve its datagrams in the SAME anidb-udp-ledger via
+     * {@see LadderPacingCoordinator} — the host builds a fresh provider per
+     * Test-button press, and this ledger is the only spacing that survives
+     * across those rebuilds.
+     */
+    private ?UdpCoordinatorInterface $udpCoordinator = null;
 
     /**
      * Per-instance, per-AID memo of mapped fetchAnimeMetadata() results.
@@ -343,10 +361,13 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
         // ANI-S23: with the default (production) transport, exactly one
         // process host-wide owns the AniDB socket and all packets are paced
         // against a shared ledger. Injected transports/sessions (tests, hosts
-        // with their own owner) stay standalone.
+        // with their own owner) stay standalone. The credential-test ladder
+        // shares this same ledger through a pacing-only adapter — see
+        // testCredentials() and LadderPacingCoordinator.
         $coordinator = $udpSession === null && $udpClient === null
             ? new FileUdpCoordinator($this->cacheDir)
             : null;
+        $this->udpCoordinator = $coordinator;
         $this->udpSession = $udpSession ?? new UdpClient(
             $this->settings,
             $this->udpClient,
@@ -980,8 +1001,10 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
      * — an unchanged secret field arrives empty and MEANS "keep the stored
      * value" — so the guard below fires only when the pair is unusable in
      * BOTH places. On success the session is LOGGED OUT, closing the
-     * ~2-paced-packet round trip (ENCRYPT+AUTH, then LOGOUT — every packet
-     * already rides the UDP stack's 4 s floor).
+     * three-paced-packet round trip on the wire (ENCRYPT, AUTH, then LOGOUT
+     * — two when the server declines encryption; every packet reserves a
+     * slot in the shared anidb-udp-ledger, riding the UDP stack's 4 s floor
+     * against ALL this plugin's AniDB traffic, host-wide).
      *
      * Contract with the host: ALWAYS a structured result, never a throw —
      * the same translate-then-degrade posture as the phlix-anidb-021 lookup
@@ -996,10 +1019,14 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
      * identity, and the README says so.
      *
      * AUTH refusals deliberately keep the ladder client alive so its
-     * cooldown window covers the NEXT press (the retry-within-cooldown
-     * refusal applies to the button exactly as to automated traffic); only
-     * an unexpected Throwable resets it, because its socket state is then
-     * unknowable.
+     * cooldown window covers the NEXT press arriving at the same provider
+     * instance (the retry-within-cooldown refusal applies to the button
+     * exactly as to automated traffic); only an unexpected Throwable resets
+     * it, because its socket state is then unknowable. Hosts that rebuild
+     * the provider per press miss that per-instance cooldown — the shared
+     * ledger is what protects the wire there, because every rebuilt
+     * ladder's packet reserves its spacing against every other AniDB
+     * datagram this host sends.
      *
      * @param array<string, mixed> $submitted Settings from the admin form;
      *     only `username`/`api_key` are read. Non-string values normalize to
@@ -1007,13 +1034,22 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
      * @param UdpClientInterface|null $transport Seam for tests: a fake raw
      *     transport to run the ladder on. Read when the ladder client is
      *     BUILT (first press, or a press whose resolved credentials differ
-     *     from the last press's) and carried by the persisted client after
-     *     that — pass it on every press for clarity. Null in production.
+     *     from the last press's) and carried by the ladder client persisted
+     *     within this provider instance after that — pass it on every press
+     *     for clarity. Null in production.
      * @param WaiterInterface|null $waiter Seam for tests; production builds
      *     the ladder on the provider's own waiter.
      * @param (callable(): float)|null $clock Seam for tests: drives the
      *     repeat-press floor and, on a freshly built ladder, the cooldown
      *     horizon without wall time. Defaults to microtime(true).
+     * @param UdpCoordinatorInterface|null $coordinator Seam for tests: the
+     *     pacing coordinator the ladder's ledger slots are reserved through
+     *     (always wrapped in the election-free LadderPacingCoordinator).
+     *     Null → the shared coordinator the constructor built for the
+     *     production transport, so ladder packets pace against the live
+     *     session's traffic. A provider built with an injected transport or
+     *     session has no shared coordinator, and the ladder then runs
+     *     standalone (its own 4 s gate) unless this seam supplies one.
      *
      * @return array{success: bool, message: string}
      */
@@ -1022,6 +1058,7 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
         ?UdpClientInterface $transport = null,
         ?WaiterInterface $waiter = null,
         ?callable $clock = null,
+        ?UdpCoordinatorInterface $coordinator = null,
     ): array {
         $username = array_key_exists('username', $submitted)
             ? self::normalizeCredential($submitted, 'username')
@@ -1076,6 +1113,14 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
         if ($session === null || $this->credentialTestSessionCreds !== $pair) {
             $this->closeCredentialTestSession();
             $effectiveWaiter = $waiter ?? $this->waiter;
+            // Pacing-only enrollment (verdict S-anidb-30-r1, MAJOR-1): the
+            // seam wins, else the shared coordinator the constructor built.
+            // The adapter delegates reserveSendSlot() to it and answers the
+            // election itself — the ladder must pace against every other
+            // AniDB datagram this host sends (surviving per-press provider
+            // rebuilds through the on-disk ledger) without queueing behind
+            // the owner election.
+            $effectiveCoordinator = $coordinator ?? $this->udpCoordinator;
             $session = new UdpClient(
                 $pair,
                 $transport ?? new SocketUdpClient(
@@ -1087,7 +1132,9 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
                 $effectiveWaiter,
                 null,
                 null,
-                null,
+                $effectiveCoordinator !== null
+                    ? new LadderPacingCoordinator($effectiveCoordinator)
+                    : null,
                 $clock,
             );
             $this->credentialTestSession = $session;
@@ -1101,8 +1148,9 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
             // Known UDP-stack refusal (guard wording, cooldown suppression,
             // parseAuthFailure class, ENCRYPT stage, socket bind): echo the
             // already-scrubbed message. Ladder state survives — an AUTH
-            // refusal armed its cooldown inside the client, and the next
-            // press must meet it there.
+            // refusal armed its cooldown inside the client, and any later
+            // press on this instance must meet it there (across a provider
+            // rebuild the shared ledger carries the spacing instead).
             $message = $refusal->getMessage();
             if (preg_match('/^AniDB AUTH failed: (this client version is banned|temporarily banned)/', $message) === 1) {
                 $message .= ' — see the plugin README, section "Upstream status".';

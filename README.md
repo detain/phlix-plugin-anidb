@@ -73,10 +73,14 @@ one here, and forwards the form's settings map to
 - **Runs a disposable AUTH ladder on the SUBMITTED pair** (an empty or absent
   form field falls back to the stored value, so leaving the secret blank tests
   the stored key). It never re-authenticates the provider's live lookup
-  session, and the ladder keeps its own flood gate, AUTH-refusal cooldown
-  ledger, and a per-process floor of one press per 4 s — repeated clicks are
-  answered with a throttled or `AUTH suppressed: … do not retry within
-  cooldown` refusal instead of more datagrams.
+  session. Every ladder packet reserves its slot in the plugin's shared
+  AniDB pacing ledger, so the test stays ≥4 s apart from ALL other AniDB
+  traffic this host sends — even across the fresh provider instance the host
+  builds per click. Within one provider instance the ladder additionally
+  keeps its own flood gate, AUTH-refusal cooldown ledger, and a floor of one
+  press per 4 s — repeated clicks there are answered with a throttled or
+  `AUTH suppressed: … do not retry within cooldown` refusal instead of more
+  datagrams.
 - **Costs 2–3 paced packets**: the `ENCRYPT` handshake plus `AUTH`, and on
   success a closing `LOGOUT` (the session would otherwise age out after idle).
 - **Reports a structured outcome, never an exception**: success reads `AniDB
@@ -93,7 +97,9 @@ key is wrong. Second, the end-to-end AUTH+LOGOUT round trip needs the live
 UDP endpoint and real credentials, so it cannot be verified from CI or a dev
 checkout: the unit suite pins the contract (submitted-over-stored pairing,
 guard wording shared verbatim with the AUTH-time guard, refusal mapping, the
-4 s floor, cooldown consumption, teardown) against scripted transports only.
+4 s floor, cooldown consumption, the ladder's shared-ledger reservation —
+including a fresh provider instance deferring to the ledger a previous
+instance wrote — and teardown) against scripted transports only.
 Unexpected (non-refusal) failures are named in the server error log under the
 line prefix `AnidbMetadataProvider::testCredentials`.
 

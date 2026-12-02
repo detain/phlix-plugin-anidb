@@ -57,6 +57,19 @@ use Phlix\Media\Metadata\MetadataProviderInterface;
  * string (e.g. `"1"`). `getDetails()` parses it back to an int and fetches the
  * full anime record via the wrapped provider.
  *
+ * ## Degradation boundary (phlix-anidb-021)
+ *
+ * Every UDP round trip this adapter drives runs through the provider's two
+ * public bridges ({@see AnidbMetadataProvider::resolveAidByTitle()} and
+ * {@see AnidbMetadataProvider::fetchAnimeMetadata()}), and those bridges
+ * translate the UDP stack's `RuntimeException` family — socket create/bind
+ * failures, AUTH refusals, the ENCRYPT handshake, 506 re-auth exhaustion —
+ * into their empty shapes (`null` / `[]`) plus one `error_log` line each.
+ * The adapter's own logic (parseAid, stringOr, the row assembly) throws
+ * nothing, so no transport failure can cross this surface either: the
+ * documented degrade-everywhere contract holds here as an empty answer, not
+ * an exception the host happens to swallow.
+ *
  * @package Phlix\Anidb
  * @since 0.2.0
  */

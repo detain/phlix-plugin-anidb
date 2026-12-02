@@ -118,8 +118,10 @@ final class AnidbBootAndOriginConsequenceTest extends TestCase
      * The old order ($connected = true BEFORE open()) turned a transient bind
      * failure into permanent provider death: the flag stuck, later lookups
      * never retried open(), and every command died on "UDP socket not open".
-     * open() failure must leave `connected` false so each later lookup
-     * RE-ATTEMPTS the connect step.
+     * open() failure must leave `connected` false so the connect step is
+     * RE-ATTEMPTED. Since phlix-anidb-021 the first failure also degrades at
+     * the provider boundary instead of escaping, so the same lookup can reach
+     * the retried socket.
      */
     public function test_open_failure_is_retried_on_next_lookup_instead_of_zombie_state(): void
     {
@@ -138,24 +140,27 @@ final class AnidbBootAndOriginConsequenceTest extends TestCase
             $this->cacheDir,
         );
 
-        $threw = false;
-        try {
-            $provider->resolveAidByTitle('Neon Genesis Evangelion');
-        } catch (\RuntimeException $e) {
-            $threw = true;
-        }
-        $this->assertTrue($threw, 'the first lookup must surface the open failure');
-        $this->assertSame(1, $transport->openCount);
-
-        // The next lookup must ATTEMPT open again. Old code: the stuck flag
-        // skipped open() forever (openCount stays 1) — the zombie this fix
-        // removes.
-        $provider->resolveAidByTitle('Neon Genesis Evangelion');
+        // phlix-anidb-021: the transient bind failure no longer surfaces — the
+        // boundary translates it into the bridge's empty answer. The anti-zombie
+        // law lives on here: because the failed open never latched
+        // `connected`, the connect step is re-attempted within the very same
+        // lookup (UdpClient's ensureOwnership runs open #2, AUTH succeeds, and
+        // the canned ANIME reply of null lets the lookup finish on its own).
+        $this->assertNull(
+            $provider->resolveAidByTitle('Neon Genesis Evangelion'),
+            'a transient bind failure must degrade to the bridge empty shape, not throw'
+        );
         $this->assertSame(
             2,
             $transport->openCount,
-            'a transient open failure zombied the provider — connected was never reset'
+            'the failed open() was never re-attempted — every later command would die on "socket not open"'
         );
+
+        // And with the transport established there is no retry storm: the next
+        // pass re-enters the connect step (the flag was never stuck true) but
+        // the socket is already open, so the underlying open() does not run.
+        $provider->resolveAidByTitle('Neon Genesis Evangelion');
+        $this->assertSame(2, $transport->openCount);
     }
 
     /**
@@ -183,13 +188,14 @@ final class AnidbBootAndOriginConsequenceTest extends TestCase
             $this->cacheDir,
         );
 
-        try {
-            $provider->resolveAidByTitle('some anime');
-            $this->fail('expected the open failure to surface');
-        } catch (\RuntimeException $expected) {
-            // Deliberate: the connect failure propagates — but only AFTER the
-            // dump half has run.
-        }
+        // phlix-anidb-021: the open failure no longer propagates out of the
+        // surface — the boundary translates it. What stays load-bearing is that
+        // the dump half ran BEFORE that translation, in the same pass: the old
+        // ordering died silently alongside the offline scheduling.
+        $this->assertNull(
+            $provider->resolveAidByTitle('some anime'),
+            'a UDP failure under open() must degrade to the bridge empty shape'
+        );
 
         $this->assertTrue(is_dir($dumpDir), 'ensureCacheDir never ran — the dump half died with the UDP half');
         $this->assertTrue($titleDump->isLoaded(), 'ensureLoaded never ran after the open failure');

@@ -486,6 +486,272 @@ final class AnidbMetadataProviderTest extends TestCase
     }
 
     /**
+     * phlix-anidb-021 (socket-bind arm): an open() failure must not skip the
+     * title-dump half scheduled in the same ensureConnected() pass — review
+     * anidb__srphp M4's "a provider that cannot open degrades to a
+     * dump-assisted one, never to nothing" — and the UDP-only surfaces
+     * reachable behind it answer their empty shapes plus one log line each,
+     * never an exception across the host boundary.
+     */
+    public function test_socket_bind_failure_keeps_title_dump_serving_and_degrades_api_calls(): void
+    {
+        $transport = new class implements \Phlix\Anidb\Udp\UdpClientInterface {
+            public function open(): void
+            {
+                throw new \RuntimeException('failed to bind UDP socket: Address in use');
+            }
+
+            public function send(string $data): ?string
+            {
+                return null;
+            }
+
+            public function close(): void
+            {
+            }
+
+            public function lastReplyHost(): ?string
+            {
+                return 'api.anidb.net';
+            }
+
+            public function lastReplyPort(): ?int
+            {
+                return 9000;
+            }
+        };
+        $udpSession = new \Phlix\Anidb\Udp\UdpClient(
+            ['username' => 'testuser', 'api_key' => 'testkey'],
+            $transport,
+            $this->noopWaiter(),
+        );
+        [$provider, $tempDir] = $this->createBoundaryProvider($udpSession, [[
+            'aid' => 42,
+            'titles' => [['title' => 'Sword Art Online', 'type' => 'main', 'lang' => 'en']],
+        ]]);
+
+        $log = $this->captureErrorLog(function () use ($provider): void {
+            // The offline index answers with the socket dead (M4 "never to
+            // nothing" — the escaping open() throw used to skip this branch).
+            $this->assertSame(42, $provider->resolveAidByTitle('Sword Art Online'));
+            // Everything past the dump needs the dead UDP half: empty shapes.
+            $this->assertSame([], $provider->lookup('/media/Sword Art Online S01E01 [GroupName].mkv'));
+            $this->assertSame(
+                [['id' => '42', 'title' => 'Sword Art Online']],
+                $provider->search('Sword Art Online'),
+            );
+            $this->assertSame([], $provider->getDetails('42'));
+            $this->assertSame([], $provider->getImages('42'));
+        });
+
+        $this->assertStringContainsString('UDP open() failed (failed to bind UDP socket: Address in use)', $log);
+        $this->assertStringContainsString('AnidbMetadataProvider::fetchAnimeMetadata degraded to its empty result', $log);
+        $this->assertStringNotContainsString('AnidbMetadataProvider::resolveAidByTitle degraded', $log);
+        $this->assertStringNotContainsString('AnidbMetadataProvider::lookup degraded', $log);
+
+        @rmdir($tempDir);
+    }
+
+    /**
+     * phlix-anidb-021 (AUTH arm): a refused login translated at the lookup
+     * boundary costs exactly one log line naming the entry point and the
+     * thrower's scrubbed reason. While the refusal cooldown then suspends the
+     * transport (phlix-anidb-009 — sendCommand answers null, no throw), the
+     * degrade to `[]` needs NO further boundary line.
+     */
+    public function test_auth_refusal_degrades_lookup_with_a_single_boundary_log(): void
+    {
+        $transport = new class implements \Phlix\Anidb\Udp\UdpClientInterface {
+            /** @var list<string> */
+            public array $commands = [];
+
+            public function open(): void
+            {
+            }
+
+            public function send(string $data): ?string
+            {
+                $this->commands[] = $data;
+
+                if (str_starts_with($data, 'AUTH ')) {
+                    return '500 LOGIN FAILED: * BAD USER OR PASSWORD';
+                }
+
+                return null;
+            }
+
+            public function close(): void
+            {
+            }
+
+            public function lastReplyHost(): ?string
+            {
+                return 'api.anidb.net';
+            }
+
+            public function lastReplyPort(): ?int
+            {
+                return 9000;
+            }
+        };
+        $udpSession = new \Phlix\Anidb\Udp\UdpClient(
+            ['username' => 'testuser', 'api_key' => 'testkey'],
+            $transport,
+            $this->noopWaiter(),
+        );
+        [$provider, $tempDir] = $this->createBoundaryProvider($udpSession, null);
+
+        $log = $this->captureErrorLog(function () use ($provider): void {
+            $this->assertSame([], $provider->lookup('Cowboy.Bebop.S01E01.mkv'));
+            // Cooldown window running: silent null, empty result, no re-throw.
+            $this->assertSame([], $provider->lookup('Cowboy.Bebop.S01E02.mkv'));
+        });
+
+        $this->assertStringContainsString('AniDB AUTH failed', $log);
+        $this->assertStringContainsString('AnidbMetadataProvider::lookup degraded to its empty result', $log);
+        $this->assertSame(1, substr_count($log, 'degraded to its empty result'));
+        $this->assertSame(1, $this->countTransportCommands($transport, 'AUTH '));
+
+        @rmdir($tempDir);
+    }
+
+    /**
+     * phlix-anidb-021 (ENCRYPT arm): a dropped handshake datagram throws at
+     * the first packet of the ladder, before any credential is datagrammed.
+     * Both public bridges degrade independently (the throw arms no cooldown,
+     * so each call re-attempts and re-translates) and the AUTH command count
+     * stays zero — the credentials never leave the process.
+     */
+    public function test_encrypt_handshake_timeout_degrades_bridges_without_datagramming_credentials(): void
+    {
+        $transport = new class implements \Phlix\Anidb\Udp\UdpClientInterface, \Phlix\Anidb\Udp\EncryptableTransportInterface {
+            /** @var list<string> */
+            public array $commands = [];
+
+            public function open(): void
+            {
+            }
+
+            public function send(string $data): ?string
+            {
+                $this->commands[] = $data;
+
+                return null; // every datagram dropped, ENCRYPT handshake included
+            }
+
+            public function close(): void
+            {
+            }
+
+            public function lastReplyHost(): ?string
+            {
+                return 'api.anidb.net';
+            }
+
+            public function lastReplyPort(): ?int
+            {
+                return 9000;
+            }
+
+            public function setCipherKey(?string $rawKey): void
+            {
+            }
+
+            public function hasCipherKey(): bool
+            {
+                return false;
+            }
+        };
+        $udpSession = new \Phlix\Anidb\Udp\UdpClient(
+            ['username' => 'testuser', 'api_key' => 'testkey'],
+            $transport,
+            $this->noopWaiter(),
+        );
+        [$provider, $tempDir] = $this->createBoundaryProvider($udpSession, null);
+
+        $log = $this->captureErrorLog(function () use ($provider): void {
+            $this->assertSame([], $provider->getDetails('42'));
+            $this->assertSame([], $provider->search('Neon Genesis Evangelion'));
+        });
+
+        $this->assertStringContainsString('AniDB ENCRYPT: no response', $log);
+        $this->assertStringContainsString('AnidbMetadataProvider::fetchAnimeMetadata degraded to its empty result', $log);
+        $this->assertStringContainsString('AnidbMetadataProvider::resolveAidByTitle degraded to its empty result', $log);
+        $this->assertCount(0, array_filter(
+            $transport->commands,
+            static fn (string $command): bool => str_starts_with($command, 'AUTH '),
+        ));
+        $this->assertNotEmpty($transport->commands);
+        foreach ($transport->commands as $command) {
+            $this->assertStringStartsWith('ENCRYPT ', $command);
+        }
+
+        @rmdir($tempDir);
+    }
+
+    /**
+     * phlix-anidb-021 (506 arm): re-auth exhaustion after 3 retries throws
+     * deep inside sendCommand() while a lookup is mid-flight; the boundary
+     * translates it to `[]` plus one line, and the ladder itself is left
+     * honest — one initial AUTH and three re-auths, nothing more.
+     */
+    public function test_506_reauth_exhaustion_degrades_lookup_to_empty(): void
+    {
+        $transport = new class implements \Phlix\Anidb\Udp\UdpClientInterface {
+            /** @var list<string> */
+            public array $commands = [];
+            private int $authSequence = 0;
+
+            public function open(): void
+            {
+            }
+
+            public function send(string $data): ?string
+            {
+                $this->commands[] = $data;
+
+                if (str_starts_with($data, 'AUTH ')) {
+                    $this->authSequence++;
+
+                    return '200 SESSIONKEY' . $this->authSequence . ' LOGIN ACCEPTED';
+                }
+
+                return '506 SESSION FAILED';
+            }
+
+            public function close(): void
+            {
+            }
+
+            public function lastReplyHost(): ?string
+            {
+                return 'api.anidb.net';
+            }
+
+            public function lastReplyPort(): ?int
+            {
+                return 9000;
+            }
+        };
+        $udpSession = new \Phlix\Anidb\Udp\UdpClient(
+            ['username' => 'testuser', 'api_key' => 'testkey'],
+            $transport,
+            $this->noopWaiter(),
+        );
+        [$provider, $tempDir] = $this->createBoundaryProvider($udpSession, null);
+
+        $log = $this->captureErrorLog(function () use ($provider): void {
+            $this->assertSame([], $provider->lookup('Fate.stay.night.S01E01.mkv'));
+        });
+
+        $this->assertStringContainsString('AniDB session expired: re-authentication failed after 3 retries', $log);
+        $this->assertStringContainsString('AnidbMetadataProvider::lookup degraded to its empty result', $log);
+        $this->assertSame(4, $this->countTransportCommands($transport, 'AUTH '));
+
+        @rmdir($tempDir);
+    }
+
+    /**
      * Build a provider whose AID resolution comes from an injected title-dump
      * index (no network) and whose transport records every command while
      * answering the single ANIME/ANIMEDESC round-trip the fixed lookup makes.
@@ -626,5 +892,83 @@ final class AnidbMetadataProviderTest extends TestCase
             $transport->commands,
             static fn (string $command): bool => str_contains($command, $needle),
         ));
+    }
+
+    /**
+     * No-op pacing seam so boundary tests never sleep on the flood interval.
+     */
+    private function noopWaiter(): \Phlix\Anidb\Udp\WaiterInterface
+    {
+        return new class implements \Phlix\Anidb\Udp\WaiterInterface {
+            public function wait(float $seconds): void
+            {
+            }
+        };
+    }
+
+    /**
+     * Run $callable with error_log() redirected into a scratch file and
+     * return everything written there (previous ini setting restored after).
+     * Same capture idiom as UdpSingleOwnerTest / AnidbFloodIntervalTest.
+     */
+    private function captureErrorLog(callable $run): string
+    {
+        $file = sys_get_temp_dir() . '/anidb_degrade_' . uniqid('', true) . '.log';
+        $previous = ini_set('error_log', $file);
+        try {
+            $run();
+        } finally {
+            ini_set('error_log', is_string($previous) ? $previous : '');
+        }
+        $log = @file_get_contents($file);
+        @unlink($file);
+
+        return is_string($log) ? $log : '';
+    }
+
+    /**
+     * Assemble a provider over a caller-supplied real UdpClient session —
+     * optionally dump-backed — for the phlix-anidb-021 boundary tests.
+     * Mirrors createMemoTestProvider()'s seam-injection shape.
+     *
+     * @param list<array{aid: int, titles: list<array{title: string, type: string, lang: string}>}>|null $dumpIndex
+     *
+     * @return array{0: AnidbMetadataProvider, 1: string} provider + temp cache dir
+     */
+    private function createBoundaryProvider(\Phlix\Anidb\Udp\UdpClient $udpSession, ?array $dumpIndex): array
+    {
+        $tempDir = sys_get_temp_dir() . '/anidb_boundary_' . uniqid('', true);
+        mkdir($tempDir, 0755, true);
+
+        $dumpManager = null;
+        if ($dumpIndex !== null) {
+            $dumpManager = new \Phlix\Anidb\TitleDump\TitleDumpManager(
+                $tempDir,
+                'https://example.com/anime-titles.dat.gz',
+                static function (string $url, callable $onSuccess): void {
+                    // Stub transport: never invoked — the index is injected.
+                },
+            );
+            $dumpManager->injectIndex($dumpIndex);
+        }
+
+        $provider = new AnidbMetadataProvider(
+            [
+                'username' => 'testuser',
+                'api_key' => 'testkey',
+                'use_title_dump' => $dumpIndex !== null,
+                'title_dump_url' => 'https://example.com/anime-titles.dat.gz',
+            ],
+            null,
+            null,
+            null,
+            null,
+            null,
+            $dumpManager,
+            $udpSession,
+            $tempDir,
+        );
+
+        return [$provider, $tempDir];
     }
 }

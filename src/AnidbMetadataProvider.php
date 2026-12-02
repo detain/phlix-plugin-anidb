@@ -472,8 +472,22 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
         // because the stuck flag meant open() was never attempted again.
         // Per-lookup retry semantics let a transient socket failure recover
         // on the next call.
-        $this->udpSession->open();
-        $this->connected = true;
+        //
+        // phlix-anidb-021: the open() failure is translated HERE, not left to
+        // escape the callers. An escaping throw skipped the dump half that had
+        // just been scheduled above, turning M4's "a provider that cannot
+        // open degrades to a dump-assisted one, never to nothing" into dead
+        // prose; catching here keeps the offline index serving the current
+        // pass, and the flag staying false retries open() next lookup.
+        try {
+            $this->udpSession->open();
+            $this->connected = true;
+        } catch (\RuntimeException $failure) {
+            error_log(sprintf(
+                'AnidbMetadataProvider: UDP open() failed (%s); provider degrades to title-dump matching for this pass',
+                $failure->getMessage(),
+            ));
+        }
     }
 
     /**
@@ -589,6 +603,11 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
     }
 
     /**
+     * UDP-stack failures never cross this surface: every round trip this call
+     * drives runs through the provider bridges, where phlix-anidb-021
+     * translates the RuntimeException family into the bridges' empty shapes
+     * plus one log line each.
+     *
      * @param string               $query   Free-text anime title.
      * @param array<string, mixed> $options Optional hints (ignored by AniDB).
      * @return list<array{id: non-empty-string, title: string, overview?: string, poster_path?: string}>
@@ -616,6 +635,9 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
     }
 
     /**
+     * phlix-anidb-021: degrades to `[]` (never throws) on UDP stack failure —
+     * the translation boundary is inside the bridged fetchAnimeMetadata().
+     *
      * @param string               $externalId AniDB AID as a decimal string.
      * @param array<string, mixed> $options    Optional hints (ignored).
      * @return array<string, mixed>
@@ -626,6 +648,9 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
     }
 
     /**
+     * phlix-anidb-021: degrades to `[]` (never throws) on UDP stack failure —
+     * the translation boundary is inside the bridged fetchAnimeMetadata().
+     *
      * @param string $externalId AniDB AID as a decimal string.
      * @return array<string, list<array{url: non-empty-string, width?: int, height?: int}>>
      */
@@ -666,7 +691,9 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
      *
      * @param string $title Anime title to resolve.
      *
-     * @return int|null AniDB AID, or null when no match is found.
+     * @return int|null AniDB AID, or null when no match is found — including
+     *                  after a translated UDP stack failure (phlix-anidb-021);
+     *                  the offline dump answer survives a dead transport.
      */
     public function resolveAidByTitle(string $title): ?int
     {
@@ -675,9 +702,19 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
             return null;
         }
 
-        $this->ensureConnected();
+        // phlix-anidb-021: the offline dump half answers even when the UDP
+        // half throws; a socket/AUTH/ENCRYPT failure on the API fallback is
+        // translated here to the bridge's empty shape (null) plus one log
+        // line, never an exception across the host surface.
+        try {
+            $this->ensureConnected();
 
-        return $this->findAidByTitle($trimmed);
+            return $this->findAidByTitle($trimmed);
+        } catch (\RuntimeException $failure) {
+            $this->logUdpBoundaryFailure($failure, 'resolveAidByTitle');
+
+            return null;
+        }
     }
 
     /**
@@ -696,7 +733,9 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
      *
      * @param int $aid AniDB anime ID.
      *
-     * @return array<string, mixed> Mapped metadata array, or `[]` when not found.
+     * @return array<string, mixed> Mapped metadata array, or `[]` when not
+     *                              found or after a translated UDP stack
+     *                              failure (phlix-anidb-021).
      */
     public function fetchAnimeMetadata(int $aid): array
     {
@@ -711,24 +750,33 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
         }
         unset($this->metadataMemo[$aid]);
 
-        $this->ensureConnected();
+        // phlix-anidb-021: translated at this boundary — a UDP stack failure
+        // never reaches the caller and never reaches the memo (the write below
+        // runs only on a fully mapped result), so the next call retries.
+        try {
+            $this->ensureConnected();
 
-        $anime = $this->fetchAnimeDetails($aid);
-        if ($anime === null) {
+            $anime = $this->fetchAnimeDetails($aid);
+            if ($anime === null) {
+                return [];
+            }
+
+            $mapped = $this->mapToMetadataReturn($anime);
+
+            if (count($this->metadataMemo) >= self::METADATA_MEMO_MAX_ENTRIES) {
+                $this->metadataMemo = [];
+            }
+            $this->metadataMemo[$aid] = [
+                'expires' => $now + self::METADATA_MEMO_TTL_SECONDS,
+                'data'    => $mapped,
+            ];
+
+            return $mapped;
+        } catch (\RuntimeException $failure) {
+            $this->logUdpBoundaryFailure($failure, 'fetchAnimeMetadata');
+
             return [];
         }
-
-        $mapped = $this->mapToMetadataReturn($anime);
-
-        if (count($this->metadataMemo) >= self::METADATA_MEMO_MAX_ENTRIES) {
-            $this->metadataMemo = [];
-        }
-        $this->metadataMemo[$aid] = [
-            'expires' => $now + self::METADATA_MEMO_TTL_SECONDS,
-            'data'    => $mapped,
-        ];
-
-        return $mapped;
     }
 
     /**
@@ -825,51 +873,85 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
      */
     public function lookup(string $filePath): array
     {
-        // Step 1: Extract anime name from filename
-        $animeName = $this->extractAnimeName($filePath);
-        if ($animeName === null) {
+        // phlix-anidb-021: no UDP stack RuntimeException crosses this surface
+        // — see logUdpBoundaryFailure() for the degrade contract.
+        try {
+            // Step 1: Extract anime name from filename
+            $animeName = $this->extractAnimeName($filePath);
+            if ($animeName === null) {
+                return [];
+            }
+
+            // Lazy connect on first real use — never at boot (item-5c3).
+            $this->ensureConnected();
+
+            // Step 2: Extract episode number from filename (1x01, S01E01, etc.)
+            $episodeNumber = $this->episodeExtractor->extract(pathinfo($filePath, PATHINFO_FILENAME));
+
+            // Step 3: Find AID via title dump (fast, no API call) or API fallback
+            $aid = $this->findAidByTitle($animeName);
+            if ($aid === null) {
+                return [];
+            }
+
+            // Step 4+5: Fetch anime details through the adapter memo (law
+            // phlix-anidb-007): the filename path shares fetchAnimeMetadata()'s
+            // per-AID TTL memo, so a 24-episode folder pays ONE paced
+            // ANIME(+ANIMEDESC) round-trip per AID per TTL window instead of one
+            // per file. ensureConnected() already ran above; a memo hit skips the
+            // transport entirely. The mapped 21-key shape — including the
+            // description_fetch_failed law — is byte-identical to the previous
+            // raw fetch + map pair, and empty result means "not found" exactly as
+            // the old null check did.
+            $result = $this->fetchAnimeMetadata($aid);
+            if ($result === []) {
+                return [];
+            }
+
+            // Step 6: Add extracted episode number for anime-specific mapping.
+            // Added AFTER the memo read on purpose: the per-file episode is never
+            // part of the shared per-AID record.
+            if ($episodeNumber !== null) {
+                $result['episode_number'] = $episodeNumber;
+            }
+
+            return $result;
+        } catch (\RuntimeException $failure) {
+            $this->logUdpBoundaryFailure($failure, 'lookup');
+
             return [];
         }
-
-        // Lazy connect on first real use — never at boot (item-5c3).
-        $this->ensureConnected();
-
-        // Step 2: Extract episode number from filename (1x01, S01E01, etc.)
-        $episodeNumber = $this->episodeExtractor->extract(pathinfo($filePath, PATHINFO_FILENAME));
-
-        // Step 3: Find AID via title dump (fast, no API call) or API fallback
-        $aid = $this->findAidByTitle($animeName);
-        if ($aid === null) {
-            return [];
-        }
-
-        // Step 4+5: Fetch anime details through the adapter memo (law
-        // phlix-anidb-007): the filename path shares fetchAnimeMetadata()'s
-        // per-AID TTL memo, so a 24-episode folder pays ONE paced
-        // ANIME(+ANIMEDESC) round-trip per AID per TTL window instead of one
-        // per file. ensureConnected() already ran above; a memo hit skips the
-        // transport entirely. The mapped 21-key shape — including the
-        // description_fetch_failed law — is byte-identical to the previous
-        // raw fetch + map pair, and empty result means "not found" exactly as
-        // the old null check did.
-        $result = $this->fetchAnimeMetadata($aid);
-        if ($result === []) {
-            return [];
-        }
-
-        // Step 6: Add extracted episode number for anime-specific mapping.
-        // Added AFTER the memo read on purpose: the per-file episode is never
-        // part of the shared per-AID record.
-        if ($episodeNumber !== null) {
-            $result['episode_number'] = $episodeNumber;
-        }
-
-        return $result;
     }
 
     // -------------------------------------------------------------------------
     // Private: Socket & Session
     // -------------------------------------------------------------------------
+
+    /**
+     * Shared sink for the degrade-everywhere boundary (phlix-anidb-021).
+     *
+     * The UDP stack throws \RuntimeException for socket create/bind failures,
+     * AUTH refusals and the missing-credentials guard, the ENCRYPT handshake
+     * (no reply or ban-class refusal) and 506 re-auth exhaustion. None of
+     * them may cross a host-facing public method: the documented contract
+     * (AGENTS.md Conventions) is that lookups answer `[]` — or null on the
+     * AID bridge — on failure, never an exception, so host survival stops
+     * depending on the server's PluginSourceConsultation catch-all being
+     * present by accident. Each translated failure costs exactly one log
+     * line naming the entry point; failures are never memoised (the per-AID
+     * memo write runs only on a fully mapped result), so the next call
+     * retries. The message echoes only what the thrower already scrubbed
+     * (M-ANIDB-29: no credentials, bounded bodies). S-34's PSR-3 seam swap
+     * later re-points this sink only — the boundary contract stays.
+     */
+    private function logUdpBoundaryFailure(\RuntimeException $failure, string $entryPoint): void
+    {
+        error_log(sprintf(
+            'AnidbMetadataProvider::%s degraded to its empty result after a UDP stack failure: %s',
+            $entryPoint,
+            $failure->getMessage(),
+        ));
+    }
 
     /**
      * Send a command to AniDB with automatic session management.

@@ -981,6 +981,13 @@ final class TitleDumpIndexer
      * worst case is one download, not one per racer.
      *
      * @param int|false $mtime Marker mtime, or false when it cannot be read.
+     *
+     * phlix-anidb-040 posture: this arm deliberately compares with wall-clock
+     * time(), unlike the UdpClient flood gate which moved to monotonic hrtime.
+     * A FILE mtime is a host-wide wall-clock artifact written across processes
+     * (and survives restarts); process-uptime seconds cannot be meaningfully
+     * differenced against it. The forward-step hazard hrtime closes for packet
+     * pacing is closed HERE by the future-dated / unknown-age arms above.
      */
     private function markerIsLive(int|false $mtime): bool
     {
@@ -1279,6 +1286,11 @@ final class TitleDumpIndexer
      * proves nothing — and "proves nothing" must never mean "fresh".
      *
      * @param int|false $mtime Index mtime, or false when filemtime() failed.
+     *
+     * phlix-anidb-040 posture: wall-clock time() is deliberate here (as in
+     * {@see markerIsLive()}) — file mtimes are cross-process host artifacts;
+     * the monotonic-hrtime law governs packet pacing (UdpClient), not TTLs
+     * measured against stat results.
      */
     private function indexMtimeIsFresh(int|false $mtime): bool
     {

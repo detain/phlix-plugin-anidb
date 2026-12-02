@@ -131,6 +131,14 @@ final class TitleDumpManager
     /**
      * time() of the last freshness pass — the throttle behind ensureFresh().
      * 0 means "never", so the first search after load always checks.
+     *
+     * phlix-anidb-040 posture: wall-clock time() is kept by design. This is a
+     * benign in-process throttle whose failure mode under a clock jump is at
+     * worst one extra (or one skipped) stat-compare round — the comparisons it
+     * paces run against FILE mtimes, host-wide wall-clock artifacts the
+     * indexer's TTL arms document (TitleDumpIndexer::markerIsLive() /
+     * indexMtimeIsFresh()). The monotonic-hrtime law governs the UdpClient
+     * flood gate, where an early opening un-paces packets toward AniDB bans.
      */
     private int $lastFreshnessCheck = 0;
 

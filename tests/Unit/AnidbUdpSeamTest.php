@@ -128,7 +128,7 @@ final class AnidbUdpSeamTest extends TestCase
         // sendCommand() with null sessionKey does lazy AUTH first, then sends
         // the actual command.
         $udp = new FakeUdpClient([
-            '200 SESSION_KEY LOGIN ACCEPTED',  // AUTH response
+            '200 SESSIONKEY LOGIN ACCEPTED',  // AUTH response
             "230 ANIME\n1|data",               // ANIME response
         ]);
         $waiter = new NoOpWaiter();
@@ -140,14 +140,14 @@ final class AnidbUdpSeamTest extends TestCase
         // Two sends: AUTH (no session key) then ANIME (with session key).
         $this->assertCount(2, $udp->sent);
         $this->assertStringStartsWith('AUTH user=testuser', $udp->sent[0]);
-        $this->assertStringContainsString('&s=SESSION_KEY', $udp->sent[1]);
+        $this->assertStringContainsString('&s=SESSIONKEY', $udp->sent[1]);
     }
 
     public function test_send_command_with_already_authenticated_client(): void
     {
         // Pre-authenticate, then call sendCommand - no AUTH should be sent.
         $udp = new FakeUdpClient([
-            '200 SESSION_KEY LOGIN ACCEPTED',  // AUTH response (not consumed)
+            '200 SESSIONKEY LOGIN ACCEPTED',  // AUTH response (not consumed)
             "230 ANIME\n1|data",               // ANIME response
         ]);
         $waiter = new NoOpWaiter();
@@ -163,13 +163,13 @@ final class AnidbUdpSeamTest extends TestCase
         $this->assertSame("230 ANIME\n1|data", $result);
         // Only one send: ANIME with session key (no AUTH since already authenticated).
         $this->assertCount(1, $udp->sent);
-        $this->assertStringContainsString('&s=SESSION_KEY', $udp->sent[0]);
+        $this->assertStringContainsString('&s=SESSIONKEY', $udp->sent[0]);
     }
 
     public function test_logout_clears_session(): void
     {
         $udp = new FakeUdpClient([
-            '200 SESSION_KEY LOGIN ACCEPTED',
+            '200 SESSIONKEY LOGIN ACCEPTED',
             '200 LOGOUT ACCEPTED',
         ]);
         $waiter = new NoOpWaiter();
@@ -194,7 +194,7 @@ final class AnidbUdpSeamTest extends TestCase
         ?float $expectedWaitTime,
     ): void {
         $udp = new FakeUdpClient([
-            '200 SESSION_KEY LOGIN ACCEPTED', // AUTH response
+            '200 SESSIONKEY LOGIN ACCEPTED', // AUTH response
             "230 ANIME\n1|data",              // First ANIME response
             "230 ANIME\n2|data",              // Second ANIME response
         ]);
@@ -205,11 +205,14 @@ final class AnidbUdpSeamTest extends TestCase
         // First command: establishes baseline and triggers first wait.
         $client->sendCommand('ANIME aid=1');
 
-        // Simulate elapsed time since last send by directly setting lastSendTimestamp.
+        // Simulate elapsed time since last send by directly setting
+        // lastSendTimestamp — in the client's own clock scale
+        // (phlix-anidb-040: the pacing clock is monotonic hrtime).
         $reflection = new \ReflectionClass($client);
         $lastSendProp = $reflection->getProperty('lastSendTimestamp');
-        $now = microtime(true);
-        $lastSendProp->setValue($client, $now - $elapsedSinceLastSend);
+        $clock = $reflection->getProperty('clock')->getValue($client);
+        $this->assertIsCallable($clock);
+        $lastSendProp->setValue($client, $clock() - $elapsedSinceLastSend);
 
         // Second command triggers enforceFloodProtection() before sending.
         $client->sendCommand('ANIME aid=2');
@@ -265,7 +268,7 @@ final class AnidbUdpSeamTest extends TestCase
 
     public function test_is_authenticated_before_and_after_auth(): void
     {
-        $udp = new FakeUdpClient(['200 SESSION_KEY LOGIN ACCEPTED']);
+        $udp = new FakeUdpClient(['200 SESSIONKEY LOGIN ACCEPTED']);
         $waiter = new NoOpWaiter();
 
         $client = $this->makeUdpClient($udp, $waiter);
@@ -291,7 +294,7 @@ final class AnidbUdpSeamTest extends TestCase
     public function test_ping_sends_when_session_active(): void
     {
         $udp = new FakeUdpClient([
-            '200 SESSION_KEY LOGIN ACCEPTED',
+            '200 SESSIONKEY LOGIN ACCEPTED',
             // WIRE-VERIFIED 2026-11-13 (docs/captures/anidb-udp-wire-2026-11-13.md):
             // the earlier "200 PONG" fixture was a fabricated assumption and was
             // wrong on both counts — the real reply is a 300-class result frame,
@@ -332,7 +335,7 @@ final class AnidbUdpSeamTest extends TestCase
     #[DataProvider('pingReplyShapes')]
     public function test_ping_ignores_any_reply_shape_and_keeps_session(?string $reply): void
     {
-        $udp = new FakeUdpClient(['200 SESSION_KEY LOGIN ACCEPTED', $reply]);
+        $udp = new FakeUdpClient(['200 SESSIONKEY LOGIN ACCEPTED', $reply]);
         $client = $this->makeUdpClient($udp, new NoOpWaiter());
         $client->authenticate();
 
@@ -344,7 +347,7 @@ final class AnidbUdpSeamTest extends TestCase
 
     public function test_needs_keep_alive_returns_false_immediately_after_auth(): void
     {
-        $udp = new FakeUdpClient(['200 SESSION_KEY LOGIN ACCEPTED']);
+        $udp = new FakeUdpClient(['200 SESSIONKEY LOGIN ACCEPTED']);
         $waiter = new NoOpWaiter();
 
         $client = $this->makeUdpClient($udp, $waiter);
@@ -359,7 +362,7 @@ final class AnidbUdpSeamTest extends TestCase
     public function test_is_valid_reply_origin_accepts_correct_origin(): void
     {
         $udp = new FakeUdpClientWithOrigin(
-            ['200 SESSION_KEY LOGIN ACCEPTED'],
+            ['200 SESSIONKEY LOGIN ACCEPTED'],
             ['api.anidb.net'],
             [9000]
         );
@@ -381,7 +384,7 @@ final class AnidbUdpSeamTest extends TestCase
     public function test_is_valid_reply_origin_rejects_wrong_port(): void
     {
         $udp = new FakeUdpClientWithOrigin(
-            ['200 SESSION_KEY LOGIN ACCEPTED'],
+            ['200 SESSIONKEY LOGIN ACCEPTED'],
             ['api.anidb.net'],
             [9000]
         );
@@ -401,7 +404,7 @@ final class AnidbUdpSeamTest extends TestCase
     public function test_is_valid_reply_origin_rejects_wrong_host(): void
     {
         $udp = new FakeUdpClientWithOrigin(
-            ['200 SESSION_KEY LOGIN ACCEPTED'],
+            ['200 SESSIONKEY LOGIN ACCEPTED'],
             ['api.anidb.net'],
             [9000]
         );
@@ -420,7 +423,7 @@ final class AnidbUdpSeamTest extends TestCase
 
     public function test_resolve_valid_origin_hosts_memoizes_result(): void
     {
-        $udp = new FakeUdpClient(['200 SESSION_KEY LOGIN ACCEPTED']);
+        $udp = new FakeUdpClient(['200 SESSIONKEY LOGIN ACCEPTED']);
         $waiter = new NoOpWaiter();
 
         // Provide explicit validOriginHosts to avoid DNS lookup
@@ -447,7 +450,7 @@ final class AnidbUdpSeamTest extends TestCase
     public function test_close_sends_logout_when_authenticated(): void
     {
         $udp = new FakeUdpClient([
-            '200 SESSION_KEY LOGIN ACCEPTED',
+            '200 SESSIONKEY LOGIN ACCEPTED',
             '200 LOGOUT ACCEPTED',
         ]);
         $waiter = new NoOpWaiter();
@@ -457,6 +460,15 @@ final class AnidbUdpSeamTest extends TestCase
         // Authenticate
         $client->authenticate();
         $udp->sent = []; // Clear AUTH
+
+        // Age the send stamp in the client's own clock scale so the
+        // phlix-anidb-050 logout budget sees an open gate (in production
+        // AUTH and close share a second, and the LOGOUT is then declined —
+        // the decline arm is pinned by AnidbUdpRetryAndOriginTest).
+        $reflection = new \ReflectionClass($client);
+        $clock = $reflection->getProperty('clock')->getValue($client);
+        $this->assertIsCallable($clock);
+        $reflection->getProperty('lastSendTimestamp')->setValue($client, $clock() - 10.0);
 
         // Close should send LOGOUT
         $client->close();

@@ -104,7 +104,7 @@ final class UdpClientOriginMemoTtlTest extends TestCase
     public function test_rejected_origin_produces_one_log_line_naming_the_origin(): void
     {
         $transport = new FakeUdpClientWithOrigin(
-            ['200 SESSION_KEY LOGIN ACCEPTED'],
+            ['200 SESSIONKEY LOGIN ACCEPTED'],
             ['9.9.9.9'],
             [9000],
         );
@@ -129,7 +129,7 @@ final class UdpClientOriginMemoTtlTest extends TestCase
     public function test_rejected_origin_log_is_throttled_to_one_line_per_window(): void
     {
         $transport = new FakeUdpClientWithOrigin(
-            ['200 SESSION_KEY LOGIN ACCEPTED', '200 SESSION_KEY LOGIN ACCEPTED'],
+            ['200 SESSIONKEY LOGIN ACCEPTED', '200 SESSIONKEY LOGIN ACCEPTED'],
             ['9.9.9.9', '9.9.9.9'],
             [9000, 9000],
         );
@@ -155,7 +155,7 @@ final class UdpClientOriginMemoTtlTest extends TestCase
     public function test_rejected_origin_log_resumes_after_the_throttle_window(): void
     {
         $transport = new FakeUdpClientWithOrigin(
-            ['200 SESSION_KEY LOGIN ACCEPTED', '200 SESSION_KEY LOGIN ACCEPTED'],
+            ['200 SESSIONKEY LOGIN ACCEPTED', '200 SESSIONKEY LOGIN ACCEPTED'],
             ['9.9.9.9', '9.9.9.9'],
             [9000, 9000],
         );
@@ -270,5 +270,100 @@ final class UdpClientOriginMemoTtlTest extends TestCase
 
         $this->assertSame(0, $calls, 'an injected allowlist must never hit the resolver');
         $this->assertSame(['5.5.5.5'], $hosts);
+    }
+
+    /**
+     * phlix-anidb-035: a rejected origin used to leave the memo standing for
+     * its full 3600 s TTL, so vendor rotation cost every packet in the window
+     * a spurious rejection. The refresh-on-reject arm expires the memo the
+     * moment a memo-backed reply is refused — the NEXT validation re-resolves,
+     * and a rotation heals within one rejected packet.
+     */
+    public function test_rejected_origin_expires_the_memo_and_rotation_heals_within_one_packet(): void
+    {
+        $transport = new FakeUdpClientWithOrigin(
+            ['200 SESSIONKEY LOGIN ACCEPTED', '200 SESSIONKEY2 LOGIN ACCEPTED'],
+            ['9.9.9.9', '9.9.9.9'],
+            [9000, 9000],
+        );
+
+        $calls = 0;
+        $resolver = function (string $host) use (&$calls): array {
+            $calls++;
+
+            return $calls === 1 ? ['1.1.1.1'] : ['9.9.9.9'];
+        };
+
+        // PHPUnit 12 redirects error_log after setUp; re-point inside the test.
+        ini_set('error_log', $this->logFile);
+        $client = new UdpClient(
+            ['username' => 'testuser', 'api_key' => 'testkey'],
+            $transport,
+            new NoOpWaiter(),
+            null,
+            $resolver,
+        );
+
+        try {
+            $client->authenticate();
+            $this->fail('a reply from an unlisted origin must be refused');
+        } catch (RuntimeException $e) {
+            $this->assertStringContainsString('no response', $e->getMessage());
+        }
+
+        $this->assertSame(1, $calls, 'the rejection itself must not re-resolve inline');
+        $this->assertSame(
+            0,
+            (new \ReflectionProperty($client, 'originHostsResolvedAt'))->getValue($client),
+            'a rejected memo must be expired on the spot (phlix-anidb-035)',
+        );
+        $this->assertFalse($client->isAuthenticated());
+
+        // No TTL wait: the very next validation re-resolves, sees the rotated
+        // host, and the login lands.
+        $client->authenticate();
+
+        $this->assertTrue($client->isAuthenticated());
+        $this->assertSame(2, $calls, 'an expired memo must re-resolve on the next send');
+    }
+
+    /**
+     * The injected list is a trusted seam: a rejection against it expires
+     * nothing and routes nothing into DNS — healing a caller-supplied
+     * allowlist stays the caller's decision.
+     */
+    public function test_injected_list_rejection_never_routes_into_the_resolver(): void
+    {
+        $transport = new FakeUdpClientWithOrigin(
+            ['200 SESSIONKEY LOGIN ACCEPTED'],
+            ['9.9.9.9'],
+            [9000],
+        );
+
+        $calls = 0;
+        $resolver = function (string $host) use (&$calls): array {
+            $calls++;
+
+            return ['9.9.9.9'];
+        };
+
+        ini_set('error_log', $this->logFile);
+        $client = new UdpClient(
+            ['username' => 'testuser', 'api_key' => 'testkey'],
+            $transport,
+            new NoOpWaiter(),
+            ['1.1.1.1'],
+            $resolver,
+        );
+
+        try {
+            $client->authenticate();
+            $this->fail('a reply from an unlisted origin must be refused');
+        } catch (RuntimeException $e) {
+            $this->assertStringContainsString('no response', $e->getMessage());
+        }
+
+        $this->assertSame(0, $calls, 'an injected list is a trusted seam — rejections must not route it into DNS');
+        $this->assertSame(['1.1.1.1'], $this->resolveLazily($client));
     }
 }

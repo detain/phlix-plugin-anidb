@@ -271,9 +271,9 @@ final class AnidbBootAndOriginConsequenceTest extends TestCase
     {
         $transport = new RecordingOriginTransport(
             [
-                '200 SESSION_KEY_1 LOGIN ACCEPTED', // initial AUTH
+                '200 SESSIONKEY1 LOGIN ACCEPTED', // initial AUTH
                 '506 SESSION EXPIRED',               // ANIME #1 → expired
-                '200 SESSION_KEY_2 LOGIN ACCEPTED', // re-AUTH
+                '200 SESSIONKEY2 LOGIN ACCEPTED', // re-AUTH
                 "230 ANIME\n1|data",                 // ANIME #2 (retry) OK
             ],
             array_fill(0, 4, 'api.anidb.net'),
@@ -293,10 +293,10 @@ final class AnidbBootAndOriginConsequenceTest extends TestCase
         $retry = $animeSends[1];
 
         // Exactly one session-key param, and it is the FRESH key. The bug left a
-        // stale &s=SESSION_KEY_1 AND appended &s=SESSION_KEY_2 (two &s= params).
+        // stale &s=SESSIONKEY1 AND appended &s=SESSIONKEY2 (two &s= params).
         $this->assertSame(1, substr_count($retry, '&s='), "retry carried >1 session key: {$retry}");
-        $this->assertStringContainsString('&s=SESSION_KEY_2', $retry);
-        $this->assertStringNotContainsString('SESSION_KEY_1', $retry);
+        $this->assertStringContainsString('&s=SESSIONKEY2', $retry);
+        $this->assertStringNotContainsString('SESSIONKEY1', $retry);
     }
 
     // -------------------------------------------------------------------------

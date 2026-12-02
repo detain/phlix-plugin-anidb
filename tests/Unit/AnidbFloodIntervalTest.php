@@ -47,6 +47,20 @@ final class AnidbFloodIntervalTest extends TestCase
     }
 
     /**
+     * A send stamp aged by $ageSeconds in the CLIENT'S OWN clock scale
+     * (phlix-anidb-040): the production pacing clock is monotonic hrtime,
+     * not wall-clock, so a microtime(true)-derived poke would mix scales
+     * and the gate would read a send millennia in the future.
+     */
+    private static function agedStamp(UdpClient $client, float $ageSeconds): float
+    {
+        $clock = (new \ReflectionProperty(UdpClient::class, 'clock'))->getValue($client);
+        self::assertIsCallable($clock);
+
+        return $clock() - $ageSeconds;
+    }
+
+    /**
      * Keep-alive leg: with a due ping and a clean pre-window, the PING and
      * the command must not leave back-to-back — the command pays the full
      * interval behind the PING.
@@ -65,7 +79,7 @@ final class AnidbFloodIntervalTest extends TestCase
         // Force the keep-alive branch; make the window before the ping clean
         // so the only legitimate wait left is the one behind the PING.
         self::setPrivateProperty($client, 'lastActivityTime', time() - (30 * 60) - 1);
-        self::setPrivateProperty($client, 'lastSendTimestamp', microtime(true) - 10.0);
+        self::setPrivateProperty($client, 'lastSendTimestamp', self::agedStamp($client, 10.0));
         $timeline->events = [];
 
         $result = $client->sendCommand('ANIME aid=1');
@@ -104,7 +118,7 @@ final class AnidbFloodIntervalTest extends TestCase
         );
         $client->authenticate();
 
-        self::setPrivateProperty($client, 'lastSendTimestamp', microtime(true) - 10.0);
+        self::setPrivateProperty($client, 'lastSendTimestamp', self::agedStamp($client, 10.0));
         $timeline->events = [];
 
         $result = $client->sendCommand('ANIME aid=1');

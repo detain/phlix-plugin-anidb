@@ -135,10 +135,25 @@ final class UdpClient
      * became a silent origin-validation failure once the addresses turned
      * over, and the provider degraded to permanent timeouts naming no cause.
      * A memo that expires hourly re-resolves on the next validation after a
-     * rotation. Lists explicitly injected through the constructor are the
-     * trusted seam, not a DNS memo, and never expire.
+     * rotation, and phlix-anidb-035 sharpens that: the first REJECTED reply
+     * expires the memo immediately, so a rotation heals within one packet
+     * instead of up to one TTL window of silent timeouts. Lists explicitly
+     * injected through the constructor are the trusted seam, not a DNS memo,
+     * and never expire.
      */
     private const ORIGIN_HOSTS_TTL_SEC = 3600;
+
+    /**
+     * phlix-anidb-050: maximum pacing wait the courtesy LOGOUT may pay on the
+     * shutdown path, in seconds. {@see self::FLOOD_PROTECTION_INTERVAL_SEC}
+     * is 4 s and a disable issued right after activity always finds the gate
+     * fresh — paying it (plus the transport's reply budget on top) let a
+     * routine onDisable block roughly 14 s. LOGOUT is advisory: AniDB expires
+     * idle sessions server-side and a stale key heals on the next 506
+     * re-auth, so when the gate is not open within this budget the datagram
+     * is skipped and the session is merely cleared locally.
+     */
+    private const LOGOUT_FLOOD_BUDGET_SEC = 1.0;
 
     /**
      * Minimum interval between rejected-origin log lines, in seconds.
@@ -244,7 +259,9 @@ final class UdpClient
     private bool $originHostsFromMemo = false;
 
     /**
-     * time() at which the lazy origin memo was last resolved.
+     * time() at which the lazy origin memo was last resolved. Zero means
+     * "expired" — the refresh-on-reject arm (phlix-anidb-035) writes it, and
+     * the next validation re-resolves.
      */
     private int $originHostsResolvedAt = 0;
 
@@ -263,17 +280,27 @@ final class UdpClient
     private $originHostsResolver;
 
     /**
-     * Wall-clock seam for the flood gate and the AUTH-refusal cooldown
-     * (phlix-anidb-004, phlix-anidb-009).
+     * Monotonic clock seam for the flood gate and the AUTH-refusal cooldown
+     * (phlix-anidb-004, phlix-anidb-009, phlix-anidb-040).
      *
      * Every pacing computation, slot re-check and pacing stamp in
-     * {@see self::enforceFloodProtection()} reads this — never the raw
-     * `microtime(true)` — so a test can prove a multi-interval burst
-     * reservation is waited in full against a fake clock whose advance is
-     * driven by the fake waiter. The cooldown windows
+     * {@see self::enforceFloodProtection()} reads this — never a raw clock
+     * call — so a test can prove a multi-interval burst reservation is
+     * waited in full against a fake clock whose advance is driven by the
+     * fake waiter. The cooldown windows
      * ({@see self::inAuthCooldown()}, {@see self::armAuthCooldown()}) read the
      * same seam, so backoff horizons are probeable without sleeping.
-     * Defaults to `microtime(true)`.
+     *
+     * phlix-anidb-040: the production default is `hrtime(true)/1e9`
+     * (system-uptime seconds), NOT `microtime(true)`. A forward NTP step or
+     * DST jump used to open the ≥4 s gate early and un-pace a burst toward
+     * AniDB's 555; a monotonic source cannot. The scale is deliberately
+     * process-local: the seam is only ever differenced against stamps taken
+     * from the same seam inside this process. Cross-process artifacts keep
+     * wall-clock time — the shared pacing ledger in FileUdpCoordinator runs
+     * on its own `microtime(true)` stamp, and the file-mtime TTLs in the
+     * TitleDump classes compare against host-wide wall clock where hrtime is
+     * meaningless (documented at each site per the same finding).
      *
      * @var callable(): float
      */
@@ -298,13 +325,18 @@ final class UdpClient
      * @param UdpCoordinatorInterface|null $coordinator Cross-process single-owner election +
      *                                                             shared pacing ledger (ANI-S23).
      *                                                             Null = standalone single-process.
-     * @param callable(): float|null       $clock Wall-clock seam for the flood gate
-     *                                                             (phlix-anidb-004). Defaults to null →
-     *                                                             microtime(true). Injectable so pacing
-     *                                                             tests can prove a burst reservation
-     *                                                             (4 s × queue depth) is waited in full —
-     *                                                             slot re-checked and stamped only after
-     *                                                             the reserved slot arrives.
+     * @param callable(): float|null       $clock Monotonic pacing seam for the flood
+     *                                                             gate and AUTH cooldown
+     *                                                             (phlix-anidb-004, phlix-anidb-040).
+     *                                                             Defaults to null →
+     *                                                             hrtime(true)/1e9 (never epoch:
+     *                                                             a forward clock step must not
+     *                                                             open the gate early). Injectable
+     *                                                             so pacing tests can prove a burst
+     *                                                             reservation (4 s × queue depth) is
+     *                                                             waited in full — slot re-checked
+     *                                                             and stamped only after the
+     *                                                             reserved slot arrives.
      */
     public function __construct(
         array $settings,
@@ -324,7 +356,7 @@ final class UdpClient
         $this->waiter = $waiter ?? new CooperativeWaiter();
         $this->validOriginHosts = $validOriginHosts;
         $this->originHostsResolver = $originHostsResolver ?? self::resolveAnidbHosts(...);
-        $this->clock = $clock ?? static fn (): float => microtime(true);
+        $this->clock = $clock ?? static fn (): float => hrtime(true) / 1_000_000_000;
     }
 
     /**
@@ -527,8 +559,13 @@ final class UdpClient
             throw new \RuntimeException('AniDB AUTH: no response (timeout or network failure)');
         }
 
-        // Parse: "200 SESSION_KEY LOGIN ACCEPTED" or "201 SESSION_KEY ..."
-        if (!preg_match('/^(200|201)\s+(\S+)\s+/', $response, $matches)) {
+        // Parse: "200 SESSIONKEY LOGIN ACCEPTED" or "201 SESSIONKEY ...".
+        // phlix-anidb-039: the key is pinned to the protocol shape — AniDB
+        // session keys are alphanumeric, and a greedy \S+ let any whitespace-
+        // free blob (a stale interleaved frame, a corrupted byte run) become
+        // the "session key" echoed into every subsequent &s= parameter.
+        // A non-conforming shape now falls into the refusal arm below.
+        if (!preg_match('/^(200|201)\s+([A-Za-z0-9]+)\s+/', $response, $matches)) {
             // phlix-anidb-009: a permanent refusal must be remembered — before
             // this the throw carried zero state, so the next lookup rebuilt the
             // whole ENCRYPT+AUTH ladder at the 4 s flood minimum forever.
@@ -588,7 +625,13 @@ final class UdpClient
             throw $this->parseAuthFailure($response);
         }
 
-        error_log('AniDB: server refused ENCRYPT (' . substr(trim($response), 0, self::AUTH_FAILURE_BODY_MAX)
+        // phlix-anidb-012: this arm previously logged substr(trim(...)) of the
+        // raw reply — a stale interleaved "200/201 <session-key>" frame landing
+        // here would have written a LIVE session key into the shared error log
+        // at full AUTH_FAILURE_BODY_MAX length. Route through the same scrubber
+        // the AUTH-failure arms use: keys redacted, whitespace collapsed,
+        // body bounded.
+        error_log('AniDB: server refused ENCRYPT (' . self::scrubAuthFailureBody($response)
             . '); continuing on the cleartext AUTH fallback');
     }
 
@@ -630,6 +673,14 @@ final class UdpClient
     /**
      * Send LOGOUT to AniDB and clear session.
      *
+     * phlix-anidb-050: the packet is sent only when the flood gate opens
+     * within {@see self::LOGOUT_FLOOD_BUDGET_SEC}. A shutdown issued right
+     * after activity (the common case: disable/reload behind a live lookup)
+     * would otherwise pay the full 4 s pacing wait plus the transport's reply
+     * budget on the hook path. LOGOUT is a courtesy — AniDB expires idle
+     * sessions server-side — so an over-budget gate skips the datagram and
+     * the session state is cleared locally; the next boot re-authenticates.
+     *
      * @return void
      */
     public function logout(): void
@@ -638,7 +689,7 @@ final class UdpClient
             return;
         }
 
-        $this->udpSend('LOGOUT s=' . $this->sessionKey);
+        $this->udpSend('LOGOUT s=' . $this->sessionKey, self::LOGOUT_FLOOD_BUDGET_SEC);
         $this->sessionKey = null;
         $this->lastActivityTime = null;
     }
@@ -749,7 +800,14 @@ final class UdpClient
      */
     private static function scrubAuthFailureBody(string $response): string
     {
-        $collapsed = trim((string) preg_replace('/\s+/u', ' ', $response));
+        // phlix-anidb-012: the /u collapse returns NULL on invalid UTF-8 (a
+        // raw-binary or truncated-multibyte reply), and the old (string) cast
+        // turned that null into '' — the entire body vanished from the failure
+        // message, defeating the diagnostic the scrubber exists to provide.
+        // On null the raw response is kept for the collapse step; the redaction
+        // pass below is byte-mode (no /u) and cannot fail the same way.
+        $collapsed = preg_replace('/\s+/u', ' ', $response);
+        $collapsed = trim($collapsed ?? $response);
         $scrubbed = (string) preg_replace('/\b(200|201)\s+\S+/', '$1 [session-key-redacted]', $collapsed);
 
         if (strlen($scrubbed) > self::AUTH_FAILURE_BODY_MAX) {
@@ -840,14 +898,23 @@ final class UdpClient
      * (lastSendTimestamp 0.0) the gate has nothing to space behind.
      *
      * @param string $data Command string to send.
+     * @param float|null $floodBudget phlix-anidb-050: when set, the gate is
+     *                                budgeted — if it cannot open within this
+     *                                many seconds the datagram is DECLINED
+     *                                (never sent, no wait paid) and null is
+     *                                returned as if the network had dropped
+     *                                it. Null = always pay the full gate.
      *
-     * @return string|null Response string or null on timeout or invalid origin.
+     * @return string|null Response string, or null on timeout, invalid origin,
+     *                     or a budget-declined send.
      *
      * @throws \RuntimeException If the UDP socket is not open.
      */
-    private function udpSend(string $data): ?string
+    private function udpSend(string $data, ?float $floodBudget = null): ?string
     {
-        $this->enforceFloodProtection();
+        if (!$this->enforceFloodProtection($floodBudget)) {
+            return null; // Budget-declined courtesy packet: nothing left.
+        }
 
         $response = $this->transport->send($data);
 
@@ -861,6 +928,18 @@ final class UdpClient
                 // PG-158: name the rejected origin (throttled) so a DNS
                 // rotation is diagnosable — then signal the caller to retry.
                 $this->logRejectedOrigin($replyHost, $replyPort);
+
+                // phlix-anidb-035: a rejection is positive evidence the memo
+                // is stale — AniDB rotated (or the memo captured a partial
+                // view). Expire the lazy memo so the NEXT validation
+                // re-resolves instead of waiting out the hourly TTL: a
+                // rotation then heals within one rejected packet instead of
+                // up to 3600 s of silent timeouts. An injected trusted list
+                // is not a DNS memo — it is never expired (and has no
+                // resolver to expire into).
+                if ($this->originHostsFromMemo) {
+                    $this->originHostsResolvedAt = 0;
+                }
 
                 return null; // Spoofed or misrouted reply
             }
@@ -987,18 +1066,37 @@ final class UdpClient
      * therefore paid out in full by {@see self::waitForReservedSlot()} before
      * the stamp is written.
      *
-     * @return void
+     * @param float|null $maxWait phlix-anidb-050 shutdown budget: when set and
+     *                            the pacing gate is not open within this many
+     *                            seconds, no wait is paid and no packet leaves —
+     *                            the return reports the decline. Null (the
+     *                            normal path) always pays the gate in full.
+     *
+     * @return bool True when the gate was (or needed no) wait and the caller
+     *              may send; false when the budget declined the send.
      */
-    private function enforceFloodProtection(): void
+    private function enforceFloodProtection(?float $maxWait = null): bool
     {
         $now = ($this->clock)();
         $elapsed = $now - $this->lastSendTimestamp;
 
         $reserved = self::FLOOD_PROTECTION_INTERVAL_SEC - $elapsed;
+        if ($maxWait !== null && $reserved > $maxWait) {
+            // Purely-local decline: the shared ledger is never touched, so a
+            // skipped courtesy packet costs other processes nothing.
+            return false;
+        }
         if ($this->coordinator !== null) {
             // Joint pacing: the shared ledger spans owner hand-overs, so the
             // wait is the larger of the local and the host-wide requirement.
             $reserved = max($reserved, $this->coordinator->reserveSendSlot(self::FLOOD_PROTECTION_INTERVAL_SEC));
+            if ($maxWait !== null && $reserved > $maxWait) {
+                // Rare arm: the local gate passed but the shared ledger did
+                // not. The reservation written by reserveSendSlot goes unused
+                // — conservative by construction (it can only DELAY peers,
+                // never un-pace them), and the next real send re-checks it.
+                return false;
+            }
         }
         if ($reserved > 0.0) {
             $this->waitForReservedSlot($now + $reserved, $reserved);
@@ -1009,6 +1107,8 @@ final class UdpClient
         // never earlier than the reserved slot it waited for
         // (pinned by AnidbFloodIntervalTest).
         $this->lastSendTimestamp = ($this->clock)();
+
+        return true;
     }
 
     /**

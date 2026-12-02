@@ -74,9 +74,9 @@ final class AnidbUdpRetryAndOriginTest extends TestCase
     {
         $udp = new FakeUdpClientWithOrigin(
             [
-                '200 SESSION_KEY_1 LOGIN ACCEPTED', // AUTH succeeds
+                '200 SESSIONKEY1 LOGIN ACCEPTED', // AUTH succeeds
                 '506 SESSION EXPIRED',               // First ANIME fails with 506
-                '200 SESSION_KEY_2 LOGIN ACCEPTED', // Re-auth succeeds
+                '200 SESSIONKEY2 LOGIN ACCEPTED', // Re-auth succeeds
                 "230 ANIME\n1|1999|TV Series|SciFi|Seikai no Monshou|星界の紋章|Crest of the Stars|||1.jpg|853|3225|0|0|0|0|0|0|0",
             ],
             ['api.anidb.net', 'api.anidb.net', 'api.anidb.net', 'api.anidb.net'],
@@ -112,13 +112,13 @@ final class AnidbUdpRetryAndOriginTest extends TestCase
         // First AUTH succeeds, but every ANIME returns 506.
         $udp = new FakeUdpClientWithOrigin(
             [
-                '200 SESSION_KEY_1 LOGIN ACCEPTED', // AUTH succeeds
+                '200 SESSIONKEY1 LOGIN ACCEPTED', // AUTH succeeds
                 '506 SESSION EXPIRED',               // First ANIME fails
-                '200 SESSION_KEY_2 LOGIN ACCEPTED', // Re-auth succeeds
+                '200 SESSIONKEY2 LOGIN ACCEPTED', // Re-auth succeeds
                 '506 SESSION EXPIRED',               // Retry ANIME fails again
-                '200 SESSION_KEY_3 LOGIN ACCEPTED', // Re-auth succeeds again
+                '200 SESSIONKEY3 LOGIN ACCEPTED', // Re-auth succeeds again
                 '506 SESSION EXPIRED',               // Retry ANIME fails again
-                '200 SESSION_KEY_4 LOGIN ACCEPTED', // Re-auth succeeds again
+                '200 SESSIONKEY4 LOGIN ACCEPTED', // Re-auth succeeds again
                 '506 SESSION EXPIRED',               // Retry ANIME fails again
             ],
             array_fill(0, 8, 'api.anidb.net'),
@@ -158,7 +158,7 @@ final class AnidbUdpRetryAndOriginTest extends TestCase
         // AUTH response comes from correct origin; ANIME response comes from wrong origin.
         $udp = new FakeUdpClientWithOrigin(
             [
-                '200 SESSION_KEY LOGIN ACCEPTED', // AUTH ok (correct origin)
+                '200 SESSIONKEY LOGIN ACCEPTED', // AUTH ok (correct origin)
                 "230 ANIME\n1|1999|TV Series|||Seikai no Monshou|||||||||", // valid format
             ],
             ['api.anidb.net', '10.0.0.1'],         // AUTH=correct, ANIME=wrong origin
@@ -185,7 +185,7 @@ final class AnidbUdpRetryAndOriginTest extends TestCase
     public function test_fake_transport_captures_reply_origin(): void
     {
         $udp = new FakeUdpClientWithOrigin(
-            ['200 SESSION_KEY LOGIN ACCEPTED'],
+            ['200 SESSIONKEY LOGIN ACCEPTED'],
             ['api.anidb.net'],
             [9000]
         );
@@ -333,7 +333,7 @@ final class AnidbUdpRetryAndOriginTest extends TestCase
         $udp = new FakeUdpClientWithOrigin(
             [
                 '504 CLIENT BANNED', // attempt 1: refused → arms the base window
-                '200 SESSION_KEY_A LOGIN ACCEPTED', // after the horizon: ladder runs
+                '200 SESSIONKEYA LOGIN ACCEPTED', // after the horizon: ladder runs
                 "230 ANIME\n1|1999|TV Series||||||||||",
             ],
             array_fill(0, 3, 'api.anidb.net'),
@@ -374,7 +374,7 @@ final class AnidbUdpRetryAndOriginTest extends TestCase
         $udp = new FakeUdpClientWithOrigin(
             [
                 $refusal,
-                '200 SESSION_KEY_P LOGIN ACCEPTED',
+                '200 SESSIONKEYP LOGIN ACCEPTED',
                 "230 ANIME\n1|1999|TV Series||||||||||",
             ],
             array_fill(0, 3, 'api.anidb.net'),
@@ -457,7 +457,7 @@ final class AnidbUdpRetryAndOriginTest extends TestCase
                 '500 LOGIN FAILED', // step 3 → 240 s window
                 '500 LOGIN FAILED', // step 4 → 480 s window
                 '500 LOGIN FAILED', // step 5 → 960 s would exceed the cap → 900 s held
-                '200 SESSION_KEY_C LOGIN ACCEPTED',
+                '200 SESSIONKEYC LOGIN ACCEPTED',
                 "230 ANIME\n1|1999|TV Series||||||||||",
             ],
             array_fill(0, 7, 'api.anidb.net'),
@@ -513,7 +513,7 @@ final class AnidbUdpRetryAndOriginTest extends TestCase
         $clock = new AuthCooldownFakeClock(1000.0);
         $udp = new FakeUdpClientWithOrigin(
             [
-                '200 SESSION_KEY_D LOGIN ACCEPTED',
+                '200 SESSIONKEYD LOGIN ACCEPTED',
                 $banReply,
                 "230 ANIME\n1|1999|TV Series||||||||||",
             ],
@@ -563,7 +563,7 @@ final class AnidbUdpRetryAndOriginTest extends TestCase
         $udp = new FakeUdpClientWithOrigin(
             [
                 '500 LOGIN FAILED', // attempt 1 → streak 1, 60 s window to 1060
-                '200 SESSION_KEY_S LOGIN ACCEPTED', // horizon opens → success CLEARS the streak
+                '200 SESSIONKEYS LOGIN ACCEPTED', // horizon opens → success CLEARS the streak
                 '506 SESSION EXPIRED', // command: session churn
                 '555 BANNED: refuse to re-issue', // 506-branch re-auth refused → BASE 60 s (to 1120)
                 "230 ANIME\n1|1999|TV Series||||||||||",
@@ -615,7 +615,7 @@ final class AnidbUdpRetryAndOriginTest extends TestCase
         $udp = new FakeUdpClientWithOrigin(
             [
                 null, // AUTH times out
-                '200 SESSION_KEY_T LOGIN ACCEPTED',
+                '200 SESSIONKEYT LOGIN ACCEPTED',
                 "230 ANIME\n1|1999|TV Series||||||||||",
             ],
             array_fill(0, 3, 'api.anidb.net'),
@@ -651,7 +651,7 @@ final class AnidbUdpRetryAndOriginTest extends TestCase
         $udp = new FakeUdpClientWithOrigin(
             [
                 '504 CLIENT BANNED', // arms the base window
-                '200 SESSION_KEY_G LOGIN ACCEPTED',
+                '200 SESSIONKEYG LOGIN ACCEPTED',
                 "230 ANIME\n1|1999|TV Series||||||||||",
             ],
             array_fill(0, 3, 'api.anidb.net'),
@@ -693,7 +693,7 @@ final class AnidbUdpRetryAndOriginTest extends TestCase
         $udp = new class ([
             '504 CLIENT BANNED', // answers the ENCRYPT datagram → arms the window
             '209 SALTA16 ENCRYPTION ENABLED',
-            '200 SESSION_KEY_E LOGIN ACCEPTED',
+            '200 SESSIONKEYE LOGIN ACCEPTED',
             "230 ANIME\n1|1999|TV Series||||||||||",
         ]) implements UdpClientInterface, EncryptableTransportInterface {
             /** @var list<string> */
@@ -762,6 +762,244 @@ final class AnidbUdpRetryAndOriginTest extends TestCase
         $this->assertNotNull($result, 'at the horizon the full ladder must run again');
         $this->assertStringStartsWith('230', trim($result));
         $this->assertCount(4, $udp->sent, 'ENCRYPT, AUTH and command all leave again');
+    }
+
+    // -------------------------------------------------------------------------
+    // S-anidb-03 hygiene cluster (findings phlix-anidb-012/035/039/040/050)
+    // -------------------------------------------------------------------------
+
+    /**
+     * phlix-anidb-039: the session key is pinned to the protocol shape
+     * (alphanumeric). A frame like "200 BAD_KEY LOGIN ACCEPTED" — a stale
+     * interleaved reply or corrupted byte run — used to land whole in
+     * \S+, becoming the "session key" echoed into every subsequent &s=.
+     * Now it is refused, the refusal detail is scrubbed of the key-shaped
+     * token, and — because the refusal is a 200-shape, not a ban code —
+     * the post-refusal cooldown stays unarmed: the next ladder runs
+     * immediately, exactly as any transient frame should.
+     */
+    public function test_nonconforming_session_key_shape_is_refused_without_armed_cooldown(): void
+    {
+        $clock = new AuthCooldownFakeClock(1000.0);
+        $udp = new FakeUdpClientWithOrigin(
+            ['200 BAD_KEY LOGIN ACCEPTED', '200 BAD_KEY LOGIN ACCEPTED'],
+            ['api.anidb.net', 'api.anidb.net'],
+            [9000, 9000],
+        );
+        $client = $this->makeCooldownClient($udp, $clock);
+
+        try {
+            $client->authenticate();
+            $this->fail('a session key outside [A-Za-z0-9]+ must be refused');
+        } catch (\RuntimeException $e) {
+            $this->assertStringContainsString('200 [session-key-redacted]', $e->getMessage());
+            $this->assertStringNotContainsString('BAD_KEY', $e->getMessage());
+        }
+        $this->assertFalse($client->isAuthenticated(), 'a refused shape must not become a session');
+
+        // Same instant: no cooldown window has even been imagined. The
+        // second ladder must reach the wire (the refusal armed nothing).
+        try {
+            $client->authenticate();
+            $this->fail('the scripted refusal repeats');
+        } catch (\RuntimeException $e) {
+            $this->assertStringContainsString('200 [session-key-redacted]', $e->getMessage());
+        }
+        $this->assertCount(2, $udp->sent, 'a 200-shape parse refusal must not arm the post-refusal cooldown');
+    }
+
+    /**
+     * phlix-anidb-012: the ENCRYPT-refusal arm used to log substr(trim())
+     * of the raw reply — a stale "200/201 <session-key>" frame answering
+     * ENCRYPT wrote a LIVE session key into the shared error log. The arm
+     * now routes through the same scrubber the AUTH-failure paths use:
+     * the key-shaped token is redacted, the cleartext AUTH fallback still
+     * completes the ladder with the real key.
+     */
+    public function test_encrypt_refusal_log_is_scrubbed_and_the_cleartext_fallback_authenticates(): void
+    {
+        $dir = sys_get_temp_dir() . '/anidb_encrypt_scrub_' . bin2hex(random_bytes(8));
+        mkdir($dir, 0700, true);
+        $log = $dir . '/error.log';
+
+        $clock = new AuthCooldownFakeClock(1000.0);
+        $udp = new class ([
+            // Stale interleaved AUTH-shaped frame answering ENCRYPT: the
+            // refusal arm must scrub the key it carries.
+            '200 LEAKEDSESSIONKEY LOGIN ACCEPTED',
+            '200 CLEANKEY1 LOGIN ACCEPTED',
+            "230 ANIME\n1|1999|TV Series||||||||||",
+        ]) implements UdpClientInterface, EncryptableTransportInterface {
+            /** @var list<string> */
+            public array $sent = [];
+
+            public ?string $key = null;
+
+            /** @param list<string|null> $responses */
+            public function __construct(public array $responses)
+            {
+            }
+
+            public function open(): void
+            {
+            }
+
+            public function send(string $data): ?string
+            {
+                $this->sent[] = $data;
+
+                return array_shift($this->responses);
+            }
+
+            public function close(): void
+            {
+            }
+
+            public function lastReplyHost(): ?string
+            {
+                return 'api.anidb.net';
+            }
+
+            public function lastReplyPort(): ?int
+            {
+                return 9000;
+            }
+
+            public function setCipherKey(?string $rawKey): void
+            {
+                $this->key = $rawKey;
+            }
+
+            public function hasCipherKey(): bool
+            {
+                return $this->key !== null;
+            }
+        };
+        $client = $this->makeCooldownClient($udp, $clock);
+
+        // PHPUnit 12 redirects error_log after setUp; re-point inside the test.
+        $previous = ini_set('error_log', $log);
+        try {
+            $result = $client->sendCommand('ANIME aid=1');
+            $logged = (string) file_get_contents($log);
+        } finally {
+            ini_set('error_log', is_string($previous) ? $previous : '');
+            @unlink($log);
+            @rmdir($dir);
+        }
+
+        $this->assertNotNull($result, 'a refused ENCRYPT must not fail the ladder');
+        $this->assertStringStartsWith('230', trim($result));
+        $this->assertStringContainsString('refused ENCRYPT', $logged);
+        $this->assertStringContainsString('[session-key-redacted]', $logged, 'the refusal log must be scrubbed');
+        $this->assertStringNotContainsString('LEAKEDSESSIONKEY', $logged);
+        $this->assertStringContainsString(
+            's=CLEANKEY1',
+            $udp->sent[count($udp->sent) - 1],
+            'the cleartext fallback must auth with the real key',
+        );
+    }
+
+    /**
+     * phlix-anidb-012 second half: preg_replace('/\s+/u', ...) returns null
+     * on invalid UTF-8, and the old (string) cast turned that into '' —
+     * the refusal body vanished exactly when the peer was misbehaving
+     * hardest. The null-fallback now keeps the raw body (byte-mode
+     * redaction pass still runs, so keys stay redacted).
+     */
+    public function test_scrubber_keeps_the_body_when_collapse_fails_on_invalid_utf8(): void
+    {
+        $scrubber = new \ReflectionMethod(UdpClient::class, 'scrubAuthFailureBody');
+        $dirty = "\xFF\xFE malformed \xC3\x28 bytes";
+
+        $scrubbed = $scrubber->invoke(null, $dirty);
+
+        $this->assertNotSame('', $scrubbed, 'an undecodable body must survive its own scrub');
+        $this->assertStringContainsString('malformed', $scrubbed);
+    }
+
+    /**
+     * phlix-anidb-040: the pacing clock's production default is
+     * hrtime-scaled monotonic uptime, never epoch wall time — a forward
+     * NTP step used to open the flood gate and let a burst through
+     * un-paced. Uptime scale is proven by its magnitude: epoch is ~1.7e9.
+     */
+    public function test_default_pacing_clock_is_monotonic_uptime_scale_not_epoch(): void
+    {
+        $client = $this->makeUdpClient(new FakeUdpClientWithOrigin([], [], []), new NoOpWaiter());
+
+        $clock = (new \ReflectionProperty($client, 'clock'))->getValue($client);
+
+        $this->assertIsCallable($clock);
+        $now = $clock();
+        $this->assertGreaterThan(0.0, $now);
+        $this->assertLessThan(
+            1_000_000_000.0,
+            $now,
+            'the pacing clock must be hrtime-scaled uptime, never epoch wall time (phlix-anidb-040)',
+        );
+    }
+
+    /**
+     * phlix-anidb-050: the courtesy LOGOUT is budgeted at
+     * LOGOUT_FLOOD_BUDGET_SEC instead of paying the full flood wait plus
+     * the 10 s reply budget on the shutdown path. Three deterministic
+     * arms on a fixed-point clock: a gate that just closed declines the
+     * packet outright (session still cleared locally, transport still
+     * closed), a gate aged past the interval sends with zero wait, and a
+     * partial age within budget pays exactly the remaining reserve and
+     * sends.
+     */
+    public function test_logout_sends_within_budget_and_declines_a_fresh_gate(): void
+    {
+        $stamp = static function (UdpClient $client, float $value): void {
+            (new \ReflectionProperty($client, 'lastSendTimestamp'))->setValue($client, $value);
+        };
+
+        // (i) decline arm: AUTH and close share the same instant.
+        $clock = new AuthCooldownFakeClock(1000.0);
+        $udp = new FakeUdpClientWithOrigin(['200 K1 LOGIN ACCEPTED'], ['api.anidb.net'], [9000]);
+        $client = $this->makeCooldownClient($udp, $clock);
+        $client->authenticate();
+        $this->assertCount(1, $udp->sent, 'AUTH leaves');
+
+        $client->close();
+
+        $this->assertCount(1, $udp->sent, 'a fresh flood gate must decline the courtesy LOGOUT (phlix-anidb-050)');
+        $this->assertFalse($client->isAuthenticated(), 'the session is cleared locally even when the packet declines');
+        $this->assertSame(1, $udp->closeCount, 'the transport still closes');
+
+        // (ii) gate-open arm: the interval has fully aged out.
+        $clock = new AuthCooldownFakeClock(1000.0);
+        $udp = new FakeUdpClientWithOrigin(['200 K2 LOGIN ACCEPTED'], ['api.anidb.net'], [9000]);
+        $client = $this->makeCooldownClient($udp, $clock);
+        $client->authenticate();
+        $stamp($client, $clock->now - 4.1);
+
+        $client->close();
+
+        $this->assertSame('LOGOUT s=K2', $udp->sent[1] ?? null, 'an aged gate must let the courtesy LOGOUT through');
+
+        // (iii) budget-paid arm: 0.5 s of reserve left — within the 1 s budget.
+        $clock = new AuthCooldownFakeClock(1000.0);
+        $waiter = new NoOpWaiter();
+        $udp = new FakeUdpClientWithOrigin(['200 K3 LOGIN ACCEPTED'], ['api.anidb.net'], [9000]);
+        $client = new UdpClient(
+            ['username' => 'testuser', 'api_key' => 'testkey'],
+            $udp,
+            $waiter,
+            ['api.anidb.net'],
+            null,
+            null,
+            $clock,
+        );
+        $client->authenticate();
+        $stamp($client, $clock->now - 3.5);
+
+        $client->close();
+
+        $this->assertSame('LOGOUT s=K3', $udp->sent[1] ?? null, 'a wait within budget is paid, not skipped');
+        $this->assertSame([0.5], $waiter->waits, 'the paid wait is exactly the remaining reserve');
     }
 }
 

@@ -787,10 +787,15 @@ final class AnidbMetadataProviderMethodsTest extends TestCase
 
     /**
      * The success contract: the submitted pair (not the persisted one) runs
-     * the two paced packets — AUTH then LOGOUT — and the structured result
-     * never echoes the secret material.
+     * the paced AUTH — and the structured result never echoes the secret
+     * material. The courtesy LOGOUT that used to close the ladder is now
+     * declined within the phlix-anidb-050 flood budget: AUTH and logout
+     * leave in the same second, so the 4 s gate reserves more than the
+     * 1 s budget allows and the packet (and its session cleanup) is
+     * skipped locally. The gate-open arm of LOGOUT is pinned by
+     * {@see AnidbUdpRetryAndOriginTest}.
      */
-    public function test_test_credentials_round_trips_auth_and_logout_with_the_submitted_pair(): void
+    public function test_test_credentials_round_trips_auth_and_declines_the_budgeted_logout(): void
     {
         $ladder = self::credentialTestScaffold(
             ['200 SESSIONKEY LOGIN ACCEPTED', '203 LOGGED OUT'],
@@ -813,11 +818,12 @@ final class AnidbMetadataProviderMethodsTest extends TestCase
 
         // The ladder speaks with the TYPED credentials, not the persisted
         // settings the provider instance was built from.
-        $this->assertCount(2, $ladder['transport']->sent);
+        $this->assertCount(1, $ladder['transport']->sent);
         $this->assertStringStartsWith('AUTH user=typed.user&pass=typed.key', $ladder['transport']->sent[0]);
         $this->assertStringNotContainsString('stored.key', $ladder['transport']->sent[0]);
-        $this->assertSame('LOGOUT s=SESSIONKEY', $ladder['transport']->sent[1]);
-        $this->assertSame(1, $ladder['transport']->openCount, 'one socket for the ladder');
+        // phlix-anidb-050: the LOGOUT courtesy packet is declined before
+        // the wire and before the ledger, but the session is cleared.
+        $this->assertFalse($ladder['transport']->closed);
     }
 
     /**
@@ -971,7 +977,7 @@ final class AnidbMetadataProviderMethodsTest extends TestCase
             $ladder['state']->t = 1061.0;
             $fourth = $provider->testCredentials([], $ladder['transport'], $ladder['waiter'], $ladder['clock']);
             $this->assertTrue($fourth['success']);
-            $this->assertCount(3, $ladder['transport']->sent, 'AUTH, (retry)AUTH, LOGOUT');
+            $this->assertCount(2, $ladder['transport']->sent, 'AUTH, (retry)AUTH — the courtesy LOGOUT is declined within the phlix-anidb-050 flood budget');
             $this->assertSame(
                 1,
                 $ladder['transport']->openCount,
@@ -1016,11 +1022,15 @@ final class AnidbMetadataProviderMethodsTest extends TestCase
      * sends must first reserve a slot through the pacing coordinator —
      * including the very first packet, which the fresh client's own gate
      * never delays. The fake coordinator records through a shared by-ref
-     * event log, so the strict [reserve, send, reserve, send] interleave
-     * proves order AND completeness, and it proves the election-free law
+     * event log, so the strict [reserve, send] interleave proves order AND
+     * completeness, and it proves the election-free law
      * of the pacing-only wrapper: any tryBecomeOwner()/isOwner()/release()
      * that reached the coordinator would appear in the same log and
      * shatter the sequence (the adapter must answer election locally).
+     * The AUTH-then-immediate-LOGOUT pair the ladder used to emit now
+     * collapses to one datagram: the phlix-anidb-050 budget declines the
+     * courtesy LOGOUT before the reservation, exactly as production does
+     * when AUTH and close share a second.
      */
     public function test_test_credentials_ladder_reserves_a_shared_slot_before_every_datagram(): void
     {
@@ -1053,11 +1063,12 @@ final class AnidbMetadataProviderMethodsTest extends TestCase
 
         $this->assertTrue($result['success']);
         $this->assertSame(
-            ['reserve', 'send', 'reserve', 'send'],
+            ['reserve', 'send'],
             $events,
-            'every ladder datagram is preceded by exactly one ledger reservation, and nothing else consults the coordinator',
+            'every ladder datagram is preceded by exactly one ledger reservation, and a budget-declined '
+            . 'LOGOUT (phlix-anidb-050) costs neither a reservation nor a packet',
         );
-        $this->assertSame(2, $probe->reservations);
+        $this->assertSame(1, $probe->reservations);
         $this->assertSame(0, $probe->electionCalls, 'the pacing-only wrapper must never delegate the election');
         $this->assertSame(0, $probe->releases, 'the ladder must never release the live session election lock');
     }

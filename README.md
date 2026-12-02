@@ -34,7 +34,7 @@ expectation; the title dump is currently the whole working surface.
 - **Full metadata** — romaji/english/kanji titles, synonyms, year, type, rating (the `genres` key is always empty — AniDB category tags are not in the fetched response, see Protocol Notes)
 - **Description** — fetch long descriptions via separate ANIMEDESC command
 - **Flood protection** — minimum 4-second pacing of every UDP packet (commands, AUTH, PING, LOGOUT alike), host-wide when the shared ledger is wired (per AniDB rules)
-- **Session management** — keep-alive pings every 30 min, auto-reconnect on 506 SESSION EXPIRED
+- **Session management** — lazy keep-alive PING before the next command once idle ~30 min (no timer), auto-reconnect on 506 SESSION EXPIRED
 - **Episode info** — episode number parsed from the filename by `src/Parser/EpisodeExtractor.php` and returned as `episode_number`
 
 ## Install
@@ -152,7 +152,7 @@ resident Workerman worker.
 - **Protocol**: UDP (not HTTP) to `api.anidb.net:9000`
 - **Client registration**: the shipped `client=phlix` identity is not registered with AniDB, so `AUTH` is refused with `504 CLIENT BANNED` — live UDP lookup does not work until registration lands (see "Upstream status")
 - **Flood protection**: minimum 4 seconds between EVERY packet — commands, `AUTH`, `PING` and `LOGOUT` alike; AniDB's short-term "first 5 packets" allowance is deliberately unused (no burst counter). With the shared pacing ledger wired the slot is reserved host-wide, not per process
-- **Session**: valid 35 minutes; keep-alive with PING every ~30 minutes (the server answers a bare `PING` with `300 PONG`)
+- **Session**: valid 35 minutes; keep-alive via a lazy `PING` before the next command once idle ~30 min (never on a timer; the server answers a bare `PING` with `300 PONG`)
 - **Flood ban**: reusing the same local UDP port is critical to avoid IP-level bans
 - **Field coverage**: the ANIME amask in use (`00f0f0f0000000`) returns titles, episode/date and rating fields only — AniDB's category/genre tags are not part of that response, so `genres` is structurally always empty (deriving real genres would additionally require vote/weight filtering over the tag cloud)
 

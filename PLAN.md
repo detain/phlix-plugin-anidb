@@ -337,7 +337,7 @@ plain-http URL with 403, which is why the index shipped empty until 0.4.1)
 ### Phase 7: Error Handling and Edge Cases
 
 - [ ] Handle 500 (login failed) — surface to user as "Invalid AniDB credentials"
-- [ ] Handle 504 (client banned) — log and return empty; do not retry within cooldown
+- [x] Handle 504 (client banned) — log and return empty; do not retry within cooldown
 - [ ] Handle 601/602 (server busy) — retry with exponential backoff up to 5 minutes
 - [ ] Handle 330 (no such anime) on ANIME — return `[]`
 - [ ] Handle timeout/disconnect — reconnect automatically

@@ -19,6 +19,11 @@ namespace Phlix\Anidb\Udp;
  * - Flood protection (minimum interval between ANY packets — see
  *   {@see self::FLOOD_PROTECTION_INTERVAL_SEC}; the server counts PINGs and
  *   AUTH retries toward the same rate limit as commands)
+ * - AUTH-refusal cooldown (phlix-anidb-009): a permanent refusal on the AUTH
+ *   ladder (500/503/504/555) or a ban-class reply (504/555) mid-session
+ *   suspends all sending for a bounded backoff window, instead of the old
+ *   posture where every later lookup re-ran the full ENCRYPT+AUTH ladder at
+ *   the flood minimum forever
  * - Keep-alive pings to maintain the session
  *
  * This class is the "high-level" UDP client that sits above the raw
@@ -101,6 +106,27 @@ final class UdpClient
     private const AUTH_FAILURE_BODY_MAX = 120;
 
     /**
+     * Base window of the AUTH-refusal cooldown, in seconds (phlix-anidb-009).
+     *
+     * A permanent refusal on the AUTH ladder (500/503/504/555) or a ban-class
+     * reply (504/555) mid-session silences further sending for at least this
+     * long, as PLAN.md's Phase-7 504 row requires: "do not retry within
+     * cooldown". Repeated AUTH-ladder escalations double the window from this
+     * base up to {@see self::AUTH_COOLDOWN_MAX_SEC}.
+     */
+    private const AUTH_COOLDOWN_BASE_SEC = 60.0;
+
+    /**
+     * Ceiling of the AUTH-refusal backoff, in seconds (15 minutes).
+     *
+     * Exponential growth from {@see self::AUTH_COOLDOWN_BASE_SEC}
+     * (60 → 120 → 240 → 480 → 900, held) keeps a banned client probing at most
+     * one ladder per quarter-hour — AniDB's 555 exists precisely to punish
+     * clients that re-authenticate every lookup after a permanent refusal.
+     */
+    private const AUTH_COOLDOWN_MAX_SEC = 900.0;
+
+    /**
      * TTL for the lazily-resolved reply-origin allowlist, in seconds (1 hour).
      *
      * PG-158 (review anidb__srphp #9[i]): AniDB rotates the A records behind
@@ -149,6 +175,24 @@ final class UdpClient
      * Timestamp of last session activity.
      */
     private ?int $lastActivityTime = null;
+
+    /**
+     * Clock reading at which the AUTH-refusal cooldown expires (phlix-anidb-009).
+     *
+     * 0.0 means no window is running. Written by {@see self::armAuthCooldown()},
+     * read by {@see self::inAuthCooldown()} through the injected clock seam.
+     */
+    private float $authRetryNotBefore = 0.0;
+
+    /**
+     * Consecutive AUTH-ladder refusals that escalated the backoff step
+     * (phlix-anidb-009).
+     *
+     * Drives the exponential window (60 → 120 → 240 → 480 → 900-held) and is
+     * cleared by any successful login. Mid-session ban replies use the base
+     * window and do not move this counter.
+     */
+    private int $authFailureStreak = 0;
 
     /**
      * Plugin settings for authentication.
@@ -219,13 +263,17 @@ final class UdpClient
     private $originHostsResolver;
 
     /**
-     * Wall-clock seam for the flood gate (phlix-anidb-004).
+     * Wall-clock seam for the flood gate and the AUTH-refusal cooldown
+     * (phlix-anidb-004, phlix-anidb-009).
      *
      * Every pacing computation, slot re-check and pacing stamp in
      * {@see self::enforceFloodProtection()} reads this — never the raw
      * `microtime(true)` — so a test can prove a multi-interval burst
      * reservation is waited in full against a fake clock whose advance is
-     * driven by the fake waiter. Defaults to `microtime(true)`.
+     * driven by the fake waiter. The cooldown windows
+     * ({@see self::inAuthCooldown()}, {@see self::armAuthCooldown()}) read the
+     * same seam, so backoff horizons are probeable without sleeping.
+     * Defaults to `microtime(true)`.
      *
      * @var callable(): float
      */
@@ -348,10 +396,20 @@ final class UdpClient
      * @param string $command   The command to send (without session key).
      * @param int    $retryCount Tracks recursion depth for 506 re-auth retries (max 3).
      *
-     * @return string|null Response string or null on timeout.
+     * @return string|null Response string or null on timeout, invalid reply
+     *                      origin, or while an AUTH-refusal cooldown window is
+     *                      running (phlix-anidb-009).
      */
     public function sendCommand(string $command, int $retryCount = 0): ?string
     {
+        // phlix-anidb-009: an AUTH-refusal cooldown suspends all sending. The
+        // caller sees the same null degrade contract as a non-owner (offline
+        // dump / cache fallback) — no datagram, no ledger reservation, no
+        // waiter: exactly the repeat traffic AniDB's 555 punishes.
+        if ($this->inAuthCooldown()) {
+            return null;
+        }
+
         // ANI-S23: only the single host-wide owner talks to AniDB.
         if (!$this->ensureOwnership()) {
             return null;
@@ -377,6 +435,15 @@ final class UdpClient
 
         if ($result !== null) {
             $this->lastActivityTime = time();
+
+            // phlix-anidb-009: a ban-class reply mid-session (the ladder
+            // worked once, the server now answers 504/555 to commands) is the
+            // flood/ban signal AniDB means literally — remember it and stop
+            // the cadence. The reply itself passes through to the caller
+            // unchanged; every parse posture stays as-is.
+            if (preg_match('/^(504|555)\b/', trim($result)) === 1) {
+                $this->armAuthCooldown(false);
+            }
         }
 
         // Handle session-expired response: re-authenticate and retry with recursion guard.
@@ -420,10 +487,22 @@ final class UdpClient
      *
      * @return void
      *
-     * @throws \RuntimeException If credentials are unusable or AUTH fails.
+     * @throws \RuntimeException If credentials are unusable, AUTH fails, or the
+     *                           call lands inside a running AUTH-refusal
+     *                           cooldown window (phlix-anidb-009).
      */
     public function authenticate(): void
     {
+        // phlix-anidb-009: the cooldown covers the ladder itself, not just
+        // commands — reaching for authenticate() inside a window is the exact
+        // "retry within cooldown" the ban reply forbids, so name the refusal.
+        if ($this->inAuthCooldown()) {
+            throw new \RuntimeException(
+                'AniDB AUTH suppressed: the post-refusal cooldown window is still running'
+                . ' (do not retry within cooldown)'
+            );
+        }
+
         $this->requireCredentials();
         $this->negotiateEncryption();
 
@@ -444,11 +523,20 @@ final class UdpClient
 
         // Parse: "200 SESSION_KEY LOGIN ACCEPTED" or "201 SESSION_KEY ..."
         if (!preg_match('/^(200|201)\s+(\S+)\s+/', $response, $matches)) {
+            // phlix-anidb-009: a permanent refusal must be remembered — before
+            // this the throw carried zero state, so the next lookup rebuilt the
+            // whole ENCRYPT+AUTH ladder at the 4 s flood minimum forever.
+            $this->notePermanentAuthRefusal($response);
+
             throw $this->parseAuthFailure($response);
         }
 
         $this->sessionKey = $matches[2];
         $this->lastActivityTime = time();
+        // phlix-anidb-009: a successful login clears the backoff ledger — the
+        // next refusal starts the ladder again from the base window.
+        $this->authFailureStreak = 0;
+        $this->authRetryNotBefore = 0.0;
     }
 
     /**
@@ -485,6 +573,12 @@ final class UdpClient
         }
 
         if (preg_match('/^(504|555)\b/', $response)) {
+            // phlix-anidb-009: the ban arrived at the first packet of the
+            // ladder — arm the cooldown before throwing, exactly as the AUTH
+            // mismatch path does. Without this, an ENCRYPT-stage 504 made the
+            // client retry the whole ladder every 4 s indefinitely.
+            $this->armAuthCooldown(true);
+
             throw $this->parseAuthFailure($response);
         }
 
@@ -657,6 +751,78 @@ final class UdpClient
         }
 
         return $scrubbed;
+    }
+
+    /**
+     * Whether an AUTH-refusal cooldown window is still running (phlix-anidb-009).
+     *
+     * Reads the injected {@see self::$clock} seam, so tests probe a window's
+     * exact horizon without sleeping. The horizon is exclusive-at-end: a send
+     * becomes lawful again at the instant the window closes.
+     */
+    private function inAuthCooldown(): bool
+    {
+        return ($this->clock)() < $this->authRetryNotBefore;
+    }
+
+    /**
+     * Arm the cooldown for an AUTH mismatch reply when it carries a permanent
+     * refusal class (phlix-anidb-009).
+     *
+     * Only the documented refusal classes arm the window: 500 LOGIN FAILED
+     * (credentials — retrying cannot help), 503 CLIENT VERSION OUTDATED,
+     * 504 CLIENT BANNED, 555 BANNED. Transient outcomes deliberately do NOT
+     * arm: an AUTH timeout is a null reply handled upstream before this
+     * method ever sees it, and a 506 SESSION EXPIRED is session churn, not a
+     * ban — both must stay retryable on the very next call. An unknown code
+     * keeps its existing parse-failure posture without suspending future
+     * work (two-sided pinned).
+     */
+    private function notePermanentAuthRefusal(string $response): void
+    {
+        if (preg_match('/^(500|503|504|555)\b/', $response) === 1) {
+            $this->armAuthCooldown(true);
+        }
+    }
+
+    /**
+     * Silence the ladder and command sending for a cooldown window
+     * (phlix-anidb-009).
+     *
+     * PLAN.md's Phase-7 504 row — "log and return empty; do not retry within
+     * cooldown" — generalized to every permanent refusal class and to
+     * mid-session ban replies. AUTH-ladder arms back off exponentially from
+     * the base window up to the cap, so a permanently banned client wakes at
+     * most once per quarter-hour instead of rebuilding the ladder at the
+     * flood minimum on every lookup. A mid-session ban reply is its own
+     * class: the ladder worked once, so the base window applies and the
+     * escalation streak stays untouched. The named log line fires once per
+     * arm — the window itself is the throttle that keeps it off the 555-makers'
+     * log-storm path.
+     */
+    private function armAuthCooldown(bool $viaAuthLadder): void
+    {
+        $now = ($this->clock)();
+
+        if ($viaAuthLadder) {
+            $this->authFailureStreak++;
+            $window = min(
+                self::AUTH_COOLDOWN_BASE_SEC * (2 ** ($this->authFailureStreak - 1)),
+                self::AUTH_COOLDOWN_MAX_SEC
+            );
+            $reason = 'permanent AUTH refusal (backoff step ' . $this->authFailureStreak . ')';
+        } else {
+            $window = self::AUTH_COOLDOWN_BASE_SEC;
+            $reason = 'mid-session ban-class reply';
+        }
+
+        $this->authRetryNotBefore = $now + $window;
+
+        error_log(sprintf(
+            'AniDB: %s — sends suspended for %.0f s (do not retry within cooldown).',
+            $reason,
+            $window
+        ));
     }
 
     /**

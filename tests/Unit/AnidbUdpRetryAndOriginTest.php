@@ -11,6 +11,7 @@ declare(strict_types=1);
 namespace Phlix\Anidb\Tests\Unit;
 
 use Phlix\Anidb\AnidbMetadataProvider;
+use Phlix\Anidb\Udp\EncryptableTransportInterface;
 use Phlix\Anidb\Udp\UdpClient;
 use Phlix\Anidb\Udp\UdpClientInterface;
 use Phlix\Anidb\Udp\WaiterInterface;
@@ -38,6 +39,26 @@ final class AnidbUdpRetryAndOriginTest extends TestCase
             ],
             $udp,
             $waiter,
+        );
+    }
+
+    /**
+     * Build a UdpClient on the cooldown tests' fixed-point clock, with the
+     * reply-origin trusted list injected so origin validation stays DNS-free.
+     */
+    private function makeCooldownClient(UdpClientInterface $udp, AuthCooldownFakeClock $clock): UdpClient
+    {
+        return new UdpClient(
+            [
+                'username' => 'testuser',
+                'api_key'  => 'testkey',
+            ],
+            $udp,
+            new NoOpWaiter(),
+            ['api.anidb.net'],
+            null,
+            null,
+            $clock,
         );
     }
 
@@ -294,6 +315,454 @@ final class AnidbUdpRetryAndOriginTest extends TestCase
         $this->assertSame(99, $result['anidb_id']);
         $this->assertSame('Good Anime', $result['title']);
     }
+
+    // -------------------------------------------------------------------------
+    // phlix-anidb-009 — AUTH-refusal cooldown + mid-session ban suspension
+    // -------------------------------------------------------------------------
+
+    /**
+     * The finding's core law: after a permanent refusal the ladder goes quiet.
+     * Attempt one throws (unchanged posture); every probe inside the window
+     * returns null WITHOUT a single datagram; at the horizon the ladder runs
+     * again. This is the "do not retry within cooldown" half of the PLAN.md
+     * Phase-7 504 row.
+     */
+    public function test_permanent_auth_refusal_suspends_sending_until_the_window_closes(): void
+    {
+        $clock = new AuthCooldownFakeClock(1000.0);
+        $udp = new FakeUdpClientWithOrigin(
+            [
+                '504 CLIENT BANNED', // attempt 1: refused → arms the base window
+                '200 SESSION_KEY_A LOGIN ACCEPTED', // after the horizon: ladder runs
+                "230 ANIME\n1|1999|TV Series||||||||||",
+            ],
+            array_fill(0, 3, 'api.anidb.net'),
+            array_fill(0, 3, 9000)
+        );
+        $client = $this->makeCooldownClient($udp, $clock);
+
+        $thrown = null;
+        try {
+            $client->sendCommand('ANIME aid=1');
+        } catch (\RuntimeException $e) {
+            $thrown = $e;
+        }
+        $this->assertNotNull($thrown, 'the refusal itself must still surface to the caller');
+        $this->assertStringContainsString('banned', $thrown->getMessage());
+        $this->assertCount(1, $udp->sent, 'attempt one sends exactly the AUTH datagram');
+
+        $clock->now = 1059.0;
+        $this->assertNull($client->sendCommand('ANIME aid=1'));
+        $this->assertCount(1, $udp->sent, 'a suppressed command sends nothing — no ladder rebuild');
+
+        $clock->now = 1060.0;
+        $result = $client->sendCommand('ANIME aid=1');
+        $this->assertNotNull($result, 'at the horizon the cooldown releases (exclusive end)');
+        $this->assertStringStartsWith('230', trim($result));
+        $this->assertCount(3, $udp->sent);
+    }
+
+    /**
+     * Every documented permanent AUTH refusal class arms the cooldown, so the
+     * next lookup inside the window degrades to null instead of re-running the
+     * ENCRYPT+AUTH ladder.
+     */
+    #[DataProvider('permanentAuthRefusalProvider')]
+    public function test_permanent_auth_refusal_classes_arm_the_cooldown(string $refusal): void
+    {
+        $clock = new AuthCooldownFakeClock(1000.0);
+        $udp = new FakeUdpClientWithOrigin(
+            [
+                $refusal,
+                '200 SESSION_KEY_P LOGIN ACCEPTED',
+                "230 ANIME\n1|1999|TV Series||||||||||",
+            ],
+            array_fill(0, 3, 'api.anidb.net'),
+            array_fill(0, 3, 9000)
+        );
+        $client = $this->makeCooldownClient($udp, $clock);
+
+        $thrown = null;
+        try {
+            $client->sendCommand('ANIME aid=1');
+        } catch (\RuntimeException $e) {
+            $thrown = $e;
+        }
+        $this->assertNotNull($thrown, $refusal . ' must still surface as a throw');
+        $this->assertCount(1, $udp->sent);
+
+        $clock->now = 1059.0;
+        $this->assertNull($client->sendCommand('ANIME aid=1'));
+        $this->assertCount(1, $udp->sent, $refusal . ' must arm the cooldown window');
+
+        $clock->now = 1060.0;
+        $result = $client->sendCommand('ANIME aid=1');
+        $this->assertNotNull($result);
+        $this->assertStringStartsWith('230', trim($result));
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function permanentAuthRefusalProvider(): array
+    {
+        return [
+            '500 LOGIN FAILED' => ['500 LOGIN FAILED'],
+            '503 CLIENT VERSION OUTDATED' => ['503 CLIENT VERSION OUTDATED'],
+            '504 CLIENT BANNED' => ['504 CLIENT BANNED'],
+            '555 BANNED' => ['555 BANNED: flood protection'],
+        ];
+    }
+
+    /**
+     * Two-sided pin: an unknown refusal code is a parse failure, not a ban
+     * class — it must NOT arm the cooldown. The next lookup still runs the
+     * ladder (the suppression here would be the bug).
+     */
+    public function test_unknown_auth_refusal_does_not_arm_the_cooldown(): void
+    {
+        $clock = new AuthCooldownFakeClock(1000.0);
+        $udp = new FakeUdpClientWithOrigin(
+            ['999 WEIRD REFUSAL', '999 WEIRD REFUSAL'],
+            array_fill(0, 2, 'api.anidb.net'),
+            array_fill(0, 2, 9000)
+        );
+        $client = $this->makeCooldownClient($udp, $clock);
+
+        for ($attempt = 1; $attempt <= 2; $attempt++) {
+            $thrown = null;
+            try {
+                $client->sendCommand('ANIME aid=1');
+            } catch (\RuntimeException $e) {
+                $thrown = $e;
+            }
+            $this->assertNotNull($thrown);
+            $this->assertSame('AniDB AUTH failed: 999 WEIRD REFUSAL', $thrown->getMessage());
+            $this->assertCount($attempt, $udp->sent, 'unknown refusals keep retrying the ladder');
+        }
+    }
+
+    /**
+     * Repeated AUTH-ladder refusals back off exponentially — 60 → 120 → 240 →
+     * 480 → 900 — and HOLD at the cap. Each window is boundary-probed from
+     * both sides: the last second inside suppresses, the horizon releases.
+     */
+    public function test_repeated_permanent_auth_refusals_back_off_exponentially_to_the_cap(): void
+    {
+        $clock = new AuthCooldownFakeClock(1000.0);
+        $udp = new FakeUdpClientWithOrigin(
+            [
+                '500 LOGIN FAILED', // step 1 → 60 s window
+                '500 LOGIN FAILED', // step 2 → 120 s window
+                '500 LOGIN FAILED', // step 3 → 240 s window
+                '500 LOGIN FAILED', // step 4 → 480 s window
+                '500 LOGIN FAILED', // step 5 → 960 s would exceed the cap → 900 s held
+                '200 SESSION_KEY_C LOGIN ACCEPTED',
+                "230 ANIME\n1|1999|TV Series||||||||||",
+            ],
+            array_fill(0, 7, 'api.anidb.net'),
+            array_fill(0, 7, 9000)
+        );
+        $client = $this->makeCooldownClient($udp, $clock);
+
+        // [suppress-at, horizon] per arm; arms fire at 1000, 1060, 1180,
+        // 1420, 1900 → windows 60/120/240/480/900(cap).
+        $ladder = [
+            [1059.0, 1060.0],
+            [1179.0, 1180.0],
+            [1419.0, 1420.0],
+            [1899.0, 1900.0],
+            [2799.0, 2800.0],
+        ];
+        $expectedSends = 1;
+
+        foreach ($ladder as $step => [$inside, $horizon]) {
+            $thrown = null;
+            try {
+                $client->sendCommand('ANIME aid=1');
+            } catch (\RuntimeException $e) {
+                $thrown = $e;
+            }
+            $this->assertNotNull($thrown, 'step ' . ($step + 1) . ' must surface the refusal');
+            $this->assertSame($expectedSends, count($udp->sent));
+
+            $clock->now = $inside;
+            $this->assertNull($client->sendCommand('ANIME aid=1'));
+            $this->assertSame($expectedSends, count($udp->sent), 'step ' . ($step + 1) . ' window must suppress');
+
+            $clock->now = $horizon;
+            $expectedSends++;
+        }
+
+        // 1900 + 900 = 2800: the cap is what made this horizon 900 s rather
+        // than the unclamped 960 — the ladder is released exactly here.
+        $result = $client->sendCommand('ANIME aid=1');
+        $this->assertNotNull($result);
+        $this->assertStringStartsWith('230', trim($result));
+        $this->assertSame(7, count($udp->sent));
+    }
+
+    /**
+     * The mid-session half of phlix-anidb-009: a ban-class reply to a COMMAND
+     * (the ladder worked once) suspends the cadence. The reply still flows
+     * through to the caller unchanged — existing parse posture preserved.
+     */
+    #[DataProvider('midSessionBanClassReplyProvider')]
+    public function test_mid_session_ban_class_reply_suspends_the_cadence(string $banReply): void
+    {
+        $clock = new AuthCooldownFakeClock(1000.0);
+        $udp = new FakeUdpClientWithOrigin(
+            [
+                '200 SESSION_KEY_D LOGIN ACCEPTED',
+                $banReply,
+                "230 ANIME\n1|1999|TV Series||||||||||",
+            ],
+            array_fill(0, 3, 'api.anidb.net'),
+            array_fill(0, 3, 9000)
+        );
+        $client = $this->makeCooldownClient($udp, $clock);
+
+        $result = $client->sendCommand('ANIME aid=1');
+        $this->assertSame($banReply, $result, 'the ban reply passes through to the caller unchanged');
+        $this->assertCount(2, $udp->sent, 'AUTH + the command that drew the ban reply');
+
+        $clock->now = 1059.0;
+        $this->assertNull($client->sendCommand('ANIME aid=2'));
+        $this->assertCount(2, $udp->sent, 'the base window must silence follow-up commands');
+
+        // The session key is still held: after the horizon the next command
+        // goes out directly — no ladder rebuild, the ban reply is the signal.
+        $clock->now = 1060.0;
+        $after = $client->sendCommand('ANIME aid=2');
+        $this->assertNotNull($after);
+        $this->assertStringStartsWith('230', trim($after));
+        $this->assertCount(3, $udp->sent);
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function midSessionBanClassReplyProvider(): array
+    {
+        return [
+            '504 CLIENT BANNED' => ['504 CLIENT BANNED: this version must stop'],
+            '555 BANNED' => ['555 BANNED: flood protection is in effect'],
+        ];
+    }
+
+    /**
+     * A successful login clears the escalation ledger. After 500-attempt-1
+     * (streak 1 → 60 s) and a successful re-auth at the 1060 horizon, the
+     * 506-retry ladder drawing a fresh refusal must arm the BASE window
+     * (ending 1120) — not the streak-2 window (120 s, ending 1180). The
+     * 1120 probe distinguishes the two hypotheses.
+     */
+    public function test_successful_auth_resets_the_backoff_streak(): void
+    {
+        $clock = new AuthCooldownFakeClock(1000.0);
+        $udp = new FakeUdpClientWithOrigin(
+            [
+                '500 LOGIN FAILED', // attempt 1 → streak 1, 60 s window to 1060
+                '200 SESSION_KEY_S LOGIN ACCEPTED', // horizon opens → success CLEARS the streak
+                '506 SESSION EXPIRED', // command: session churn
+                '555 BANNED: refuse to re-issue', // 506-branch re-auth refused → BASE 60 s (to 1120)
+                "230 ANIME\n1|1999|TV Series||||||||||",
+            ],
+            array_fill(0, 5, 'api.anidb.net'),
+            array_fill(0, 5, 9000)
+        );
+        $client = $this->makeCooldownClient($udp, $clock);
+
+        $thrown = null;
+        try {
+            $client->sendCommand('ANIME aid=1');
+        } catch (\RuntimeException $e) {
+            $thrown = $e;
+        }
+        $this->assertNotNull($thrown);
+        $this->assertCount(1, $udp->sent);
+
+        $clock->now = 1060.0;
+        $thrown = null;
+        try {
+            $client->sendCommand('ANIME aid=1');
+        } catch (\RuntimeException $e) {
+            $thrown = $e;
+        }
+        $this->assertNotNull($thrown, 'the re-auth refusal must still surface');
+        $this->assertStringContainsString('temporarily banned', $thrown->getMessage());
+        $this->assertCount(4, $udp->sent, 'AUTH, command, re-auth AUTH all hit the wire');
+
+        $clock->now = 1119.0;
+        $this->assertNull($client->sendCommand('ANIME aid=1'));
+        $this->assertCount(4, $udp->sent);
+
+        $clock->now = 1120.0;
+        $result = $client->sendCommand('ANIME aid=1');
+        $this->assertNotNull($result, 'window ended at base 60 s — the streak was reset by the successful login');
+        $this->assertStringStartsWith('230', trim($result));
+        $this->assertCount(5, $udp->sent);
+    }
+
+    /**
+     * A transient AUTH timeout must NOT arm the cooldown: the very next call
+     * retries the ladder (pinning the deliberate non-arm in
+     * notePermanentAuthRefusal's domain — null never reaches it).
+     */
+    public function test_auth_timeout_does_not_arm_the_cooldown(): void
+    {
+        $clock = new AuthCooldownFakeClock(1000.0);
+        $udp = new FakeUdpClientWithOrigin(
+            [
+                null, // AUTH times out
+                '200 SESSION_KEY_T LOGIN ACCEPTED',
+                "230 ANIME\n1|1999|TV Series||||||||||",
+            ],
+            array_fill(0, 3, 'api.anidb.net'),
+            array_fill(0, 3, 9000)
+        );
+        $client = $this->makeCooldownClient($udp, $clock);
+
+        $thrown = null;
+        try {
+            $client->sendCommand('ANIME aid=1');
+        } catch (\RuntimeException $e) {
+            $thrown = $e;
+        }
+        $this->assertNotNull($thrown);
+        $this->assertStringContainsString('no response', $thrown->getMessage());
+        $this->assertCount(1, $udp->sent);
+
+        $result = $client->sendCommand('ANIME aid=1');
+        $this->assertNotNull($result, 'a timeout is transient — the next call must retry the ladder');
+        $this->assertStringStartsWith('230', trim($result));
+        $this->assertCount(3, $udp->sent);
+    }
+
+    /**
+     * The cooldown also guards the ladder door itself: a direct authenticate()
+     * call inside a window throws the named suppression before any datagram
+     * leaves (the "do not retry within cooldown" half, enforced at both
+     * entry points).
+     */
+    public function test_direct_authenticate_inside_the_window_is_named_suppressed(): void
+    {
+        $clock = new AuthCooldownFakeClock(1000.0);
+        $udp = new FakeUdpClientWithOrigin(
+            [
+                '504 CLIENT BANNED', // arms the base window
+                '200 SESSION_KEY_G LOGIN ACCEPTED',
+                "230 ANIME\n1|1999|TV Series||||||||||",
+            ],
+            array_fill(0, 3, 'api.anidb.net'),
+            array_fill(0, 3, 9000)
+        );
+        $client = $this->makeCooldownClient($udp, $clock);
+
+        $thrown = null;
+        try {
+            $client->sendCommand('ANIME aid=1');
+        } catch (\RuntimeException $e) {
+            $thrown = $e;
+        }
+        $this->assertNotNull($thrown);
+        $this->assertCount(1, $udp->sent);
+
+        $clock->now = 1030.0;
+        $thrown = null;
+        try {
+            $client->authenticate();
+        } catch (\RuntimeException $e) {
+            $thrown = $e;
+        }
+        $this->assertNotNull($thrown, 'authenticate() inside a cooldown window must throw');
+        $this->assertStringContainsString('suppressed', $thrown->getMessage());
+        $this->assertCount(1, $udp->sent, 'the suppression guard runs before any datagram');
+    }
+
+    /**
+     * The ban can also arrive on the FIRST packet of the ladder: an
+     * ENCRYPT-stage 504/555 is the same permanent class, and the cooldown
+     * must arm from there too — without it an ENCRYPT-stage ban left the
+     * whole ladder retrying at the 4 s flood floor forever. This fake is
+     * encryptable, so the first datagram out is the ENCRYPT request.
+     */
+    public function test_encrypt_stage_ban_arms_the_cooldown(): void
+    {
+        $clock = new AuthCooldownFakeClock(1000.0);
+        $udp = new class ([
+            '504 CLIENT BANNED', // answers the ENCRYPT datagram → arms the window
+            '209 SALTA16 ENCRYPTION ENABLED',
+            '200 SESSION_KEY_E LOGIN ACCEPTED',
+            "230 ANIME\n1|1999|TV Series||||||||||",
+        ]) implements UdpClientInterface, EncryptableTransportInterface {
+            /** @var list<string> */
+            public array $sent = [];
+
+            public ?string $key = null;
+
+            /** @param list<string|null> $responses */
+            public function __construct(public array $responses)
+            {
+            }
+
+            public function open(): void
+            {
+            }
+
+            public function send(string $data): ?string
+            {
+                $this->sent[] = $data;
+
+                return array_shift($this->responses);
+            }
+
+            public function close(): void
+            {
+            }
+
+            public function lastReplyHost(): ?string
+            {
+                return 'api.anidb.net';
+            }
+
+            public function lastReplyPort(): ?int
+            {
+                return 9000;
+            }
+
+            public function setCipherKey(?string $rawKey): void
+            {
+                $this->key = $rawKey;
+            }
+
+            public function hasCipherKey(): bool
+            {
+                return $this->key !== null;
+            }
+        };
+        $client = $this->makeCooldownClient($udp, $clock);
+
+        $thrown = null;
+        try {
+            $client->sendCommand('ANIME aid=1');
+        } catch (\RuntimeException $e) {
+            $thrown = $e;
+        }
+        $this->assertNotNull($thrown, 'the ENCRYPT-stage ban must still surface to the caller');
+        $this->assertStringContainsString('banned', $thrown->getMessage());
+        $this->assertCount(1, $udp->sent, 'attempt one sends exactly the ENCRYPT datagram');
+
+        $clock->now = 1059.0;
+        $this->assertNull($client->sendCommand('ANIME aid=1'));
+        $this->assertCount(1, $udp->sent, 'an ENCRYPT-stage ban must arm the cooldown');
+
+        $clock->now = 1060.0;
+        $result = $client->sendCommand('ANIME aid=1');
+        $this->assertNotNull($result, 'at the horizon the full ladder must run again');
+        $this->assertStringStartsWith('230', trim($result));
+        $this->assertCount(4, $udp->sent, 'ENCRYPT, AUTH and command all leave again');
+    }
 }
 
 /**
@@ -379,5 +848,25 @@ final class FakeUdpClientWithOrigin implements UdpClientInterface
     public function advanceResponseIndex(): void
     {
         $this->responseIndex++;
+    }
+}
+
+/**
+ * Fixed-point wall-clock seam for the AUTH-refusal cooldown tests
+ * (phlix-anidb-009). The test moves `$now` explicitly, so window horizons are
+ * probed from both sides (last second inside / exact horizon) with no sleeps
+ * and no real-time dependency.
+ *
+ * @internal Test fixture only.
+ */
+final class AuthCooldownFakeClock
+{
+    public function __construct(public float $now = 1000.0)
+    {
+    }
+
+    public function __invoke(): float
+    {
+        return $this->now;
     }
 }

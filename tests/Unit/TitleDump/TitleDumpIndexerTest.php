@@ -936,4 +936,155 @@ DAT;
 
         $this->assertCount(1, $result);
     }
+
+    // -------------------------------------------------------------------------
+    // Record-count ceiling (phlix-anidb-005) + loud short-line drops (phlix-anidb-048)
+    // -------------------------------------------------------------------------
+
+    public function test_record_ceiling_sits_below_the_byte_cap_line_bomb_capacity(): void
+    {
+        // The shortest legal-shape line is "1|a|b|c" (7 bytes + the newline
+        // separating it = 8). A body pressed against the decompressed cap
+        // could therefore carry ~cap/8 ≈ 8.4M accepted records — the ceiling
+        // must be a genuinely tighter second dimension, yet far above the
+        // legitimate dump's few-hundred-thousand title rows.
+        $this->assertSame(1_000_000, TitleDumpIndexer::MAX_RECORDS);
+        $this->assertLessThan(
+            intdiv(TitleDumpIndexer::MAX_DECOMPRESSED_BYTES, 8),
+            TitleDumpIndexer::MAX_RECORDS,
+            'the record ceiling must refuse the line-bomb shape the byte caps alone admit'
+        );
+    }
+
+    public function test_parse_keeps_a_dump_exactly_at_the_record_ceiling(): void
+    {
+        // Boundary (the ANI-25 law): exactly-at-ceiling is legitimate and must
+        // index fully; only a BREACH refuses.
+        $indexer = new TitleDumpIndexer('/tmp/cache', 'https://example.com/anime-titles.dat.gz');
+        $method = new \ReflectionMethod(TitleDumpIndexer::class, 'parseWithRecordCeiling');
+
+        $result = $method->invoke($indexer, "1|main|en|A\n2|main|en|B\n", 2);
+
+        $this->assertIsArray($result);
+        $this->assertCount(2, $result);
+    }
+
+    public function test_parse_refuses_a_dump_over_the_record_ceiling_loudly(): void
+    {
+        $tmpDir = sys_get_temp_dir() . '/title_dump_test_' . uniqid();
+        mkdir($tmpDir, 0755, true);
+        $logFile = $tmpDir . '/stderr.log';
+        $restoreLog = $this->sinkErrorLog($logFile);
+
+        try {
+            $indexer = new TitleDumpIndexer('/tmp/cache', 'https://example.com/anime-titles.dat.gz');
+            $method = new \ReflectionMethod(TitleDumpIndexer::class, 'parseWithRecordCeiling');
+
+            $result = $method->invoke(
+                $indexer,
+                "1|main|en|A\n2|main|en|B\n3|main|en|KeptOutOfIndex\n",
+                2
+            );
+
+            // Refused WHOLE, never truncated: a partial index would silently
+            // poison every lookup under the dropped AIDs.
+            $this->assertSame([], $result);
+
+            $logged = (string) file_get_contents($logFile);
+            $this->assertStringContainsString('more than 2 title records', $logged);
+            $this->assertStringNotContainsString(
+                'KeptOutOfIndex',
+                $logged,
+                'dump line content must not reach the log'
+            );
+        } finally {
+            $restoreLog();
+            $this->recursiveDelete($tmpDir);
+        }
+    }
+
+    public function test_download_refuses_a_dump_breaching_the_record_ceiling_end_to_end(): void
+    {
+        // Full chain under the REAL ceiling: valid gzip, every byte cap
+        // satisfied, every line legal-shape — only the record count convicts.
+        // The dump must die through the empty-parse fail-closed arm, write no
+        // index, and keep its in-flight marker (TTL retry floor).
+        $tmpDir = sys_get_temp_dir() . '/title_dump_test_' . uniqid();
+        mkdir($tmpDir, 0755, true);
+
+        $bombBody = str_repeat("1|a|b|c\n", TitleDumpIndexer::MAX_RECORDS + 1);
+        $this->assertLessThan(
+            TitleDumpIndexer::MAX_DECOMPRESSED_BYTES,
+            strlen($bombBody),
+            'fixture must sit inside the byte caps so the record ceiling is the sole convict'
+        );
+        $gz = gzencode($bombBody, 6);
+        $this->assertNotFalse($gz);
+
+        $httpClient = static function (string $url, callable $onResult) use ($gz): void {
+            $onResult($gz);
+        };
+
+        $logFile = $tmpDir . '/stderr.log';
+        $restoreLog = $this->sinkErrorLog($logFile);
+
+        try {
+            $indexer = new TitleDumpIndexer(
+                $tmpDir,
+                'https://example.test/anime-titles.dat.gz',
+                $httpClient
+            );
+
+            $this->assertFalse($indexer->downloadAndIndex());
+
+            $logged = (string) file_get_contents($logFile);
+            $this->assertStringContainsString('title records', $logged);
+            $this->assertStringContainsString(
+                'zero valid entries',
+                $logged,
+                'the refused parse must flow through the empty-index fail-closed arm'
+            );
+            $this->assertFileDoesNotExist($tmpDir . '/title_index.json');
+            $this->assertFileExists(
+                $tmpDir . '/title_index.download.lock',
+                'a failed attempt keeps its marker so the TTL stands as the retry floor'
+            );
+        } finally {
+            $restoreLog();
+            $this->recursiveDelete($tmpDir);
+        }
+    }
+
+    public function test_parse_reports_short_line_drops_loudly(): void
+    {
+        // phlix-anidb-048: the long-line and AID counters report their drops;
+        // the <4-field arm must no longer be the one silent sink.
+        $tmpDir = sys_get_temp_dir() . '/title_dump_test_' . uniqid();
+        mkdir($tmpDir, 0755, true);
+        $logFile = $tmpDir . '/stderr.log';
+        $restoreLog = $this->sinkErrorLog($logFile);
+
+        try {
+            $indexer = new TitleDumpIndexer('/tmp/cache', 'https://example.com/anime-titles.dat.gz');
+
+            $result = $indexer->parse("1|main|x-jat|Valid\nmalformed\n2|main|x-jat|AlsoValid\n1|only-two-parts\n");
+
+            $this->assertCount(2, $result);
+
+            $logged = (string) file_get_contents($logFile);
+            $this->assertStringContainsString(
+                'REFUSING 2 dump line(s) with fewer than 4 pipe-delimited fields',
+                $logged,
+                'short-line drops were swallowed silently'
+            );
+            $this->assertStringNotContainsString(
+                'only-two-parts',
+                $logged,
+                'dropped line content must not reach the log'
+            );
+        } finally {
+            $restoreLog();
+            $this->recursiveDelete($tmpDir);
+        }
+    }
 }

@@ -77,6 +77,25 @@ final class TitleDumpIndexer
     public const MAX_LINE_BYTES = 4096;
 
     /**
+     * Ceiling on the number of accepted title RECORDS per dump (ANI-21 family).
+     *
+     * The byte caps bound the INPUT; this bounds the OUTPUT that input can
+     * become. The shortest legal-shape line is 7 bytes ("1|a|b|c"), so a
+     * decompressed body pressed against MAX_DECOMPRESSED_BYTES carries roughly
+     * 9.4 million accepted records — and the grouped PHP array those become is
+     * multi-gigabytes of working memory re-decoded inside every resident
+     * worker. The legitimate anime-titles.dat carries a few hundred thousand
+     * title rows; this ceiling keeps an order of magnitude of headroom while
+     * rejecting the line-bomb shape at about a tenth of what the byte caps
+     * admit. A breach is never "a slightly too big good file" (the size-cap
+     * law in doDownloadAndIndex() already forecloses reading truncation as
+     * success): the WHOLE dump is refused loudly and nothing is written — a
+     * silently truncated index would poison every lookup under the dropped
+     * AIDs.
+     */
+    public const MAX_RECORDS = 1_000_000;
+
+    /**
      * Wall-clock budget handed to the dump HTTP client, in seconds.
      */
     public const HTTP_TIMEOUT_SECONDS = 60;
@@ -1262,10 +1281,31 @@ final class TitleDumpIndexer
      */
     public function parse(string $content): array
     {
+        return $this->parseWithRecordCeiling($content, self::MAX_RECORDS);
+    }
+
+    /**
+     * Parse body under an explicit record ceiling.
+     *
+     * Factored out of {@see parse()} so the ceiling arm is testable at small
+     * sizes without generating a million dump lines — the same seam idiom as
+     * {@see indexMtimeIsFresh()} over {@see isStale()}.
+     *
+     * @param string $content       Decompressed content of anime-titles.dat.
+     * @param int    $recordCeiling Maximum number of accepted title records;
+     *                              a dump past it is refused WHOLE (loudly),
+     *                              never truncated.
+     *
+     * @return list<array{aid: int, titles: list<array{title: string, type: string, lang: string}>}>
+     */
+    private function parseWithRecordCeiling(string $content, int $recordCeiling): array
+    {
         $lines = explode("\n", trim($content));
         $grouped = [];
         $refusedAidLines = 0;
         $refusedLongLines = 0;
+        $refusedShortLines = 0;
+        $acceptedRecords = 0;
 
         foreach ($lines as $line) {
             if (strlen($line) > self::MAX_LINE_BYTES) {
@@ -1280,6 +1320,13 @@ final class TitleDumpIndexer
 
             $parts = explode('|', $line, 4);
             if (count($parts) < 4) {
+                // phlix-anidb-048: every other drop in this loop is loud by
+                // law (long lines and AID violations are counted and
+                // reported); this arm used to be the one silent sink for
+                // garbage or a truncated-upstream dump. Count it, report it
+                // below — and never log the dropped content, which is
+                // untrusted dump data (same rule as the AID refusals).
+                ++$refusedShortLines;
                 continue;
             }
 
@@ -1296,6 +1343,23 @@ final class TitleDumpIndexer
             }
 
             $aid = (int) $aidStr;
+
+            // phlix-anidb-005: bound the OUTPUT, not just the input. The byte
+            // caps keep a line-bomb from ever being "a slightly too big good
+            // file", but they alone let millions of 7-byte legal lines pile up
+            // a multi-GB grouped array in every resident worker. Checked
+            // BEFORE the append so the array is capped at $recordCeiling
+            // records regardless of where the breach lands; a breach refuses
+            // the WHOLE dump (return [] with no partial index), never truncates.
+            if (++$acceptedRecords > $recordCeiling) {
+                error_log(sprintf(
+                    'TitleDumpIndexer: REFUSING the dump — it carries more than %d title records (ceiling breached at record %d); nothing is written.',
+                    $recordCeiling,
+                    $acceptedRecords,
+                ));
+
+                return [];
+            }
 
             if (!isset($grouped[$aid])) {
                 $grouped[$aid] = ['aid' => $aid, 'titles' => []];
@@ -1323,6 +1387,15 @@ final class TitleDumpIndexer
                 'TitleDumpIndexer: REFUSING %d dump lines whose AID column is malformed or out-of-range (ceiling %d).',
                 $refusedAidLines,
                 self::MAX_AID,
+            ));
+        }
+
+        if ($refusedShortLines > 0) {
+            // phlix-anidb-048: loud-drop law — count and reason only, the
+            // dropped content never reaches the log.
+            error_log(sprintf(
+                'TitleDumpIndexer: REFUSING %d dump line(s) with fewer than 4 pipe-delimited fields (malformed or truncated records).',
+                $refusedShortLines,
             ));
         }
 

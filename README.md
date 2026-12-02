@@ -64,10 +64,12 @@ The plugin is unsigned by design. Install via the Phlix admin UI:
 
 ## Requirements
 
-- **PHP** >= 8.3 with `ext-sockets` (AniDB UDP transport), `ext-zlib`
-  (title-dump gzip handling) and `ext-mbstring` (title normalization) — all
-  three are declared in `composer.json`, so the host's `composer install`
-  refuses to install onto a runtime that lacks them.
+- **PHP** >= 8.3 with `ext-sockets` (AniDB UDP transport), `ext-openssl`
+  (AES-128-ECB encryption of the `ENCRYPT` packet — see "Protocol &
+  credential posture"), `ext-zlib` (title-dump gzip handling) and
+  `ext-mbstring` (title normalization) — all four are declared in
+  `composer.json`, so the host's `composer install` refuses to install onto
+  a runtime that lacks them.
 - **Workerman** is provided by the Phlix server runtime and is deliberately
   *not* a composer dependency of this plugin. The deferred title-dump
   download uses `Workerman\Http\Client` / `Workerman\Timer` when present
@@ -111,7 +113,7 @@ Configure these in the Phlix admin **Plugins → Configure** dialog.
 |---------|------|----------|---------|-------------|
 | `username` | string | **Yes** | — | Your AniDB account username. [Register free](https://anidb.net/). |
 | `api_key` | string (secret) | **Yes** | — | The UDP **API Key** (API password) set in your AniDB profile under Settings → Account → API — separate from your login password. See the [AniDB API docs](https://anidb.net/software/api). |
-| `use_title_dump` | boolean | No | `true` | Download the daily title dump for fast, offline search (reduces rate-limited API calls). |
+| `use_title_dump` | boolean | No | `true` | Download the daily title dump for fast offline title→AID resolution (reduces rate-limited API calls). Only the title lookup is offline: an anime's details still come over the authenticated UDP API session, so the `username` + `api_key` settings above remain required for metadata. |
 | `title_dump_url` | string | No | `https://anidb.net/api/anime-titles.dat.gz` | URL to `anime-titles.dat.gz`. Change only for a mirror. Must be **HTTPS**. AniDB's Cloudflare front answers plain HTTP with 403, so any other plain-HTTP URL is refused (no download, a `REFUSING` log line) unless the server environment sets `PHLIX_ANIDB_ALLOW_HTTP_DUMP_MIRROR=1`. See "Protocol & credential posture". A stored `http://…anidb.net/…` value from before 0.4.1 is migrated to https automatically. |
 | `cache_dir` | string | No | — | Absolute path of a writable directory for the title-dump index. It **must** live outside the read-only plugin tree (systemd sandbox). It **must not** be world-writable, because the index is served from it. A relative path, a non-string value, or an existing world-writable directory is refused at construction with a loud error. Unset falls back to the `PHLIX_ANIDB_CACHE_DIR` environment variable (same rule), then the system temp dir. |
 

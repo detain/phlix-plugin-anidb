@@ -3,6 +3,7 @@
 /**
  * ANI-S23: single-UDP-owner election + joint pacing seam tests (no network).
  * Fail-closed election + cached negatives (phlix-anidb-017, phlix-anidb-047).
+ * Control-file creation modes (phlix-anidb-045).
  *
  * @copyright 2026 Joe Huss <detain@interserver.net>
  * @license   MIT
@@ -11,6 +12,7 @@ declare(strict_types=1);
 
 namespace Phlix\Anidb\Tests\Unit;
 
+use Phlix\Anidb\TitleDump\TitleDumpIndexer;
 use Phlix\Anidb\Udp\FileUdpCoordinator;
 use Phlix\Anidb\Udp\UdpClient;
 use Phlix\Anidb\Udp\UdpClientInterface;
@@ -393,6 +395,153 @@ final class UdpSingleOwnerTest extends TestCase
         } finally {
             ini_set('error_log', (string) $prev);
             $this->release_ledger_decoy($decoy);
+        }
+    }
+
+    /**
+     * phlix-anidb-045: control files state their mode, they do not inherit it
+     * from the process umask. fopen()'s birth mode is 0666 & ~umask, so a
+     * loose umask in a shared cache dir would hand a peer write access to the
+     * election lock (plant/truncate it and hijack the single-owner election)
+     * or the pacing ledger (forge slot=0 and un-pace the whole fleet — the
+     * exact ban pattern these files exist to prevent). Run under umask 0 so
+     * the assertion convicts the creation itself, not today's umask luck;
+     * red at the parent, where no mode was ever stated.
+     */
+    public function test_owner_lock_is_created_0600_regardless_of_umask(): void
+    {
+        $previous = umask(0o000);
+        try {
+            $coordinator = new FileUdpCoordinator($this->dir);
+            $this->assertTrue($coordinator->tryBecomeOwner());
+            clearstatcache();
+            $this->assertSame(
+                0o600,
+                fileperms($this->dir . '/' . self::OWNER_FILE) & 0o777,
+                'the election lock must be owner-only from birth',
+            );
+        } finally {
+            umask($previous);
+        }
+    }
+
+    public function test_ledger_is_created_0600_regardless_of_umask(): void
+    {
+        $previous = umask(0o000);
+        try {
+            $coordinator = new FileUdpCoordinator($this->dir, static fn (): float => 1000.0);
+            $this->assertSame(0.0, $coordinator->reserveSendSlot(4.0), 'an empty ledger reserves immediately');
+            clearstatcache();
+            $this->assertSame(
+                0o600,
+                fileperms($this->dir . '/' . self::LEDGER_FILE) & 0o777,
+                'a peer-writable flood ledger is a fleet-wide un-pace waiting to happen',
+            );
+        } finally {
+            umask($previous);
+        }
+    }
+
+    /**
+     * The tighten runs on EVERY successful open, not only on creation: 'c'
+     * and 'c+' cannot report whether they just created the file, so pre-fix
+     * (loose) files must self-heal on the next open after this lands.
+     */
+    public function test_preexisting_loose_control_files_are_tightened_on_open(): void
+    {
+        $previous = umask(0o000);
+        try {
+            file_put_contents($this->dir . '/' . self::OWNER_FILE, '');
+            file_put_contents($this->dir . '/' . self::LEDGER_FILE, '');
+            clearstatcache();
+            $this->assertSame(
+                0o666,
+                fileperms($this->dir . '/' . self::OWNER_FILE) & 0o777,
+                'the fixture is genuinely born loose under umask 0',
+            );
+
+            $coordinator = new FileUdpCoordinator($this->dir, static fn (): float => 1000.0);
+            $this->assertTrue($coordinator->tryBecomeOwner());
+            $this->assertSame(0.0, $coordinator->reserveSendSlot(4.0));
+
+            clearstatcache();
+            $this->assertSame(0o600, fileperms($this->dir . '/' . self::OWNER_FILE) & 0o777);
+            $this->assertSame(0o600, fileperms($this->dir . '/' . self::LEDGER_FILE) & 0o777);
+        } finally {
+            umask($previous);
+        }
+    }
+
+    /**
+     * phlix-anidb-045, indexer side: the cross-process in-flight marker is
+     * created O_EXCL (we own it exclusively at that instant) and tightened
+     * immediately — a peer-writable marker could be touched into an immortal
+     * future TTL and freeze every worker's download gate. Driven through the
+     * public surface with a failing fetch: the marker is released only on
+     * success, so the created file is on disk to measure.
+     */
+    public function test_in_flight_marker_is_created_0600_regardless_of_umask(): void
+    {
+        $dir = $this->dir . '/titles';
+        mkdir($dir, 0o700);
+        $httpClient = static function (string $url, callable $onResult): void {
+            $onResult(null); // transport failure: false return, marker kept
+        };
+
+        $previous = umask(0o000);
+        $prevLog = ini_set('error_log', $this->dir . '/download.log');
+        try {
+            $indexer = new TitleDumpIndexer($dir, 'https://mirror.example.invalid/anime-titles.dat.gz', $httpClient);
+            $this->assertFalse($indexer->downloadAndIndex());
+            clearstatcache();
+            $marker = $dir . '/title_index.download.lock';
+            $this->assertFileExists($marker, 'a failed attempt keeps the marker (TTL retry floor)');
+            $this->assertSame(
+                0o600,
+                fileperms($marker) & 0o777,
+                'the in-flight marker must be owner-only from birth',
+            );
+        } finally {
+            umask($previous);
+            ini_set('error_log', (string) $prevLog);
+        }
+    }
+
+    /**
+     * phlix-anidb-045's other half: title_index.json stays deliberately
+     * world-readable — the 0600 control-file law must NOT creep onto the
+     * data file. Under umask 0 the existing explicit @chmod(0644) inside
+     * writeIndex is load-bearing: without it the temp would be born 0666 and
+     * rename would carry that mode into place. Green at the parent by that
+     * same arm — this pin convicts its removal (the creep in either direction).
+     */
+    public function test_written_index_keeps_0644_under_loose_umask(): void
+    {
+        $dir = $this->dir . '/titles';
+        mkdir($dir, 0o700);
+        $body = (string) gzencode(
+            "# aid|type|lang|title\n"
+            . "1|main|x-jat|Bokura no Leader\n"
+            . "1|official|en|The Leader of Our Group\n"
+            . "2|main|x-jat|Utena\n",
+            6,
+        );
+        $httpClient = static function (string $url, callable $onResult) use ($body): void {
+            $onResult($body);
+        };
+
+        $previous = umask(0o000);
+        try {
+            $indexer = new TitleDumpIndexer($dir, 'https://mirror.example.invalid/anime-titles.dat.gz', $httpClient);
+            $this->assertTrue($indexer->downloadAndIndex());
+            clearstatcache();
+            $this->assertSame(
+                0o644,
+                fileperms($dir . '/title_index.json') & 0o777,
+                'the served index keeps its deliberate public-read mode',
+            );
+        } finally {
+            umask($previous);
         }
     }
 

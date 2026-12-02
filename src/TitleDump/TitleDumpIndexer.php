@@ -610,6 +610,13 @@ final class TitleDumpIndexer
         if ($handle !== false) {
             fclose($handle);
 
+            // phlix-anidb-045: the in-flight marker's BIRTH mode is the one
+            // moment we own it exclusively (O_EXCL just created it), so state
+            // 0600 by fiat rather than inherit the umask: under a loose umask
+            // a peer in a shared cache dir could truncate/touch it and pin the
+            // fleet's download gate, or later clobber its TTL clock.
+            @chmod($marker, 0600);
+
             return self::ACQUIRE_OK;
         }
 
@@ -663,6 +670,8 @@ final class TitleDumpIndexer
 
             if ($handle !== false) {
                 fclose($handle);
+                // phlix-anidb-045: same exclusive-birth tighten as the first claim arm.
+                @chmod($marker, 0600);
 
                 return self::ACQUIRE_OK;
             }
@@ -718,6 +727,9 @@ final class TitleDumpIndexer
         }
 
         fclose($handle);
+        // phlix-anidb-045: transient file, but still a create in the shared
+        // cache dir — hold it to the same exclusive-birth 0600 as the marker.
+        @chmod($probe, 0600);
         @unlink($probe);
 
         return true;

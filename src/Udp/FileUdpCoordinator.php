@@ -40,7 +40,11 @@ namespace Phlix\Anidb\Udp;
  *   than parking every worker's send gate behind the holder's scheduler fate.
  *
  * The directory must be writable by the plugin and not world-writable (the
- * provider passes its validated cache dir).
+ * provider passes its validated cache dir). Both control files it creates are
+ * tightened to 0600 on every successful open — their birth mode would
+ * otherwise follow the process umask, and a group-writable ledger or lock in
+ * a shared cache dir lets a peer forge pacing slots or hijack the election
+ * (phlix-anidb-045).
  */
 final class FileUdpCoordinator implements UdpCoordinatorInterface
 {
@@ -158,6 +162,15 @@ final class FileUdpCoordinator implements UdpCoordinatorInterface
             return $intervalSec;
         }
 
+        // phlix-anidb-045: the shared pacing ledger is a control file — 0600
+        // by fiat, never umask-default. A peer who could rewrite it forges
+        // slot=0 and un-paces every worker at once (the AniDB ban pattern the
+        // ledger exists to prevent). 'c+' cannot report whether it just
+        // created the file, so every successful open tightens the mode and
+        // pre-fix loose files self-heal. A chmod on someone else's file fails
+        // silently via @ and never changes the flock protocol below.
+        @chmod($this->dir . '/' . self::LEDGER_FILE, 0600);
+
         try {
             if (!$this->acquireLedgerLock($handle)) {
                 // A wedged holder still owns the lock (phlix-anidb-018): skip
@@ -227,6 +240,13 @@ final class FileUdpCoordinator implements UdpCoordinatorInterface
         // A successful open proves the lock path is healthy again.
         $this->degraded = false;
         $this->degradedReprobeNotBefore = 0.0;
+
+        // phlix-anidb-045: same control-file law as the ledger — the election
+        // lock must never be group- or world-writable, or a peer can plant or
+        // truncate it and hijack the single-owner election. Tightened on every
+        // successful open so pre-fix files heal; @-suppressed because a chmod
+        // failure (foreign owner) must not change the flock outcome below.
+        @chmod($this->dir . '/' . self::OWNER_FILE, 0600);
 
         if (!flock($handle, LOCK_EX | LOCK_NB)) {
             // phlix-anidb-047: park the handle instead of closing it. The

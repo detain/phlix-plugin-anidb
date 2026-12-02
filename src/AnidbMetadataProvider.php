@@ -13,6 +13,7 @@ namespace Phlix\Anidb;
 use Phlix\Anidb\Dto\AnimeDto;
 use Phlix\Anidb\Parser\EpisodeExtractor;
 use Phlix\Anidb\Parser\FilenameTitleExtractor;
+use Phlix\Anidb\TitleDump\TitleDumpIndexer;
 use Phlix\Anidb\TitleDump\TitleDumpManager;
 use Phlix\Anidb\TitleDump\TitleDumpUrlMigration;
 use Phlix\Anidb\Udp\CooperativeWaiter;
@@ -856,10 +857,24 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
      * adapter kept by a slow host degrades to empty results, it cannot drive
      * the replacement session.
      *
+     * Cancels the title-dump scheduler's armed one-shot as well (review
+     * phlix-anidb-053): a deferred download outliving the disable would fetch
+     * and rewrite the cache on a dead plugin's clock, and the armed instance
+     * keeps that provider's fetch seam reachable. {@see
+     * \Phlix\Anidb\TitleDump\TitleDumpIndexer::cancelDeferredDownloads()}
+     * deletes the timer and releases each un-started claim; a body already
+     * mid-flight owns its own teardown.
+     *
      * @return void
      */
     public function onDisable(): void
     {
+        // phlix-anidb-053: FIRST, and not behind the socket closes — an
+        // onDisable() step that throws (a half-dead transport in close())
+        // must never leave a download timer armed on a disabled plugin's
+        // clock. Same law the neighbouring comment states for the ladder:
+        // it must not outlive the plugin it belongs to.
+        TitleDumpIndexer::cancelDeferredDownloads();
         $this->udpSession->close();
         // phlix-anidb-029: the credential-test ladder is a socket too — it
         // must not outlive the plugin it belongs to.

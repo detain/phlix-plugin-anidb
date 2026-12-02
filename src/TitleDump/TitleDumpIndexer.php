@@ -323,6 +323,47 @@ final class TitleDumpIndexer
     private bool $downloadInFlight = false;
 
     /**
+     * Filesystem identity of the marker THIS instance last claimed.
+     *
+     * phlix-anidb-019: {@see releaseInFlightMarker()} used to unlink the
+     * marker path unconditionally, which deleted a LATER owner's live claim
+     * whenever this attempt stalled past the TTL, another process legitimately
+     * reclaimed, and this download then succeeded. The release now re-stats
+     * the path and only unlinks while the recorded inode+mtime still match.
+     * Captured at each ACQUIRE_OK arm of {@see claimInFlightMarker()} /
+     * {@see reclaimIfStale()}; cleared by the release that consumes it.
+     *
+     * @var array{ino: int, mtime: int}|null
+     */
+    private ?array $markerOwnership = null;
+
+    /**
+     * Timer id of this instance's armed one-shot, between the arm and the
+     * body completing (or the arm being cancelled). Null unless registered.
+     */
+    private ?int $deferredTimerId = null;
+
+    /**
+     * Whether the armed one-shot's body has begun executing.
+     *
+     * Reset per arm ({@see registerDeferredTimer()}); set on entry to
+     * {@see runDeferredDownload()}. A cancel must not tear down a state
+     * machine a suspended body still owns.
+     */
+    private bool $deferredAttemptStarted = false;
+
+    /**
+     * Schedulers in this process holding an armed, unfinished one-shot.
+     *
+     * Keyed by timer id, so the entry and its cancellation travel together.
+     * Bounded: entries are removed by the body's finally, by the settle of an
+     * inline-invoking double, or by a cancel — never by age-based leaks.
+     *
+     * @var array<int, self>
+     */
+    private static array $deferredSchedulers = [];
+
+    /**
      * URL to the anime-titles.dat.gz file.
      */
     private string $titleDumpUrl;
@@ -384,8 +425,9 @@ final class TitleDumpIndexer
      *
      * B5: Uses Workerman\Timer to defer the HTTP call to the next event loop
      * tick so the Workerman worker returns to its loop immediately. Falls back
-     * to synchronous execution when Workerman\Timer is unavailable (unit tests,
-     * CLI).
+     * to synchronous execution when the deferral cannot run — Workerman\Timer
+     * unavailable, or (phlix-anidb-053) loaded but with no event loop pumping,
+     * as in a plain CLI or these unit tests.
      *
      * ┌── SM-0.3a — DO NOT DROP THE 4th ARGUMENT ────────────────────────────┐
      * │ `Timer::add(float, callable, ?array $args = [], bool $persistent =   │
@@ -461,16 +503,134 @@ final class TitleDumpIndexer
 
         // B5: Use Timer to defer the HTTP call to the next event loop tick.
         // This prevents blocking the Workerman event loop during the request.
-        if (class_exists(\Workerman\Timer::class)) {
-            \Workerman\Timer::add(self::DEFER_SECONDS, function (): void {
+        //
+        // phlix-anidb-053: this gate used to be a bare class_exists(Timer),
+        // which is also TRUE in a loopless CLI — bin/console loads the
+        // Workerman classes long before any runAll(). A timer armed there is
+        // never fired, so the deferred body never ran and $downloadInFlight
+        // stayed stuck TRUE for the life of the instance. Arm only when an
+        // event loop is actually pumping; everything else takes the
+        // synchronous fallback below.
+        // The class_exists() leg is workermanIsPumping()'s own first check
+        // restated at the call site: static analysis narrows class references
+        // through a literal guard it can see, and this plugin must not
+        // declare workerman/workerman as a dependency.
+        if (class_exists(\Workerman\Timer::class) && self::workermanIsPumping()) {
+            $timerId = \Workerman\Timer::add(self::DEFER_SECONDS, function (): void {
                 $this->runDeferredDownload();
             }, [], false); // ← $persistent = false: ONE-SHOT. See the box above.
+
+            $this->registerDeferredTimer($timerId);
 
             return true;
         }
 
         // Synchronous fallback for CLI / unit tests
         return $this->runDeferredDownload();
+    }
+
+    /**
+     * Is a Workerman event loop actually running in this process?
+     *
+     * phlix-anidb-053 — the same question {@see \Phlix\Anidb\Udp\CooperativeWaiter}
+     * (phlix-anidb-038) answers before deciding whether to wait cooperatively,
+     * and answered the same way: Worker::$globalEvent is set when a worker's
+     * event loop initialises and stays null in plain CLI and on the master.
+     * class_exists() alone proves only that the classes were autoloaded.
+     */
+    private static function workermanIsPumping(): bool
+    {
+        if (!class_exists(\Workerman\Timer::class) || !class_exists(\Workerman\Worker::class)) {
+            return false;
+        }
+
+        return \Workerman\Worker::$globalEvent !== null;
+    }
+
+    /**
+     * Book an armed one-shot so it can be cancelled ({@see
+     * cancelDeferredDownloads()}) instead of outliving the plugin that armed
+     * it, and stay visible to this instance's teardown.
+     *
+     * $deferredAttemptStarted is reset per arm: the flag describes THIS arm's
+     * body, not any earlier one on the same instance. The settle branch is
+     * for doubles (and any future runner) that invoke the callback INSIDE
+     * add() — by the time the id is known, the body's finally has already
+     * run looking for a registration that had not happened yet. $downloadInFlight
+     * is what the body's finally clears, so it is the completion signal.
+     */
+    private function registerDeferredTimer(int $timerId): void
+    {
+        $this->deferredAttemptStarted = false;
+        $this->deferredTimerId = $timerId;
+        self::$deferredSchedulers[$timerId] = $this;
+
+        if (!$this->downloadInFlight) {
+            $this->deferredTimerId = null;
+            unset(self::$deferredSchedulers[$timerId]);
+        }
+    }
+
+    /**
+     * Cancel every deferred download this process has armed.
+     *
+     * phlix-anidb-053: an armed one-shot survives a plugin disable — the
+     * timer's closure holds the indexer, and after disable the provider must
+     * not keep a download queued that would open a connection and rewrite the
+     * cache on behalf of a dead plugin. The host contract's onDisable() calls
+     * this; the timer is deleted, and each scheduler released from its guards.
+     *
+     * Only arms whose body has NOT started are fully torn down here. A body
+     * that already started owns its own teardown — its finally clears the
+     * in-process flag and releases the marker under the ownership token — and
+     * yanking the marker out from under a live fetch would let a second
+     * downloader overlap it, the exact race the marker exists to prevent.
+     */
+    public static function cancelDeferredDownloads(): void
+    {
+        $armed = self::$deferredSchedulers;
+        self::$deferredSchedulers = [];
+
+        foreach ($armed as $timerId => $indexer) {
+            if (class_exists(\Workerman\Timer::class)) {
+                \Workerman\Timer::del($timerId);
+            }
+
+            $indexer->abandonDeferredAttempt($timerId);
+        }
+    }
+
+    /**
+     * State teardown for one cancelled arm.
+     *
+     * See {@see cancelDeferredDownloads()} for why a started body is left in
+     * peace. The flag clear is idempotent: the body's own finally sets the
+     * same value.
+     */
+    private function abandonDeferredAttempt(int $timerId): void
+    {
+        $this->downloadInFlight = false;
+
+        if ($this->deferredTimerId === $timerId) {
+            $this->deferredTimerId = null;
+        }
+
+        if ($this->deferredAttemptStarted) {
+            return;
+        }
+
+        $this->releaseInFlightMarker();
+    }
+
+    /**
+     * Drop this instance's registry entry once its body has run.
+     */
+    private function deregisterDeferredTimer(): void
+    {
+        if ($this->deferredTimerId !== null) {
+            unset(self::$deferredSchedulers[$this->deferredTimerId]);
+            $this->deferredTimerId = null;
+        }
     }
 
     /**
@@ -487,12 +647,22 @@ final class TitleDumpIndexer
      * is deliberately left in place so {@see IN_FLIGHT_TTL_SECONDS} acts as a
      * retry floor — see that constant.
      *
+     * phlix-anidb-003: every throw inside the attempt is absorbed here and
+     * logged. When this method runs as the one-shot timer callback, an
+     * escaping exception lands in the event loop's callback dispatch — the
+     * SM-0.3a incident record's worker-death shape — and one poisoned URL
+     * (httpClientConfig throws on a hostless or credential-bearing mirror,
+     * on a bad PHLIX_ANIDB_CA_BUNDLE) would kill the worker on every tick a
+     * download was scheduled. The absorbed outcome is reported as the failed
+     * attempt it is, so the marker keeps its TTL retry floor.
+     *
      * @return bool True on success (or when the index turned out to be fresh),
      *     false on failure.
      */
     private function runDeferredDownload(): bool
     {
         $succeeded = false;
+        $this->deferredAttemptStarted = true;
 
         try {
             $indexFile = $this->indexFilePath();
@@ -502,8 +672,20 @@ final class TitleDumpIndexer
                 : $this->doDownloadAndIndex();
 
             return $succeeded;
+        } catch (\Throwable $failure) {
+            $succeeded = false;
+
+            error_log(sprintf(
+                'TitleDumpIndexer: deferred download attempt threw %s: %s '
+                . '(treated as a failed attempt; marker kept as retry floor)',
+                $failure::class,
+                $failure->getMessage(),
+            ));
+
+            return false;
         } finally {
             $this->downloadInFlight = false;
+            $this->deregisterDeferredTimer();
 
             if ($succeeded) {
                 $this->releaseInFlightMarker();
@@ -616,6 +798,9 @@ final class TitleDumpIndexer
             // a peer in a shared cache dir could truncate/touch it and pin the
             // fleet's download gate, or later clobber its TTL clock.
             @chmod($marker, 0600);
+            // phlix-anidb-019: record what "ours" means before anything can
+            // change it; the release re-verifies against this token.
+            $this->markerOwnership = $this->captureMarkerOwnership($marker);
 
             return self::ACQUIRE_OK;
         }
@@ -672,6 +857,7 @@ final class TitleDumpIndexer
                 fclose($handle);
                 // phlix-anidb-045: same exclusive-birth tighten as the first claim arm.
                 @chmod($marker, 0600);
+                $this->markerOwnership = $this->captureMarkerOwnership($marker); // phlix-anidb-019
 
                 return self::ACQUIRE_OK;
             }
@@ -958,6 +1144,9 @@ final class TitleDumpIndexer
             // the two O_EXCL arms hardened earlier. A chmod failure must not
             // undo the claim the touch just won.
             @chmod($marker, 0600);
+            // phlix-anidb-019: captured AFTER the touch — the reclaim's fresh
+            // mtime IS the new claim identity.
+            $this->markerOwnership = $this->captureMarkerOwnership($marker);
 
             return self::ACQUIRE_OK;
         } finally {
@@ -1124,14 +1313,92 @@ final class TitleDumpIndexer
     }
 
     /**
+     * Snapshot the filesystem identity of a freshly claimed marker.
+     *
+     * phlix-anidb-019: what {@see releaseInFlightMarker()} re-verifies
+     * against. Null only when the stat fails outright on a file we just
+     * created or touched — the release treats that as "no proof" and keeps
+     * the fail-soft-on-the-fleet posture.
+     *
+     * @return array{ino: int, mtime: int}|null
+     */
+    private function captureMarkerOwnership(string $marker): ?array
+    {
+        clearstatcache(true, $marker);
+        $stat = @stat($marker);
+
+        if ($stat === false) {
+            return null;
+        }
+
+        return ['ino' => $stat['ino'], 'mtime' => $stat['mtime']];
+    }
+
+    /**
      * Drop the in-flight marker so the next legitimately-stale refresh can run.
      *
      * Only ever called after a SUCCESSFUL attempt; a failed one keeps its
      * marker until the TTL expires.
+     *
+     * phlix-anidb-019: the unlink is CONDITIONAL on still holding the claim.
+     * The unconditional unlink enabled the double-download hole: this attempt
+     * claims, stalls past IN_FLIGHT_TTL_SECONDS, a second process legitimately
+     * reclaims the stale marker (flock + touch inside
+     * {@see reclaimIfStale()}), this download then SUCCEEDS, and the blind
+     * unlink deleted the second process's LIVE marker — a third process could
+     * then claim and overlap the second's download. The release re-stats the
+     * path and compares against the identity captured at claim: same inode
+     * and mtime means it is still ours to remove; anything else (replaced
+     * inode, refreshed mtime, vanished) belongs to a later owner and stays.
+     *
+     * Honest bound: stat-then-unlink is not atomic. The token shrinks the
+     * blind window from "always" to the microseconds between the re-check and
+     * the unlink, and only a reclaim landing exactly inside it can be missed.
+     * POSIX offers no exclusive unlink; the TTL still bounds that residual's
+     * damage the same way it bounds a crashed owner's.
      */
     private function releaseInFlightMarker(): void
     {
-        @unlink($this->inFlightMarkerPath());
+        $marker = $this->inFlightMarkerPath();
+        $ownership = $this->markerOwnership;
+        $this->markerOwnership = null;
+
+        if ($ownership === null) {
+            // No claim identity to verify against — unreachable on shipping
+            // paths (every ACQUIRE_OK arm captures; release only runs after
+            // a claim). Fail SOFT on the marker, not on the fleet's gate:
+            // leave the file for the TTL rather than risk deleting a live
+            // owner's claim. The index is already written at this point; the
+            // cost is at most one TTL window of deferred refresh.
+            error_log(
+                'TitleDumpIndexer: RELEASE-UNPROVED - releasing the in-flight marker without a '
+                . 'claim identity; leaving it for the TTL to expire',
+            );
+
+            return;
+        }
+
+        clearstatcache(true, $marker);
+        $current = @stat($marker);
+
+        if (
+            $current === false
+            || $current['ino'] !== $ownership['ino']
+            || $current['mtime'] !== $ownership['mtime']
+        ) {
+            // Not ours any more — a later reclaim (fresh mtime) or a replaced
+            // file (fresh inode) owns the path now. Needs a TTL-crossing
+            // overlap to log at all, so there is no storm risk.
+            error_log(sprintf(
+                'TitleDumpIndexer: RELEASE-SKIPPED - the in-flight marker %s no longer carries '
+                . "this attempt's claim identity; leaving it to its current owner",
+                self::pathForLog($marker),
+            ));
+
+            return;
+        }
+
+        @unlink($marker);
     }
 
     /**

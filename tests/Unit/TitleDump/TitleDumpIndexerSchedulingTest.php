@@ -11,12 +11,14 @@ declare(strict_types=1);
 
 namespace Phlix\Anidb\Tests\Unit\TitleDump;
 
+use Phlix\Anidb\AnidbMetadataProvider;
 use Phlix\Anidb\TitleDump\TitleDumpIndexer;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\PreserveGlobalState;
 use PHPUnit\Framework\Attributes\RunInSeparateProcess;
 use PHPUnit\Framework\TestCase;
 use Workerman\Timer;
+use Workerman\Worker;
 
 /**
  * CONSEQUENCE tests for the 2026-07-28 production incident.
@@ -42,6 +44,13 @@ use Workerman\Timer;
  * The Workerman-facing tests run in a separate process: the double declares the
  * real FQCN `Workerman\Timer`, and leaking that declaration into the shared
  * PHPUnit process would flip `class_exists()` for every other test.
+ *
+ * phlix-anidb-053 adds two more Workerman dimensions these tests must model:
+ * arming happens only while the loop is actually PUMPING (Worker::$globalEvent
+ * non-null — the same signal CooperativeWaiter reads for phlix-anidb-038), and
+ * a plugin disable must delete an armed-but-unfired one-shot. The del-aware
+ * double for the latter lives in this file, because the SM-0.3a fixture predates
+ * it and is outside this lane's editable paths.
  */
 final class TitleDumpIndexerSchedulingTest extends TestCase
 {
@@ -838,11 +847,326 @@ final class TitleDumpIndexerSchedulingTest extends TestCase
     }
 
     // -------------------------------------------------------------------------
+    // S-anidb-10: throw absorption, ownership-tokened release, pump-gated
+    // arming, and cancel-on-disable (phlix-anidb-003 / -019 / -053)
+    // -------------------------------------------------------------------------
+
+    #[RunInSeparateProcess]
+    #[PreserveGlobalState(false)]
+    public function test_a_throw_inside_the_timer_callback_does_not_escape_into_the_loop(): void
+    {
+        // phlix-anidb-003. httpClientConfig() throws RuntimeException on a
+        // hostless mirror URL ('https:///' passes the constructor's scheme
+        // guard, which only checks the scheme) and on a PHLIX_ANIDB_CA_BUNDLE
+        // that is not a readable file — and it throws from INSIDE the fetch
+        // seam, i.e. inside doDownloadAndIndex inside this callback. The SM-0.3a
+        // incident record documents what an exception landing in the loop's
+        // callback dispatch does to a worker pool; every scheduled download
+        // under the poisoned setting re-armed it. The spy invokes raw, exactly
+        // as the event loop does, so runQueued() standing clean IS the pin.
+        $this->loadTimerDouble();
+        ini_set('error_log', $this->makeTmpDir() . '/error.log');
+
+        $dir = $this->makeTmpDir();
+        $log = $this->makeTmpDir() . '/attempt.log';
+        ini_set('error_log', $log);
+        $fetches = 0;
+
+        Timer::$autoRun = false; // arm now, fire explicitly — the production ordering
+
+        $indexer = new TitleDumpIndexer($dir, 'https://example.invalid/dump.gz', static function (
+            string $url,
+            callable $onResult,
+        ) use (&$fetches): void {
+            ++$fetches;
+            throw new \RuntimeException('TitleDumpIndexer: test-poisoned fetch seam');
+        });
+
+        $this->assertTrue($indexer->downloadAndIndex(), 'the scheduling itself stopped reporting the arm');
+
+        Timer::runQueued(); // pre-fix: the RuntimeException propagated out of here
+
+        $this->assertSame(1, $fetches, 'the callback body did not run as the timer fired');
+        $this->assertFileExists(
+            $dir . '/title_index.download.lock',
+            'an absorbed throw released its marker, letting the next attempt re-fetch immediately',
+        );
+
+        $lines = array_values(array_filter(
+            (array) file($log),
+            static fn (string $line): bool => str_contains($line, 'deferred download attempt threw RuntimeException'),
+        ));
+        $this->assertCount(1, $lines, 'the absorbed throw was not logged with its class and message');
+        $this->assertStringContainsString('test-poisoned fetch seam', $lines[0]);
+    }
+
+    public function test_a_throw_inside_the_synchronous_attempt_is_absorbed_as_a_failure(): void
+    {
+        // The same boundary as the callback test, on the sync fallback entry
+        // point — same method, no loop needed, and it is the shape the failing
+        // CLI (bin/console-era) context takes after the phlix-anidb-053 gate.
+        $dir = $this->makeTmpDir();
+        $log = $this->makeTmpDir() . '/error.log';
+        ini_set('error_log', $log);
+
+        $indexer = new TitleDumpIndexer($dir, 'https://example.invalid/dump.gz', static function (
+            string $url,
+            callable $onResult,
+        ): void {
+            throw new \RuntimeException('TitleDumpIndexer: test-poisoned fetch seam');
+        });
+
+        $this->assertFalse(
+            $indexer->downloadAndIndex(),
+            'the throw escaped the attempt boundary instead of being reported as a failed attempt',
+        );
+        $this->assertFileExists($dir . '/title_index.download.lock');
+
+        $lines = array_values(array_filter(
+            (array) file($log),
+            static fn (string $line): bool => str_contains($line, 'deferred download attempt threw RuntimeException'),
+        ));
+        $this->assertCount(1, $lines);
+    }
+
+    /**
+     * The two states a legitimate foreign reclaim leaves at the marker path.
+     *
+     * @return array<string, array{string}>
+     */
+    public static function foreignMarkerReclaimProvider(): array
+    {
+        return [
+            // A fresh O_EXCL claim elsewhere after the old one vanished:
+            // another file takes the just-freed inode (tmpfs reuses it
+            // otherwise — measured), and the new owner's clock sits past
+            // this claim's TTL, exactly what a legitimate reclaim leaves.
+            'replaced marker (fresh claim)' => ['replaced-inode'],
+            // reclaimIfStale()'s touch arm: same inode, refreshed clock.
+            'refreshed mtime' => ['refreshed-mtime'],
+        ];
+    }
+
+    #[DataProvider('foreignMarkerReclaimProvider')]
+    public function test_a_successful_release_never_unlinks_a_marker_a_later_owner_reclaimed(string $shape): void
+    {
+        // phlix-anidb-019. P1 claims, stalls past IN_FLIGHT_TTL_SECONDS; P2
+        // legitimately reclaims the stale marker under its own flock; P1's
+        // download then SUCCEEDS — and the blind @unlink deleted P2's LIVE
+        // marker, so P3 could claim and overlap P2: the double-download hole
+        // the marker exists to close, reopened through the release path.
+        // Concurrency cannot be expressed inside one PHP process, so the test
+        // intercepts at the exact point production interleaves: mid-attempt,
+        // after this instance's claim, before its release — standing in for
+        // P2 with the filesystem state a reclaim of either flavour leaves.
+        $dir = $this->makeTmpDir();
+        $marker = $dir . '/title_index.download.lock';
+        $log = $this->makeTmpDir() . '/error.log';
+        ini_set('error_log', $log);
+        putenv('PHLIX_ANIDB_DEBUG'); // default law: redacted paths
+
+        $indexer = new TitleDumpIndexer($dir, 'https://example.invalid/dump.gz', static function (
+            string $url,
+            callable $onResult,
+        ) use (
+            $marker,
+            $shape,
+        ): void {
+            if ($shape === 'replaced-inode') {
+                $claimed = (int) stat($marker)['mtime'];
+                unlink($marker);
+                // tmpfs/ext4 hand a just-freed inode number straight back
+                // to the next create (measured: identical ino pre/post in
+                // the same second) — let this stand-in file take it, so the
+                // recreated marker genuinely carries a NEW identity.
+                $steal = fopen(dirname($marker) . '/inode-stand-in', 'x');
+                self::assertIsResource($steal);
+                fclose($steal);
+                $handle = fopen($marker, 'x');
+                self::assertIsResource($handle);
+                fclose($handle);
+                chmod($marker, 0600);
+                // A real reclaim happens AFTER the TTL crossed — the new
+                // owner's clock is never this attempt's birth second.
+                touch($marker, $claimed + TitleDumpIndexer::IN_FLIGHT_TTL_SECONDS + 1);
+            } else {
+                $claimed = (int) stat($marker)['mtime'];
+                touch($marker, $claimed + TitleDumpIndexer::IN_FLIGHT_TTL_SECONDS + 1);
+            }
+
+            $onResult(gzencode(self::FIXTURE_DAT, 6));
+        });
+
+        $this->assertTrue($indexer->downloadAndIndex(), 'the intercepted attempt stopped succeeding');
+        $this->assertFileExists($dir . '/title_index.json');
+
+        $this->assertFileExists(
+            $marker,
+            'a successful release deleted a marker whose current state is a later owner\'s claim',
+        );
+
+        $lines = array_values(array_filter(
+            (array) file($log),
+            static fn (string $line): bool => str_contains($line, 'TitleDumpIndexer: RELEASE-SKIPPED'),
+        ));
+        $this->assertCount(1, $lines, 'the skipped unlink was left silent');
+        // M-ANIDB-19 default: the notice names the marker by basename, not the
+        // full cache layout.
+        $this->assertStringNotContainsString(
+            $dir,
+            $lines[0],
+            'the notice embeds the full path without PHLIX_ANIDB_DEBUG',
+        );
+    }
+
+    public function test_a_reclaimed_stale_marker_is_still_released_after_a_successful_attempt(): void
+    {
+        // Companion pin: the token must be captured on the RECLAIM arm as well
+        // (after the touch — the fresh mtime IS the new claim identity), or a
+        // reclaimed-then-successful attempt strands its own marker until the
+        // TTL and logs RELEASE-* on the happy path.
+        $dir = $this->makeTmpDir();
+        $marker = $dir . '/title_index.download.lock';
+        file_put_contents($marker, '');
+        touch($marker, time() - (TitleDumpIndexer::IN_FLIGHT_TTL_SECONDS + 60));
+
+        $log = $this->makeTmpDir() . '/error.log';
+        ini_set('error_log', $log);
+
+        $indexer = new TitleDumpIndexer($dir, 'https://example.invalid/dump.gz', static function (
+            string $url,
+            callable $onResult,
+        ): void {
+            $onResult(gzencode(self::FIXTURE_DAT, 6));
+        });
+
+        $this->assertTrue($indexer->downloadAndIndex());
+        $this->assertFileDoesNotExist($marker, 'the reclaimed claim was not released under its captured token');
+
+        $strays = array_values(array_filter(
+            (array) file($log),
+            static fn (string $line): bool => str_contains($line, 'TitleDumpIndexer: RELEASE-'),
+        ));
+        $this->assertSame([], $strays, 'the reclaim arm left the release without an ownership proof');
+    }
+
+    #[RunInSeparateProcess]
+    #[PreserveGlobalState(false)]
+    public function test_a_loopless_process_runs_the_attempt_instead_of_arming_a_timer_that_cannot_fire(): void
+    {
+        // phlix-anidb-053. The bin/console shape: the Workerman CLASSES are
+        // loaded — autoloading proves nothing about a running loop — and the
+        // old class_exists(Timer) gate armed a timer there that could never
+        // fire. The deferred body never ran, and $downloadInFlight stayed
+        // stuck TRUE on the instance the manager retains, for the whole life
+        // of the process. Timer::$autoRun = false below is what makes the
+        // pre-fix state observable as production experienced it: an arm on a
+        // loop that will never tick.
+        $this->loadTimerDouble();
+        $this->stopThePump();
+        ini_set('error_log', $this->makeTmpDir() . '/error.log');
+
+        $dir = $this->makeTmpDir();
+        $fetches = 0;
+        Timer::$autoRun = false;
+
+        $client = static function (string $url, callable $onResult) use (&$fetches): void {
+            ++$fetches;
+            $onResult(null); // failing fetch keeps the marker as the retry floor
+        };
+
+        $indexer = new TitleDumpIndexer($dir, 'https://example.invalid/dump.gz', $client);
+
+        $this->assertFalse(
+            $indexer->downloadAndIndex(),
+            'the loopless call returned the scheduled-async true instead of running the attempt',
+        );
+        $this->assertSame(1, $fetches, 'no download ran in a loopless context');
+        $this->assertCount(0, Timer::$registrations, 'a timer was armed in a process with no pump to fire it');
+
+        // The instance is NOT stuck: once the retry floor ages out, the same
+        // object schedules again. Pre-fix the flag stayed true forever and
+        // every later call short-circuited to "in flight".
+        touch($dir . '/title_index.download.lock', time() - (TitleDumpIndexer::IN_FLIGHT_TTL_SECONDS + 60));
+
+        $this->assertFalse($indexer->downloadAndIndex());
+        $this->assertSame(2, $fetches, '$downloadInFlight stuck after a loopless attempt');
+    }
+
+    #[RunInSeparateProcess]
+    #[PreserveGlobalState(false)]
+    public function test_plugin_disable_cancels_an_armed_one_shot_and_clears_its_claim(): void
+    {
+        // phlix-anidb-053, second leg: an armed-but-unfired download must not
+        // survive onDisable(). Pre-fix the timer closure kept the indexer — and
+        // the disabled provider's fetch seam — alive behind a queue nobody
+        // cancelled, and the cache-dir marker stayed claimed.
+        $this->loadCancellableTimerDouble();
+
+        $dir = $this->makeTmpDir();
+        $log = $this->makeTmpDir() . '/error.log';
+        ini_set('error_log', $log);
+        $fetches = 0;
+        CancellableTimerDouble::$autoRun = false;
+
+        $client = static function (string $url, callable $onResult) use (&$fetches): void {
+            ++$fetches;
+            $onResult(null);
+        };
+
+        $indexer = new TitleDumpIndexer($dir, 'https://example.invalid/dump.gz', $client);
+        $this->assertTrue($indexer->downloadAndIndex());
+
+        $this->assertCount(1, CancellableTimerDouble::$registrations);
+        $this->assertSame([], CancellableTimerDouble::$deleted);
+        $this->assertFileExists($dir . '/title_index.download.lock');
+
+        // Full production wiring, same shape as ProviderCycleTeardownTest:
+        // nothing is ever opened, and close() on a never-opened transport is a
+        // designed no-op — only the title-dump cancel leg is under test.
+        $provider = new AnidbMetadataProvider(
+            [
+                'username'       => 'testuser',
+                'api_key'        => 'testkey',
+                'use_title_dump' => true,
+                'title_dump_url' => 'https://example.invalid/dump.gz',
+            ],
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            $dir,
+        );
+
+        $provider->onDisable();
+
+        $this->assertSame([1], CancellableTimerDouble::$deleted, 'onDisable() did not Timer::del() the armed one-shot');
+        $this->assertFileDoesNotExist(
+            $dir . '/title_index.download.lock',
+            'onDisable() left an un-started claim wedging the cache dir behind the cancelled attempt',
+        );
+
+        // disable -> re-enable can arm again at once (no TTL wait), and the
+        // cancelled download never ran.
+        $this->assertTrue($indexer->downloadAndIndex());
+        $this->assertCount(2, CancellableTimerDouble::$registrations, 'a cancelled scheduler could not re-arm');
+        $this->assertSame(0, $fetches, 'a cancelled download ran anyway');
+    }
+
+    // -------------------------------------------------------------------------
     // Helpers
     // -------------------------------------------------------------------------
 
     /**
      * Install the {@see \Workerman\Timer} double for this (isolated) process.
+     *
+     * phlix-anidb-053: the scheduler arms only when the loop is pumping, so
+     * the double's Worker half must look initialised — $globalEvent set is the
+     * same signal CooperativeWaiter reads. Tests wanting the other branch call
+     * {@see stopThePump()} after loading.
      */
     private function loadTimerDouble(): void
     {
@@ -852,6 +1176,38 @@ final class TitleDumpIndexerSchedulingTest extends TestCase
 
         require_once dirname(__DIR__, 3) . '/tests/Fixture/WorkermanTimerSpy.php';
         Timer::reset();
+        Worker::$globalEvent = new \stdClass();
+    }
+
+    /**
+     * Make the loaded double look loaded-but-not-pumping: the bin/console
+     * shape of phlix-anidb-053 (classes autoloaded, no runAll()).
+     */
+    private function stopThePump(): void
+    {
+        Worker::$globalEvent = null;
+    }
+
+    /**
+     * Register a Timer double that models del() as well as add().
+     *
+     * The cancel path of phlix-anidb-053 calls Timer::del(), which the SM-0.3a
+     * fixture does not define — and that fixture is outside this lane's
+     * editable paths, so the extended double lives here instead. class_alias
+     * binds the real FQCNs in THIS isolated process only, under the same
+     * leaking-classes law the fixture header states.
+     */
+    private function loadCancellableTimerDouble(): void
+    {
+        if (class_exists(Timer::class, false) || class_exists(Worker::class, false)) {
+            self::markTestSkipped('a Workerman double or real class is already loaded in this process');
+        }
+
+        class_alias(CancellableTimerDouble::class, 'Workerman\Timer');
+        class_alias(PumpableWorkerDouble::class, 'Workerman\Worker');
+
+        CancellableTimerDouble::reset();
+        PumpableWorkerDouble::$globalEvent = new \stdClass();
     }
 
     /**
@@ -967,5 +1323,102 @@ final class TitleDumpIndexerSchedulingTest extends TestCase
             is_dir($path) ? $this->recursiveDelete($path) : unlink($path);
         }
         rmdir($dir);
+    }
+}
+
+/**
+ * Timer double that models del() as well as add() — see
+ * {@see TitleDumpIndexerSchedulingTest::loadCancellableTimerDouble()}.
+ *
+ * Mirrors tests/Fixture/WorkermanTimerSpy.php's SM-0.3a semantics for the
+ * one-shot case (queued while autoRun is off; invoked inline, BEFORE add()
+ * returns its id, when it is on — the ordering the scheduler's
+ * registerDeferredTimer settle branch accounts for). Persistent/repeat
+ * modelling is intentionally absent: the scheduler only ever arms one-shots,
+ * the repeat-regression shape is pinned by the SM-0.3a fixture tests, and the
+ * cancel path this double exists for has no persistent case.
+ *
+ * @internal Test-only double; aliased to Workerman\Timer in isolated processes.
+ */
+final class CancellableTimerDouble
+{
+    /** @var list<array{interval: float, args: array<mixed>, persistent: bool}> */
+    public static array $registrations = [];
+
+    /** @var list<int> timer ids passed to del(), in order */
+    public static array $deleted = [];
+
+    public static bool $autoRun = true;
+
+    /** @var array<int, array{callback: callable, args: array<mixed>}> */
+    public static array $queued = [];
+
+    private static int $nextId = 0;
+
+    public static function reset(): void
+    {
+        self::$registrations = [];
+        self::$deleted = [];
+        self::$queued = [];
+        self::$autoRun = true;
+        self::$nextId = 0;
+    }
+
+    /**
+     * @param array<mixed>|null $args
+     */
+    public static function add(float $timeInterval, callable $func, ?array $args = [], bool $persistent = true): int
+    {
+        $args ??= [];
+        $id = ++self::$nextId;
+
+        self::$registrations[] = [
+            'interval' => $timeInterval,
+            'args' => $args,
+            'persistent' => $persistent,
+        ];
+
+        if (self::$autoRun) {
+            $func(...$args);
+        } else {
+            self::$queued[$id] = ['callback' => $func, 'args' => $args];
+        }
+
+        return $id;
+    }
+
+    public static function del(int $timerId): bool
+    {
+        self::$deleted[] = $timerId;
+        unset(self::$queued[$timerId]);
+
+        return true;
+    }
+
+    public static function runQueued(): void
+    {
+        $queued = self::$queued;
+        self::$queued = [];
+
+        foreach ($queued as $entry) {
+            $entry['callback'](...$entry['args']);
+        }
+    }
+}
+
+/**
+ * Worker double for the pump gate: carries only the $globalEvent signal the
+ * scheduler and CooperativeWaiter read, same contract as the SM-0.3a fixture's
+ * Worker half (any object models a pumping loop; null models CLI/master).
+ *
+ * @internal Test-only double; aliased to Workerman\Worker in isolated processes.
+ */
+final class PumpableWorkerDouble
+{
+    public static mixed $globalEvent = null;
+
+    public static function reset(): void
+    {
+        self::$globalEvent = null;
     }
 }

@@ -36,7 +36,7 @@ use Psr\Container\ContainerInterface;
  * - UDP API integration with strict flood protection (4s between commands)
  * - Session management with keep-alive pings
  * - Daily title dump for fast offline title→AID lookups
- * - Maps AniDB responses to Phlix MetadataManager's expected return shape
+ * - Maps AniDB responses to the host metadata pipeline's expected return shape
  *
  * ## Configuration (plugin.json settings)
  *
@@ -182,8 +182,7 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
     private array $metadataMemo = [];
 
     /**
-     * Lazily-built host-contract adapter, reused by both the legacy
-     * {@see registerWithMetadataManager()} path and the
+     * Lazily-built host-contract adapter used by the
      * {@see MetadataSourceInterface} triad below so a single object owns the
      * external-id ⇄ AID translation.
      *
@@ -406,19 +405,23 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
      * host-wide and shares the pacing ledger; non-owners never open a socket
      * and fall back to the title dump. See docs/UDP_SINGLE_OWNER_DESIGN.md.
      *
-     * The wire step: construct the title-dump manager seam (no download) and
-     * self-register the source with the host MetadataManager.
+     * The wire step: construct the title-dump manager seam (no download).
+     * Host-side registration of this plugin's typed source is done by the
+     * server's PluginLoader::enable() via the {@see MetadataSourceInterface}
+     * triad below — the plugin itself never touches the container.
      *
-     * @param ContainerInterface $container Host PSR-11 container.
+     * @param ContainerInterface $container Host PSR-11 container (unused by
+     *     this hook; kept for the LifecycleInterface contract).
      *
      * @return void
      */
     public function onEnable(ContainerInterface $container): void
     {
-        // The container is used transiently (registration below) — it is
-        // deliberately NOT stored: nothing in this class reads a retained
-        // container, and a dead write is what phpstan's property.onlyWritten
-        // reports (review M-ANIDB-20).
+        // The container is deliberately NOT consulted or stored: the host
+        // registers this source through the typed MetadataSourceInterface
+        // contract in PluginLoader::enable(), and nothing in this class reads
+        // a retained container (phpstan's property.onlyWritten would report a
+        // dead write — review M-ANIDB-20).
 
         // Construct the title-dump manager seam WITHOUT touching the network or
         // disk. The download + index load are deferred to ensureConnected().
@@ -428,14 +431,6 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
                 $this->settings['title_dump_url'],
             );
         }
-
-        // Self-register with the host MetadataManager so the server's metadata
-        // pipeline can actually consume AniDB results. We wrap ourselves in a
-        // thin adapter that satisfies the host's
-        // Phlix\Media\Metadata\MetadataProviderInterface (search/getDetails/
-        // getImages/getProviders/getSourceName) — the same self-registration
-        // pattern the built-in Oidc/Ldap plugins use against AuthProviderRegistry.
-        $this->registerWithMetadataManager($container);
     }
 
     /**
@@ -543,46 +538,6 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
     private function requireAbsoluteCacheDir(string $candidate, string $source, bool $requireOwned = false): string
     {
         return CacheDirGuard::require($candidate, $source, $requireOwned);
-    }
-
-    /**
-     * Resolve the host MetadataManager from the container and register an
-     * adapter of this provider against it for the anime/series media types.
-     *
-     * The registration is best-effort: if the host does not expose a
-     * MetadataManager (e.g. a stripped CLI bootstrap) we log nothing and move
-     * on — onEnable() must not abort the whole plugin just because the registry
-     * is unavailable.
-     *
-     * @param ContainerInterface $container Host PSR-11 container.
-     *
-     * @return void
-     */
-    private function registerWithMetadataManager(ContainerInterface $container): void
-    {
-        $managerClass = 'Phlix\\Media\\Metadata\\MetadataManager';
-
-        // The host registry only exists in the full server runtime. Probe the
-        // container alone (not class_exists) so plugin-only test/CLI contexts —
-        // where the server class may be absent but a compatible registry object
-        // is provided — still register, and contexts with no registry at all
-        // degrade gracefully to a no-op.
-        if (!$container->has($managerClass)) {
-            return;
-        }
-
-        $manager = $container->get($managerClass);
-        if (!is_object($manager) || !method_exists($manager, 'registerProvider')) {
-            return;
-        }
-
-        // type list mirrors how series/anime items flow through MetadataManager's
-        // providersByType map; AniDB is anime-first but also a 'series' source.
-        $manager->registerProvider(
-            AnidbMetadataProviderAdapter::SOURCE_NAME,
-            $this->adapter(),
-            $this->supportedMediaTypes(),
-        );
     }
 
     /**
@@ -804,8 +759,10 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
     /**
      * Return the PSR-14 listener subscriptions this plugin wants.
      *
-     * This plugin is consumed through the host MetadataManager — it registers
-     * an {@see AnidbMetadataProviderAdapter} in {@see onEnable()} rather than
+     * This plugin is consumed through the host SourceRegistry (registered by
+     * the server's PluginLoader::enable() against the typed
+     * {@see MetadataSourceInterface} contract, then consulted by
+     * PluginSourceConsultation / PluginMetadataEnricher) rather than by
      * subscribing to PSR-14 events, so this is empty.
      *
      * @return array<class-string, string|callable> Empty for this plugin.
@@ -886,7 +843,7 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
             return [];
         }
 
-        // Step 5: Map to return shape expected by MetadataManager
+        // Step 5: Map to return shape expected by the host metadata pipeline
         $result = $this->mapToMetadataReturn($anime);
 
         // Step 6: Add extracted episode number for anime-specific mapping
@@ -1084,7 +1041,8 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
     // -------------------------------------------------------------------------
 
     /**
-     * Map a parsed AniDB anime array to the return shape expected by MetadataManager.
+     * Map a parsed AniDB anime array to the return shape expected by the host
+     * metadata pipeline.
      *
      * The parsed array crosses the typed AnimeDto boundary first (review
      * anidb srphp item 2, estate batch W-min6): everything below reads

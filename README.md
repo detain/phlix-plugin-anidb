@@ -120,11 +120,15 @@ The title-dump index is written to a writable cache directory outside the plugin
 
 ## How It Works
 
-The plugin registers an `AnidbMetadataProviderAdapter` with the host MetadataManager.
-When the server needs anime metadata it calls the adapter's `search()` or
-`getDetails()` methods (the adapter's surface is `search`/`getDetails`/`getImages`/
-`getProviders`/`getSourceName`; the file-path-based `lookup()` lives on the wrapped
-provider in `src/AnidbMetadataProvider.php`, not on the adapter):
+The plugin is consumed through the host **SourceRegistry**: the server's
+`PluginLoader::enable()` registers this provider — it implements the typed
+`Phlix\Shared\Metadata\MetadataSourceInterface` contract — into the registry,
+and enrichment flows SourceRegistry → `PluginSourceConsultation` /
+`PluginMetadataEnricher`. The interface triad internally bridges through a
+thin `AnidbMetadataProviderAdapter` (the adapter's surface is
+`search`/`getDetails`/`getImages`/`getProviders`/`getSourceName`; the
+file-path-based `lookup()` lives on the wrapped provider in
+`src/AnidbMetadataProvider.php`, not on the adapter):
 
 1. **search(title)** — resolve an anime title to an AID using the title dump or API fallback
 2. **getDetails(aid)** — fetch full anime metadata by AID
@@ -134,7 +138,7 @@ Internal flow (when `lookup()` or `getDetails()` is called):
 
 1. **Fetch details** — send `ANIME aid=...` for full anime data
 2. **Fetch description** — send `ANIMEDESC aid=...` for the full synopsis
-3. **Map response** — translate AniDB field layout to MetadataManager's expected return shape
+3. **Map response** — translate AniDB field layout to the host metadata pipeline's expected return shape
 
 Registration (`onEnable()`) does wiring only — the socket, title-dump download and
 index load are deferred to the first real lookup so plugin boot never blocks the

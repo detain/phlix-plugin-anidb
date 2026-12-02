@@ -22,9 +22,11 @@ use Psr\Container\ContainerInterface;
  * Asserts that:
  *  - the adapter satisfies the host MetadataProviderInterface contract and
  *    advertises the correct source name / provider aliases;
- *  - onEnable() resolves a MetadataManager from the host container and calls
- *    registerProvider() on it — i.e. the plugin's metadata is now wired into
- *    the host's consumption path (the gap Q1 was raised to close).
+ *  - onEnable() does NOT consult the host container: consumption is owned by
+ *    the server's SourceRegistry (PluginLoader::enable() registers the typed
+ *    MetadataSourceInterface implementation). The former speculative
+ *    self-registration into the container MetadataManager was removed as
+ *    finding phlix-anidb-008 — this file pins its extinction.
  */
 final class AnidbMetadataProviderAdapterTest extends TestCase
 {
@@ -83,74 +85,63 @@ final class AnidbMetadataProviderAdapterTest extends TestCase
     }
 
     /**
-     * The core Q1 assertion: enabling the plugin must register an adapter that
-     * implements the host contract with the host MetadataManager (resolved from
-     * the host container) under the 'anidb' name for anime/series types.
-     *
-     * The "MetadataManager" here is a runtime stand-in object exposing the same
-     * registerProvider(string, MetadataProviderInterface, array) signature; the
-     * provider resolves it from a mocked PSR-11 container exactly as it would the
-     * real one.
+     * Extinction pin (phlix-anidb-008): enabling the plugin must NOT consult
+     * the host container at all. The old onEnable() path sniffed the container
+     * for a `Phlix\Media\Metadata\MetadataManager`, resolved it and called
+     * registerProvider() with a self-built adapter — speculative wiring the
+     * host never needed once the typed SourceRegistry route landed (that path
+     * also had no unregisterProvider() counterpart, so registrations were
+     * sticky across disable cycles). Consumption is now owned solely by
+     * PluginLoader::enable() registering this plugin's
+     * MetadataSourceInterface implementation into the SourceRegistry; the
+     * triad pins live in AnidbMetadataProviderTest /
+     * AnidbBootAndOriginConsequenceTest.
      */
-    public function test_on_enable_registers_adapter_with_metadata_manager(): void
+    public function test_on_enable_never_consults_the_container(): void
     {
         $managerClass = 'Phlix\\Media\\Metadata\\MetadataManager';
 
-        // A spy that records the registerProvider() call arguments.
-        $manager = new class {
-            /** @var array{0: string, 1: object, 2: array<int, string>}|null */
-            public ?array $registered = null;
-
-            /**
-             * @param array<int, string> $supportedTypes
-             */
-            public function registerProvider(string $name, object $provider, array $supportedTypes = []): void
-            {
-                $this->registered = [$name, $provider, $supportedTypes];
-            }
-        };
-
+        /** @var list<string> $consulted */
+        $consulted = [];
         $container = $this->createMock(ContainerInterface::class);
         $container->method('has')
-            ->willReturnCallback(static fn (string $id): bool => $id === $managerClass);
-        $container->method('get')
-            ->willReturnCallback(static function (string $id) use ($managerClass, $manager) {
-                if ($id === $managerClass) {
-                    return $manager;
+            ->willReturnCallback(
+                /** @param mixed $id */
+                static function ($id) use (&$consulted, $managerClass): bool {
+                    $consulted[] = 'has:' . $id;
+                    // Pretend a manager-compatible registry IS available: the
+                    // old code would have registered; the new code must not
+                    // even look.
+                    return $id === $managerClass;
                 }
-                throw new \RuntimeException('unexpected container id: ' . $id);
-            });
+            );
+        $container->method('get')
+            ->willReturnCallback(
+                /** @param mixed $id */
+                static function ($id) use (&$consulted) {
+                    $consulted[] = 'get:' . $id;
+                    return new class {
+                        /** @var array<int, array<int, mixed>> */
+                        public array $registered = [];
 
-        // Drive ONLY the registration step (avoid opening a real UDP socket) by
-        // invoking the private registerWithMetadataManager() via reflection —
-        // this is the exact call onEnable() makes after authenticate().
-        $provider = $this->makeProvider();
-        $ref = new \ReflectionMethod($provider, 'registerWithMetadataManager');
-        $ref->invoke($provider, $container);
+                        /** @param array<int, string> $supportedTypes */
+                        public function registerProvider(string $name, object $provider, array $supportedTypes = []): void
+                        {
+                            $this->registered[] = [$name, $provider, $supportedTypes];
+                        }
+                    };
+                }
+            );
 
-        $this->assertNotNull($manager->registered, 'registerProvider() was not called');
-        [$name, $registeredProvider, $types] = $manager->registered;
+        // use_title_dump=false (makeProvider): onEnable() must be pure wiring
+        // with zero container traffic and zero I/O.
+        $this->makeProvider()->onEnable($container);
 
-        $this->assertSame('anidb', $name);
-        $this->assertInstanceOf(AnidbMetadataProviderAdapter::class, $registeredProvider);
-        $this->assertInstanceOf(MetadataProviderInterface::class, $registeredProvider);
-        $this->assertSame(['series', 'movie'], $types);
-    }
-
-    public function test_on_enable_registration_is_noop_when_manager_absent(): void
-    {
-        // Container without the MetadataManager entry: registration must be a
-        // graceful no-op (plugin still usable, no throw).
-        $container = $this->createMock(ContainerInterface::class);
-        $container->method('has')->willReturn(false);
-        $container->expects($this->never())->method('get');
-
-        $provider = $this->makeProvider();
-        $ref = new \ReflectionMethod($provider, 'registerWithMetadataManager');
-
-        // Must not throw.
-        $ref->invoke($provider, $container);
-        $this->addToAssertionCount(1);
+        $this->assertSame(
+            [],
+            $consulted,
+            'onEnable() must not probe or resolve anything from the host container'
+        );
     }
 
     public function test_get_images_with_whitespace_aid_returns_empty(): void

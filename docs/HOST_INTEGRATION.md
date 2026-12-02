@@ -4,8 +4,8 @@ How this plugin's metadata reaches the Phlix server, and how the server consumes
 it today.
 
 > Status: **Q1 viability gate resolved → Option A; server-side consumption has
-> since LANDED.** The plugin self-registers a host-contract adapter, and the
-> server now drives plugin metadata sources end-to-end (see
+> since LANDED.** The host registers this plugin's typed source into its
+> SourceRegistry, and the server drives plugin metadata sources end-to-end (see
 > "Server-side consumption (landed)" below). Cross-repo line numbers are avoided
 > on purpose — they drift; anchors below are file + symbol. **Capability note:**
 > the consumption routes described below exist only on server builds **after the
@@ -46,31 +46,28 @@ Consumption happens through the host metadata registry instead:
    asserts it `instanceof Phlix\Shared\Plugin\LifecycleInterface`, then
    calls `->onEnable($container)`.
 
-2. **Self-registration.** `AnidbMetadataProvider::onEnable()`
-   (`src/AnidbMetadataProvider.php`) resolves the host
-   `Phlix\Media\Metadata\MetadataManager` from the container and calls
-   `registerProvider('anidb', $this->adapter(), $this->supportedMediaTypes())`, where
-   `supportedMediaTypes()` returns `['series', 'movie']` — the media types the host
-   actually keys lookups by. AniDB is anime *content*, but "anime" is not a host
-   media-type: series items are matched under `series` and anime movies under
-   `movie` (pinned by `test_supported_media_types_are_series_and_movie_only`).
-   This mirrors the built-in `Phlix\Plugins\Oidc\Plugin::onEnable()`
-   (`phlix-server/src/Plugins/Oidc/Plugin.php`) and
-   `Phlix\Plugins\Ldap\Plugin::onEnable()`
-   (`phlix-server/src/Plugins/Ldap/Plugin.php`), which resolve
-   `AuthProviderRegistry` from the container and `registerProvider(...)` against it.
-
-3. **Consumption.** `MetadataManager::registerProvider()`
-   (`phlix-server/src/Media/Metadata/MetadataManager.php`) stores the provider in
-   `providersByType` / `providers`. `MetadataManager::refreshItemMetadata()`
-   → `getProvidersForType()` → `tryProvider()` then calls
-   `$provider->search()`, `$provider->getDetails()` and `$provider->getImages()`
-   on each registered provider in priority order. The adapter implements exactly
-   those methods. Additionally, `AnidbMetadataProvider` itself implements
+2. **Host-side registration.** `AnidbMetadataProvider` implements
    `Phlix\Shared\Metadata\MetadataSourceInterface`, so the server's
    `PluginLoader::enable()` registers the provider instance into the
-   `SourceRegistry` as a first-class plugin metadata source — see
-   "Server-side consumption (landed)" below.
+   `SourceRegistry` as a first-class plugin metadata source (see
+   "Server-side consumption (landed)" below). The plugin's own `onEnable()`
+   does wiring only (title-dump seam) and never consults the container. The
+   interface triad on the provider (`search()` / `getDetails()` /
+   `getImages()`) internally bridges through a thin
+   `AnidbMetadataProviderAdapter` (`$this->adapter()`), and `supportedMediaTypes()`
+   returns `['series', 'movie']` — the media types the host actually keys
+   lookups by. AniDB is anime *content*, but "anime" is not a host
+   media-type: series items are matched under `series` and anime movies under
+   `movie` (pinned by `test_supported_media_types_are_series_and_movie_only`).
+
+3. **Consumption.** The host's `SourceRegistry` is consulted during
+   metadata resolution by `Phlix\Media\Metadata\Resolution\PluginSourceConsultation`
+   and drained in the background by `Phlix\Media\Metadata\Enrichment\PluginMetadataEnricher`;
+   both call the registered source's `search()`, `getDetails()` and
+   `getImages()` — exactly the triad the adapter implements. This is the only
+   route: the plugin no longer registers anything with the container
+   `MetadataManager` (that path was a speculative self-registration the host
+   never needed once the typed SourceRegistry route landed).
 
 ### Why `MetadataProviderInterface` is reachable from the plugin
 
@@ -81,10 +78,10 @@ Consumption happens through the host metadata registry instead:
 a resident-memory Workerman process, so the server's Composer autoloader is already
 registered when the loader `require_once`'s the plugin autoloader. Requiring the
 plugin autoloader ADDS the `Phlix\Anidb\` prefix; it never unregisters the server's
-`Phlix\` => `src/` mapping. So the interface resolves in production, and
-`$container->get(MetadataManager::class)` resolves because the manager is bound in
-`phlix-server/src/Common/Container/Providers/MediaServicesProvider.php`
-(`MetadataManager::class => autowire()`).
+`Phlix\` => `src/` mapping. So the interface resolves in production, and the
+adapter class (`AnidbMetadataProviderAdapter`) that implements it — used by the
+`MetadataSourceInterface` triad on the provider — loads cleanly under the host
+autoloader. (The plugin no longer resolves anything else out of the container.)
 
 For unit tests (no server checkout) the test bootstrap defines a byte-for-byte
 stub of the interface at the same FQCN — see `tests/Stub/MetadataProviderInterface.php`
@@ -103,7 +100,8 @@ The "will anime ever be consumed?" question this document used to park is
   instance that implements `Phlix\Shared\Metadata\MetadataSourceInterface`
   into `Phlix\Media\Metadata\Resolution\SourceRegistry`.
   `AnidbMetadataProvider` implements that interface, so the plugin is a
-  first-class registered metadata source, not just a self-registration guest.
+  first-class registered metadata source — the registry owns the lifecycle
+   (register on enable, deregister on disable), not the plugin.
 - **Resolvers consult plugin sources.** `MovieMetadataResolver` /
   `SeriesMetadataResolver` (`phlix-server/src/Media/Metadata/`) take a
   `SourceRegistry` and consult plugin sources when `resolve()` runs with
@@ -116,18 +114,24 @@ The "will anime ever be consumed?" question this document used to park is
   the enabled plugin metadata sources — its own docblock names
   `omdb / anidb / myanimelist` — off the scan path, rate-limited by
   `SourceRateLimiter` and driven by `BackgroundEnrichmentSubscriber`.
-- **The container `MetadataManager` is live on the movie/series path.** The
+- **The container `MetadataManager` is a host-built-in registry.** The
   throwaway `new \Phlix\Media\Metadata\MetadataManager(...)` inside
   `Application.php` is gone (zero hits); the manager resolves as the container
-  singleton (`MediaServicesProvider` binding), which is the same instance the
-  plugin's `onEnable()` self-registration above registers against. The music
-  path (`MusicLibraryManager::enrichTrackMetadata()` →
-  `MetadataManager::refreshItemMetadata()`) continues to drive the container
-  manager as before.
+  singleton (`MediaServicesProvider` binding) and the music path
+  (`MusicLibraryManager::enrichTrackMetadata()` →
+  `MetadataManager::refreshItemMetadata()`) continues to drive it. Plugin
+  sources are NOT registered against it: the plugin used to do so from
+  `onEnable()`, and that speculative self-registration has been removed — the
+  container manager has no `unregisterProvider()`, so a registered adapter was
+  sticky across disable cycles (finding phlix-anidb-008).
 
 So an enabled anidb plugin participates in movie/series enrichment today via
-BOTH routes: the typed `MetadataSourceInterface` → `SourceRegistry` path
-(background enricher) and the adapter → container `MetadataManager` path
-(`search`/`getDetails`/`getImages` during `refreshItemMetadata`). No
-outstanding cross-repo wiring task remains for consumption; future server-side
-changes are tracked in the phlix-server repo, not here.
+the ONE real route: the typed `MetadataSourceInterface` → `SourceRegistry`
+path, consulted by `PluginSourceConsultation` and drained by the background
+`PluginMetadataEnricher`. Consumption itself needs no further cross-repo
+wiring, but two server-side items found during this audit remain OPEN and are
+tracked in the phlix-server repo, not here: R-anidb-01 (the container
+`MetadataManager` exposes no `unregisterProvider()`, so its registry API is
+asymmetric — inert for anidb now that self-registration is gone, still a host
+gap) and R-anidb-02 (`provider_priority['anime']` is dead config: nothing on
+the plugin-source consultation path reads it).

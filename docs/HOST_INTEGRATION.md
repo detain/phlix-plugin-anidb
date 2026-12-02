@@ -67,12 +67,14 @@ Consumption happens through the host metadata registry instead:
    registered source (details mapped through `FieldMappers::fromGeneric`, with
    ratings extracted). The contract's third leg — `getImages()`, declared by
    `Phlix\Shared\Metadata\MetadataSourceInterface` and bridged by the adapter —
-   is NOT yet consumed by the plugin-source path: the only host consumer of
-   `getImages()` is the container `MetadataManager`, and it calls that on
-   built-in providers, not plugin sources. This is the only
-   route: the plugin no longer registers anything with the container
-   `MetadataManager` (that path was a speculative self-registration the host
-   never needed once the typed SourceRegistry route landed).
+   is NOT yet consumed by the plugin-source path — no host code calls
+   `getImages()` on a plugin-registered source. The host calls it only on
+   built-in providers: the container `MetadataManager` on its registered
+   provider list, and `MediaPosterController` directly on the TMDB provider
+   for poster artwork. This is the only route: the plugin no longer registers
+   anything with the container `MetadataManager` (that path was a speculative
+   self-registration the host never needed once the typed SourceRegistry
+   route landed).
 
 ### Why `MetadataProviderInterface` is reachable from the plugin
 

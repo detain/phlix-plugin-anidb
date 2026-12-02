@@ -29,6 +29,12 @@ final class ProductionWaiter implements WaiterInterface
      * Uses blocking `usleep`. The duration is capped at 5 seconds to prevent
      * an accidentally pathological elapsed-time miscalculation from blocking
      * indefinitely.
+     *
+     * phlix-anidb-004: the cap truncates a single call, so the UDP flood gate
+     * never asks this waiter for more than one flood interval at a time
+     * ({@see \Phlix\Anidb\Udp\UdpClient} chunks each multi-interval reserved
+     * wait and re-checks the slot); a burst reservation is therefore waited
+     * out in full by the caller's loop, not lost here.
      */
     public function wait(float $seconds): void
     {

@@ -219,6 +219,19 @@ final class UdpClient
     private $originHostsResolver;
 
     /**
+     * Wall-clock seam for the flood gate (phlix-anidb-004).
+     *
+     * Every pacing computation, slot re-check and pacing stamp in
+     * {@see self::enforceFloodProtection()} reads this — never the raw
+     * `microtime(true)` — so a test can prove a multi-interval burst
+     * reservation is waited in full against a fake clock whose advance is
+     * driven by the fake waiter. Defaults to `microtime(true)`.
+     *
+     * @var callable(): float
+     */
+    private $clock;
+
+    /**
      * @param array{username: string, api_key: string} $settings AniDB credentials.
      * @param UdpClientInterface|null                   $transport Raw UDP transport. Defaults to
      *                                                                SocketUdpClient bound to AniDB endpoint.
@@ -237,6 +250,13 @@ final class UdpClient
      * @param UdpCoordinatorInterface|null $coordinator Cross-process single-owner election +
      *                                                             shared pacing ledger (ANI-S23).
      *                                                             Null = standalone single-process.
+     * @param callable(): float|null       $clock Wall-clock seam for the flood gate
+     *                                                             (phlix-anidb-004). Defaults to null →
+     *                                                             microtime(true). Injectable so pacing
+     *                                                             tests can prove a burst reservation
+     *                                                             (4 s × queue depth) is waited in full —
+     *                                                             slot re-checked and stamped only after
+     *                                                             the reserved slot arrives.
      */
     public function __construct(
         array $settings,
@@ -245,6 +265,7 @@ final class UdpClient
         ?array $validOriginHosts = null,
         ?callable $originHostsResolver = null,
         ?UdpCoordinatorInterface $coordinator = null,
+        ?callable $clock = null,
     ) {
         $this->coordinator = $coordinator;
         $this->settings = $settings;
@@ -255,6 +276,7 @@ final class UdpClient
         $this->waiter = $waiter ?? new CooperativeWaiter();
         $this->validOriginHosts = $validOriginHosts;
         $this->originHostsResolver = $originHostsResolver ?? self::resolveAnidbHosts(...);
+        $this->clock = $clock ?? static fn (): float => microtime(true);
     }
 
     /**
@@ -784,26 +806,72 @@ final class UdpClient
      * Uses the injected {@see WaiterInterface} instead of blocking `usleep()`,
      * allowing non-blocking implementations to yield to the event loop.
      *
+     * phlix-anidb-004: the required wait can exceed what one `wait()` call
+     * sleeps — BOTH production waiters cap a single call at 5 s, and a
+     * shared-ledger reservation made behind a burst is 4 s × queue depth.
+     * Handing the whole reservation to one call returns early: the packet
+     * would stamp and leave before its reserved slot, breaking the ≥4 s rule
+     * at exactly the packet class (bursts) that earns AniDB bans. The wait is
+     * therefore paid out in full by {@see self::waitForReservedSlot()} before
+     * the stamp is written.
+     *
      * @return void
      */
     private function enforceFloodProtection(): void
     {
-        $now = microtime(true);
+        $now = ($this->clock)();
         $elapsed = $now - $this->lastSendTimestamp;
 
-        $waitTime = self::FLOOD_PROTECTION_INTERVAL_SEC - $elapsed;
+        $reserved = self::FLOOD_PROTECTION_INTERVAL_SEC - $elapsed;
         if ($this->coordinator !== null) {
             // Joint pacing: the shared ledger spans owner hand-overs, so the
             // wait is the larger of the local and the host-wide requirement.
-            $waitTime = max($waitTime, $this->coordinator->reserveSendSlot(self::FLOOD_PROTECTION_INTERVAL_SEC));
+            $reserved = max($reserved, $this->coordinator->reserveSendSlot(self::FLOOD_PROTECTION_INTERVAL_SEC));
         }
-        if ($waitTime > 0) {
-            $this->waiter->wait($waitTime);
+        if ($reserved > 0.0) {
+            $this->waitForReservedSlot($now + $reserved, $reserved);
         }
 
-        // Stamp AFTER the (possible) wait so the next gate measures from the
-        // moment this packet is about to leave, not from before its wait.
-        $this->lastSendTimestamp = microtime(true);
+        // Stamp AFTER the (fully paid) wait so the next gate measures from the
+        // moment this packet is about to leave, not from before its wait — and
+        // never earlier than the reserved slot it waited for
+        // (pinned by AnidbFloodIntervalTest).
+        $this->lastSendTimestamp = ($this->clock)();
+    }
+
+    /**
+     * Pay out a reserved pacing slot in re-checked chunks.
+     *
+     * Each request is chunked to at most one flood interval, which keeps every
+     * single-call request below any waiter's 5 s cap — a reservation larger
+     * than one interval (burst depth) can no longer be truncated into an early
+     * send. Every iteration re-checks the reserved slot against the injected
+     * clock and shrinks the unpaid remainder when real time has already
+     * carried the wait past a chunk (late fiber resumes, slow host): time
+     * once spent is never paid twice.
+     *
+     * Termination is arithmetic, not clock-trust: `$remaining` strictly
+     * decreases by the positive chunk each iteration, so a time-abstract test
+     * waiter that never moves the clock still sees exactly one request per
+     * sub-interval gate (the existing flood-interval tests' semantics).
+     */
+    private function waitForReservedSlot(float $slot, float $reserved): void
+    {
+        $remaining = $reserved;
+
+        while ($remaining > 0.0) {
+            $now = ($this->clock)();
+            if ($now >= $slot) {
+                return;
+            }
+
+            $remaining = min($remaining, $slot - $now);
+            $chunk = min($remaining, self::FLOOD_PROTECTION_INTERVAL_SEC);
+
+            $this->waiter->wait($chunk);
+
+            $remaining -= $chunk;
+        }
     }
 
     /**

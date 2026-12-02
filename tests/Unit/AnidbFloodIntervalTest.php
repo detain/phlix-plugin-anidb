@@ -18,6 +18,7 @@ namespace Phlix\Anidb\Tests\Unit;
 
 use Phlix\Anidb\Udp\UdpClient;
 use Phlix\Anidb\Udp\UdpClientInterface;
+use Phlix\Anidb\Udp\UdpCoordinatorInterface;
 use Phlix\Anidb\Udp\WaiterInterface;
 use PHPUnit\Framework\TestCase;
 
@@ -179,6 +180,96 @@ final class AnidbFloodIntervalTest extends TestCase
             ['api.anidb.net'],
         );
     }
+
+    /**
+     * Read a private float property of the client under test.
+     */
+    private function privateFloat(UdpClient $client, string $name): float
+    {
+        $value = (new \ReflectionProperty(UdpClient::class, $name))->getValue($client);
+        self::assertIsFloat($value);
+
+        return $value;
+    }
+
+    /**
+     * phlix-anidb-004 crown pin: a burst reservation of 4 s × 2 queue depth is
+     * 8 s — LONGER than the 5 s cap BOTH production waiters apply to a single
+     * call. One clamped wait (the old behavior) stamped and sent 3 s before
+     * the reserved slot arrived: the exact burst packet class AniDB bans for.
+     * Under a fake clock and a fake waiter that mirrors the production cap,
+     * the pacing loop must pay the full 8 s in interval-sized requests (never
+     * one 8 s call), and the stamp must record the moment the slot arrived —
+     * not the early stamp a single clamped wait would leave.
+     */
+    public function test_burst_reservation_larger_than_the_waiter_cap_is_waited_in_full(): void
+    {
+        $clock = new FakePacingClock(100_000.0);
+        $waiter = new FakePacingWaiter($clock); // cap 5.0: mirrors both production waiters
+        $coordinator = new QueueDepthCoordinator([4.0, 8.0]); // AUTH slot, then a depth-2 burst
+        $timeline = new PacketTimeline();
+
+        $client = new UdpClient(
+            settings: ['username' => 'testuser', 'api_key' => 'testkey'],
+            transport: new TimelineUdpClient($timeline, ['200 K1 LOGIN ACCEPTED', '230 ANIME ok']),
+            waiter: $waiter,
+            validOriginHosts: ['api.anidb.net'],
+            coordinator: $coordinator,
+            clock: $clock->read(...),
+        );
+
+        $this->assertSame('230 ANIME ok', $client->sendCommand('ANIME aid=1'));
+
+        // AUTH paid its own 4 s; the command's 8 s reservation arrived as two
+        // 4 s chunks — every request is at most one flood interval, so no
+        // waiter cap can ever truncate pacing again.
+        $this->assertSame([4.0, 4.0, 4.0], $waiter->requests);
+        $this->assertLessThanOrEqual(self::floodInterval(), max($waiter->requests));
+
+        // Fake clock advanced 4 s + 8 s: the packet left AT its reserved slot,
+        // and the stamp holds that moment. The old single clamped wait would
+        // have stamped 100009.0 (five seconds into the reservation).
+        $this->assertSame(100_012.0, $clock->now);
+        $this->assertSame(100_012.0, $this->privateFloat($client, 'lastSendTimestamp'));
+        $this->assertSame(2, $coordinator->calls);
+    }
+
+    /**
+     * The loop re-checks the reserved slot on every iteration: a waiter that
+     * wakes LATE (over-delivers wall time — a fiber resumed after a slow host
+     * stall) must not make the packet pay the remaining window twice. The
+     * fake waiter here over-sleeps each request by half, so the 8 s burst
+     * reservation costs 4 s + 2 s of requests — the 2 s tail is what is left
+     * of the slot after the second chunk overshot. Time once spent is never
+     * re-waited, and the stamp records the actual (late) clock, honest for
+     * the next gate.
+     */
+    public function test_reserved_slot_is_rechecked_so_overslept_time_is_never_paid_twice(): void
+    {
+        $clock = new FakePacingClock(100_000.0);
+        $waiter = new FakePacingWaiter($clock, cap: PHP_FLOAT_MAX, oversleepFactor: 1.5);
+        $coordinator = new QueueDepthCoordinator([4.0, 8.0]);
+        $timeline = new PacketTimeline();
+
+        $client = new UdpClient(
+            settings: ['username' => 'testuser', 'api_key' => 'testkey'],
+            transport: new TimelineUdpClient($timeline, ['200 K1 LOGIN ACCEPTED', '230 ANIME ok']),
+            waiter: $waiter,
+            validOriginHosts: ['api.anidb.net'],
+            coordinator: $coordinator,
+            clock: $clock->read(...),
+        );
+
+        $this->assertSame('230 ANIME ok', $client->sendCommand('ANIME aid=1'));
+
+        // AUTH gate: one 4 s request (overslept to 6 s, slot reached, stamped
+        // honestly at the late clock). Command gate: slot = stamp + 8 s; the
+        // first 4 s chunk oversleeps 6 s, and the re-check shrinks the last
+        // request to the 2 s the slot still lacks — NOT another 4 s.
+        $this->assertSame([4.0, 4.0, 2.0], $waiter->requests);
+        $this->assertSame(100_015.0, $clock->now);
+        $this->assertSame(100_015.0, $this->privateFloat($client, 'lastSendTimestamp'));
+    }
 }
 
 /**
@@ -300,5 +391,101 @@ final class TimelineWaiter implements WaiterInterface
     {
         $this->durations[] = $seconds;
         $this->timeline->recordWait($seconds);
+    }
+}
+
+/**
+ * Monotonic fake wall-clock for pacing tests (phlix-anidb-004). Time exists
+ * only what the fake waiter advances it — the flood gate sees a deterministic
+ * clock whose movement is fully under test control.
+ *
+ * @internal Test fixture only.
+ */
+final class FakePacingClock
+{
+    public function __construct(public float $now)
+    {
+    }
+
+    public function read(): float
+    {
+        return $this->now;
+    }
+
+    public function advance(float $seconds): void
+    {
+        $this->now += $seconds;
+    }
+}
+
+/**
+ * {@see WaiterInterface} fake for the reserved-slot loop: records every
+ * request and advances the fake clock by the honoured portion —
+ * `min(request × oversleepFactor, cap)`. The default cap of 5.0 mirrors the
+ * single-call maximum of BOTH production waiters ({@see \Phlix\Anidb\Udp\CooperativeWaiter}
+ * and {@see \Phlix\Anidb\Udp\ProductionWaiter}); a pacing loop that requests
+ * more than the cap in one call therefore loses time exactly like production
+ * would, which is what the burst-reservation pins convict.
+ *
+ * @internal Test fixture only.
+ */
+final class FakePacingWaiter implements WaiterInterface
+{
+    /** @var list<float> */
+    public array $requests = [];
+
+    public function __construct(
+        private FakePacingClock $clock,
+        private float $cap = 5.0,
+        private float $oversleepFactor = 1.0,
+    ) {
+    }
+
+    public function wait(float $seconds): void
+    {
+        $this->requests[] = $seconds;
+        $this->clock->advance(min($seconds * $this->oversleepFactor, $this->cap));
+    }
+}
+
+/**
+ * {@see UdpCoordinatorInterface} fake handing out scripted burst
+ * reservations — the shape the shared ledger returns behind a queue of
+ * depth N (4 s × N). Records how often the gate consulted the ledger.
+ *
+ * @internal Test fixture only.
+ */
+final class QueueDepthCoordinator implements UdpCoordinatorInterface
+{
+    public int $calls = 0;
+
+    /** @var list<float> */
+    private array $pending;
+
+    /** @param list<float> $reservations */
+    public function __construct(array $reservations)
+    {
+        $this->pending = $reservations;
+    }
+
+    public function tryBecomeOwner(): bool
+    {
+        return true;
+    }
+
+    public function isOwner(): bool
+    {
+        return true;
+    }
+
+    public function reserveSendSlot(float $intervalSec): float
+    {
+        $this->calls++;
+
+        return array_shift($this->pending) ?? $intervalSec;
+    }
+
+    public function release(): void
+    {
     }
 }

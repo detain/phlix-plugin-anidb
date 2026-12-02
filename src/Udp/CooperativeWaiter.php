@@ -41,7 +41,17 @@ namespace Phlix\Anidb\Udp;
  */
 final class CooperativeWaiter implements CooperativeWaiterInterface
 {
-    /** Cap on one wait, guarding against pathological elapsed-time maths. */
+    /**
+     * Cap on one wait, guarding against pathological elapsed-time maths.
+     *
+     * phlix-anidb-004: because this cap TRUNCATES a longer request, any caller
+     * that must wait more than it has to chunk its own wait — the UDP flood
+     * gate does ({@see UdpClient::waitForReservedSlot()}, one interval per
+     * call, re-checked against the reserved slot). Do not raise the cap to
+     * swallow whole burst reservations here: the cap exists precisely to bound
+     * one pathological call, and the gate's loop is what makes a
+     * 4 s × depth reservation honored end to end.
+     */
     private const MAX_WAIT_SECONDS = 5.0;
 
     /** @var \Closure(float): void|null Suspends the current Fiber for N seconds. */

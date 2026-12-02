@@ -18,7 +18,13 @@ namespace Phlix\Anidb\Udp;
  *   dies, so a surviving worker takes over on its next attempt.
  * - Ledger: `anidb-udp-ledger` holds the wall-clock time of the last reserved
  *   slot. Reservation runs under an exclusive flock so concurrent processes
- *   serialise: each gets `max(now, last + interval)` and writes it back.
+ *   serialise: each gets `max(now, last + interval)` and writes it back. The
+ *   lock is taken as `LOCK_EX | LOCK_NB` with a bounded retry window
+ *   (phlix-anidb-018): a healthy reserver holds it for one tiny
+ *   read-modify-write, so retries cover normal contention; a holder that
+ *   outlives the window is wedged (SIGSTOP, OOM freeze, NFS stall) and the
+ *   reservation is DECLINED — the caller pays the full interval alone rather
+ *   than parking every worker's send gate behind the holder's scheduler fate.
  *
  * The directory must be writable by the plugin and not world-writable (the
  * provider passes its validated cache dir).
@@ -28,10 +34,23 @@ final class FileUdpCoordinator implements UdpCoordinatorInterface
     private const OWNER_FILE = 'anidb-udp-owner.lock';
     private const LEDGER_FILE = 'anidb-udp-ledger';
 
+    /**
+     * Bounded non-blocking attempts to take the ledger lock before the
+     * reservation is declined (phlix-anidb-018). Five attempts spread over
+     * ~160 ms serialise the microsecond-scale read-modify-write of healthy
+     * concurrent processes while still returning promptly when a holder is
+     * wedged — the old blocking flock() never returned in that case.
+     */
+    private const LEDGER_LOCK_ATTEMPTS = 5;
+    private const LEDGER_LOCK_RETRY_US = 40_000;
+
     /** @var resource|null */
     private $ownerHandle = null;
 
     private bool $degradedLogged = false;
+
+    /** True once the ledger-decline notice has been logged (log-once, as for the degraded owner lock). */
+    private bool $ledgerDeclineLogged = false;
 
     /** True once coordination proved impossible; this process then runs standalone (acts as owner). */
     private bool $degraded = false;
@@ -99,7 +118,16 @@ final class FileUdpCoordinator implements UdpCoordinatorInterface
         }
 
         try {
-            if (!flock($handle, LOCK_EX)) {
+            if (!$this->acquireLedgerLock($handle)) {
+                // A wedged holder still owns the lock (phlix-anidb-018): skip
+                // the reservation and treat self as a non-owner of the shared
+                // pacing window — pay the full interval, the same conservative
+                // arm as the unreadable ledger above. The blocking flock()
+                // this replaces handed every worker's send gate to the
+                // holder's scheduler fate and stalled the estate-wide flood
+                // gate indefinitely.
+                $this->logLedgerDeclineOnce();
+
                 return $intervalSec;
             }
 
@@ -124,6 +152,50 @@ final class FileUdpCoordinator implements UdpCoordinatorInterface
         } finally {
             fclose($handle);
         }
+    }
+
+    /**
+     * Take the ledger's exclusive lock without ever blocking past the bounded
+     * retry window.
+     *
+     * On Linux, flock locks taken through separate open file descriptions
+     * conflict even inside one process, so the healthy concurrent-reserver
+     * case this loop serves is real; the window just must never outlast a
+     * wedged holder (phlix-anidb-018).
+     *
+     * @param resource $handle Open ledger handle (closed by the caller).
+     */
+    private function acquireLedgerLock($handle): bool
+    {
+        for ($attempt = 1; $attempt <= self::LEDGER_LOCK_ATTEMPTS; $attempt++) {
+            if (flock($handle, LOCK_EX | LOCK_NB)) {
+                return true;
+            }
+
+            if ($attempt < self::LEDGER_LOCK_ATTEMPTS) {
+                usleep(self::LEDGER_LOCK_RETRY_US);
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Name the declined reservation once per process: the pacing window is
+     * no longer shared host-wide, and an operator diagnosing a stalled
+     * neighbour needs the directory to look at.
+     */
+    private function logLedgerDeclineOnce(): void
+    {
+        if ($this->ledgerDeclineLogged) {
+            return;
+        }
+        $this->ledgerDeclineLogged = true;
+
+        error_log('AniDB UDP: pacing ledger stayed locked after '
+            . self::LEDGER_LOCK_ATTEMPTS . ' non-blocking attempts; skipped the'
+            . ' reservation and paid the full interval. A process is wedged'
+            . ' inside the AniDB ledger lock in "' . $this->dir . '".');
     }
 
     public function release(): void

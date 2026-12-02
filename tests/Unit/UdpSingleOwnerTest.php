@@ -134,6 +134,123 @@ final class UdpSingleOwnerTest extends TestCase
             ini_set('error_log', (string) $prev);
         }
     }
+
+    /**
+     * phlix-anidb-018 conviction: a decoy PROCESS holding the ledger's
+     * LOCK_EX past the bounded retry window must not park reserveSendSlot().
+     * The decline path treats self as a non-owner of the shared pacing
+     * window: full interval paid, no reservation written, cause named once.
+     * The old blocking flock() slept here until the decoy exited (~5 s) and
+     * then stamped a slot from the wedge — red on every assertion below.
+     */
+    public function test_reserve_send_slot_declines_wedged_holder_without_blocking(): void
+    {
+        $decoy = $this->hold_ledger_lock(5_000_000); // 5 s: far beyond the ~160 ms budget
+        $log = $this->dir . '/decline.log';
+        $coordinator = new FileUdpCoordinator($this->dir, static fn (): float => 1000.0);
+
+        $prev = ini_set('error_log', $log);
+        try {
+            $start = microtime(true);
+            $wait = $coordinator->reserveSendSlot(4.0);
+            $elapsed = microtime(true) - $start;
+
+            $this->assertSame(4.0, $wait, 'a declined reservation must pay the full interval');
+            $this->assertLessThan(2.0, $elapsed, 'the LOCK_NB retry window must bound the wait');
+            $this->assertSame(
+                '',
+                (string) file_get_contents($this->dir . '/anidb-udp-ledger'),
+                'a declined reservation writes no slot into the shared ledger',
+            );
+
+            // Repeat decline pays again but names once (log-once, degraded idiom).
+            $this->assertSame(4.0, $coordinator->reserveSendSlot(4.0));
+            $logged = (string) file_get_contents($log);
+            $this->assertStringContainsString('pacing ledger stayed locked', $logged);
+            $this->assertSame(1, substr_count($logged, 'pacing ledger stayed locked'));
+        } finally {
+            ini_set('error_log', (string) $prev);
+            $this->release_ledger_decoy($decoy);
+        }
+    }
+
+    /**
+     * Two-sided: the bounded window must not surrender healthy contention.
+     * A decoy that holds the ledger for 20 ms clears well inside the ~160 ms
+     * retry budget, so a later attempt acquires and the slot still comes from
+     * the shared ledger — the reservation path is intact, only wedges decline.
+     */
+    public function test_reserve_send_slot_reserves_when_contention_clears_inside_retry_window(): void
+    {
+        $decoy = $this->hold_ledger_lock(20_000);
+        $log = $this->dir . '/decline.log';
+        $coordinator = new FileUdpCoordinator($this->dir, static fn (): float => 1000.0);
+
+        $prev = ini_set('error_log', $log);
+        try {
+            $this->assertSame(0.0, $coordinator->reserveSendSlot(4.0), 'empty ledger reserves now');
+            $this->assertSame(
+                '1000.000000',
+                (string) file_get_contents($this->dir . '/anidb-udp-ledger'),
+                'the retry that won must have run the read-modify-write',
+            );
+            // No decline ever logged: the error_log file was never created; absence is the assertion.
+            $this->assertStringNotContainsString(
+                'pacing ledger stayed locked',
+                (string) @file_get_contents($log),
+                'contention cleared inside the window is not a decline',
+            );
+        } finally {
+            ini_set('error_log', (string) $prev);
+            $this->release_ledger_decoy($decoy);
+        }
+    }
+
+    /**
+     * Spawn a decoy PROCESS (not a same-process handle: production wedges are
+     * cross-process flocks) that takes the ledger's LOCK_EX, signals ready,
+     * and holds for $holdUs microseconds. The handle stays opaque: PHP 8.5
+     * returns an array from proc_open where 8.3/8.4 return a resource (the
+     * SecurityAuditCheckTest decoy-runner idiom this mirrors).
+     *
+     * @return array{proc: resource|array, files: list<string>}
+     */
+    private function hold_ledger_lock(int $holdUs): array
+    {
+        $script = <<<'PHP'
+<?php
+$handle = fopen($argv[1], 'c+');
+flock($handle, LOCK_EX);
+file_put_contents($argv[2], 'ready');
+usleep((int) $argv[3]);
+PHP;
+        $scriptPath = $this->dir . '/ledger-decoy.php';
+        $readyPath = $this->dir . '/ledger-decoy.ready';
+        file_put_contents($scriptPath, $script);
+
+        $proc = proc_open([PHP_BINARY, $scriptPath, $this->dir . '/anidb-udp-ledger', $readyPath, (string) $holdUs], [], $pipes);
+        $this->assertNotFalse($proc, 'could not start the ledger decoy');
+
+        $deadline = microtime(true) + 5.0;
+        while (!file_exists($readyPath)) {
+            $this->assertLessThan($deadline, microtime(true), 'decoy never acquired the ledger lock');
+            usleep(5_000);
+        }
+
+        return ['proc' => $proc, 'files' => [$scriptPath, $readyPath]];
+    }
+
+    /**
+     * @param array{proc: resource|array, files: list<string>} $decoy
+     */
+    private function release_ledger_decoy(array $decoy): void
+    {
+        proc_terminate($decoy['proc']);
+        proc_close($decoy['proc']);
+        foreach ($decoy['files'] as $file) {
+            @unlink($file);
+        }
+    }
 }
 
 final class NoWaitWaiter implements WaiterInterface

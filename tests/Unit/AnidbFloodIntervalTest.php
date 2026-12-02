@@ -16,6 +16,7 @@ declare(strict_types=1);
 
 namespace Phlix\Anidb\Tests\Unit;
 
+use Phlix\Anidb\Udp\FileUdpCoordinator;
 use Phlix\Anidb\Udp\UdpClient;
 use Phlix\Anidb\Udp\UdpClientInterface;
 use Phlix\Anidb\Udp\UdpCoordinatorInterface;
@@ -269,6 +270,85 @@ final class AnidbFloodIntervalTest extends TestCase
         $this->assertSame([4.0, 4.0, 2.0], $waiter->requests);
         $this->assertSame(100_015.0, $clock->now);
         $this->assertSame(100_015.0, $this->privateFloat($client, 'lastSendTimestamp'));
+    }
+
+    /**
+     * phlix-anidb-018 × S-anidb-01 interlock: a REAL FileUdpCoordinator whose
+     * shared ledger is wedged by a decoy flock-holding process must decline
+     * the reservation quickly AND the pacing loop must still pay a full flood
+     * interval for every packet — the decline never opens a fast path. The
+     * old blocking flock() parked each gate behind the holder for seconds and
+     * then returned a 0 s reservation from the empty ledger, so the AUTH left
+     * with no interval paid at all (red here on both arms).
+     */
+    public function test_declined_ledger_reservation_still_pays_the_full_interval_per_packet(): void
+    {
+        $dir = sys_get_temp_dir() . '/anidb-flood-decoy-' . bin2hex(random_bytes(6));
+        mkdir($dir, 0700, true);
+        $scriptPath = $dir . '/ledger-decoy.php';
+        $readyPath = $dir . '/ledger-decoy.ready';
+        file_put_contents($scriptPath, <<<'PHP'
+<?php
+$handle = fopen($argv[1], 'c+');
+flock($handle, LOCK_EX);
+file_put_contents($argv[2], 'ready');
+usleep((int) $argv[3]);
+PHP);
+
+        $proc = proc_open(
+            [PHP_BINARY, $scriptPath, $dir . '/anidb-udp-ledger', $readyPath, '5000000'],
+            [],
+            $pipes,
+        );
+        $this->assertNotFalse($proc, 'could not start the ledger decoy');
+        $deadline = microtime(true) + 5.0;
+        while (!file_exists($readyPath)) {
+            $this->assertLessThan($deadline, microtime(true), 'decoy never acquired the ledger lock');
+            usleep(5_000);
+        }
+
+        // Fake pacing clock (same seam as the burst-reservation pins): the
+        // recording waiter never advances it, so each declined gate must pay
+        // exactly one whole interval, and the real wall-clock assertion below
+        // still bounds the LOCK_NB decline.
+        $clock = new FakePacingClock(100_000.0);
+        $timeline = new PacketTimeline();
+        $waiter = new TimelineWaiter($timeline);
+        $client = new UdpClient(
+            settings: ['username' => 'testuser', 'api_key' => 'testkey'],
+            transport: new TimelineUdpClient($timeline, ['200 K1 LOGIN ACCEPTED', '230 ANIME ok']),
+            waiter: $waiter,
+            validOriginHosts: ['api.anidb.net'],
+            coordinator: new FileUdpCoordinator($dir),
+            clock: $clock->read(...),
+        );
+
+        $prev = ini_set('error_log', $dir . '/decline.log');
+        try {
+            $start = microtime(true);
+            $this->assertSame('230 ANIME ok', $client->sendCommand('ANIME aid=1'));
+            $elapsed = microtime(true) - $start;
+        } finally {
+            ini_set('error_log', (string) $prev);
+            proc_terminate($proc);
+            proc_close($proc);
+            foreach (glob($dir . '/*') ?: [] as $file) {
+                @unlink($file);
+            }
+            @rmdir($dir);
+        }
+
+        // AUTH: local requirement is deeply negative at boot, the declined
+        // reservation's 4.0 dominates it; command: its local gate has barely
+        // elapsed (fakes do not sleep), 4.0 dominates again. Every packet
+        // pays exactly one whole interval even though no slot was shared.
+        $this->assertSame([4.0, 4.0], $waiter->durations);
+        $commandIndex = $timeline->indexOfSend('ANIME aid=1');
+        $this->assertTrue(
+            $timeline->hasWaitBetween($timeline->indexOfSend('AUTH '), $commandIndex),
+            'the command left back-to-back behind its AUTH — a decline must never skip the interval',
+        );
+        $this->assertLessThan(2.0, $elapsed, 'the LOCK_NB decline must bound the send gate, not park it');
     }
 }
 

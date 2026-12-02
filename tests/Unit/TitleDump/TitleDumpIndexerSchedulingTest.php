@@ -648,6 +648,59 @@ final class TitleDumpIndexerSchedulingTest extends TestCase
         $this->assertFileExists($dir . '/title_index.json');
     }
 
+    public function test_reclaiming_a_stale_marker_tightens_a_loose_birth_mode_to_0600(): void
+    {
+        // phlix-anidb-045 (r1 fix). reclaimIfStale()'s touch arm is the one
+        // marker write-path that does not create with O_EXCL: touch() leaves an
+        // existing file's mode alone (a loose pre-fix 0666/0644 marker under
+        // perpetual download failure never self-heals) and, racing a competing
+        // release unlink between the inode re-check and the touch, can even
+        // CREATE a fresh marker at 0666 & ~umask. The arm must state 0600 like
+        // the two O_EXCL claim arms, so every reclaim tightens the marker.
+        $dir = $this->makeTmpDir();
+        $marker = $dir . '/title_index.download.lock';
+
+        $previous = umask(0o000);
+
+        try {
+            file_put_contents($marker, '');
+            clearstatcache(true, $marker);
+            self::assertSame(
+                0o666,
+                fileperms($marker) & 0o777,
+                'the fixture is genuinely born loose under umask 0',
+            );
+
+            // Older than the TTL: the claim runs through the touch arm.
+            touch($marker, time() - (TitleDumpIndexer::IN_FLIGHT_TTL_SECONDS + 60));
+
+            // The fetch FAILS on purpose — a successful attempt releases
+            // (unlinks) the marker, and the whole point is the mode of the
+            // marker the reclaim leaves behind.
+            $fetches = 0;
+            $indexer = new TitleDumpIndexer($dir, 'https://example.invalid/dump.gz', static function (
+                string $url,
+                callable $onResult,
+            ) use (&$fetches): void {
+                ++$fetches;
+                $onResult(null);
+            });
+
+            $this->assertFalse($indexer->downloadAndIndex());
+            $this->assertSame(1, $fetches, 'the loose stale marker was not reclaimed at all');
+
+            clearstatcache(true, $marker);
+            $this->assertSame(
+                0o600,
+                fileperms($marker) & 0o777,
+                'reclaim left a loose marker: a peer in a shared cache dir could touch or '
+                . 'truncate it and pin the fleet\'s download gate',
+            );
+        } finally {
+            umask($previous);
+        }
+    }
+
     public function test_a_stale_marker_is_not_reclaimed_while_another_racer_holds_the_claim_lock(): void
     {
         // SM-0.3a review, finding 2. Reclaiming a stale marker is a

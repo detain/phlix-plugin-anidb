@@ -944,7 +944,22 @@ final class TitleDumpIndexer
 
             // Stale or future-dated: take ownership by refreshing the mtime
             // INSIDE the critical section, so exactly one racer can win.
-            return @touch($marker) ? self::ACQUIRE_OK : self::ACQUIRE_REFUSED;
+            if (!@touch($marker)) {
+                return self::ACQUIRE_REFUSED;
+            }
+
+            // phlix-anidb-045: the touch arm is the only marker write-path that
+            // does not state a mode, and it is exactly the reopen the tighten-
+            // on-every-open law covers: touch() preserves an existing file's
+            // birth mode (a loose pre-fix marker reclaimed every TTL window
+            // never self-heals), and in the window between the inode re-check
+            // above and this touch a competing release (unlink) can make the
+            // touch CREATE a fresh marker at 0666 & ~umask — a birth outside
+            // the two O_EXCL arms hardened earlier. A chmod failure must not
+            // undo the claim the touch just won.
+            @chmod($marker, 0600);
+
+            return self::ACQUIRE_OK;
         } finally {
             @flock($handle, LOCK_UN);
             fclose($handle);

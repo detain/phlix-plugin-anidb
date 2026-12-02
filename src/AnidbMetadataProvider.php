@@ -776,7 +776,9 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
      * Look up anime metadata by file path.
      *
      * Parses the filename to extract anime title/episode info, resolves it
-     * to an AniDB AID (via title dump or API), fetches full anime details,
+     * to an AniDB AID (via title dump or API), fetches full anime details
+     * through the per-AID metadata memo (repeated lookups for one AID within
+     * the TTL share a single round-trip — see {@see fetchAnimeMetadata()}),
      * and returns structured metadata.
      *
      * Note: `genres` is currently always empty — the configured ANIME amask
@@ -837,16 +839,23 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
             return [];
         }
 
-        // Step 4: Fetch anime details from AniDB
-        $anime = $this->fetchAnimeDetails($aid);
-        if ($anime === null) {
+        // Step 4+5: Fetch anime details through the adapter memo (law
+        // phlix-anidb-007): the filename path shares fetchAnimeMetadata()'s
+        // per-AID TTL memo, so a 24-episode folder pays ONE paced
+        // ANIME(+ANIMEDESC) round-trip per AID per TTL window instead of one
+        // per file. ensureConnected() already ran above; a memo hit skips the
+        // transport entirely. The mapped 21-key shape — including the
+        // description_fetch_failed law — is byte-identical to the previous
+        // raw fetch + map pair, and empty result means "not found" exactly as
+        // the old null check did.
+        $result = $this->fetchAnimeMetadata($aid);
+        if ($result === []) {
             return [];
         }
 
-        // Step 5: Map to return shape expected by the host metadata pipeline
-        $result = $this->mapToMetadataReturn($anime);
-
-        // Step 6: Add extracted episode number for anime-specific mapping
+        // Step 6: Add extracted episode number for anime-specific mapping.
+        // Added AFTER the memo read on purpose: the per-file episode is never
+        // part of the shared per-AID record.
         if ($episodeNumber !== null) {
             $result['episode_number'] = $episodeNumber;
         }

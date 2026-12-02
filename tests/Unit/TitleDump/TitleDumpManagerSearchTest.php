@@ -283,6 +283,118 @@ final class TitleDumpManagerSearchTest extends TestCase
         $this->assertSame(4, $manager->search('CAsE'));
     }
 
+    /**
+     * phlix-anidb-006 (cost side): an exact hit is served from the lowercase
+     * map and must scan ZERO titles, even when the exact entry sits last in
+     * the index (the scan would have walked everything before it).
+     */
+    public function test_exact_match_costs_zero_scan_visits(): void
+    {
+        $manager = $this->createManagerWithIndex([
+            ['aid' => 31, 'titles' => [['title' => 'Not It', 'type' => 'main', 'lang' => 'en']]],
+            ['aid' => 32, 'titles' => [['title' => 'Also Not It', 'type' => 'main', 'lang' => 'en']]],
+            ['aid' => 33, 'titles' => [['title' => 'Cowboy Bebop', 'type' => 'main', 'lang' => 'en']]],
+        ]);
+
+        $this->assertSame(33, $manager->search('Cowboy Bebop'));
+        $this->assertSame(0, $this->lastScanTitleVisits($manager));
+    }
+
+    /**
+     * phlix-anidb-006: the ranking scan exits as soon as it reaches the
+     * perfect score (the 800 ceiling). The perfect shape is a title whose
+     * lowercasing CHANGES LENGTH — 'İx' stores lower "i̇x" (3 codepoints)
+     * while its indexed len is the raw 2, so the 2-codepoint query "i̇" scores
+     * 800 - |2-2| = 800 in the prefix arm without the exact map ever having
+     * consumed it (its lower differs from its len source). Everything after
+     * the ceiling hit must remain unvisited.
+     */
+    public function test_scan_exits_on_perfect_score_ignoring_the_rest_of_the_index(): void
+    {
+        // Premises this shape relies on (fail loudly if the platform shifts).
+        $this->assertSame(2, mb_strlen("\u{0130}x"), 'raw İx is two codepoints');
+        $this->assertSame("i\u{0307}x", mb_strtolower("\u{0130}x"), 'lowercasing İ grows the string');
+
+        $manager = $this->createManagerWithIndex([
+            ['aid' => 11, 'titles' => [['title' => "\u{0130}x", 'type' => 'main', 'lang' => 'en']]],
+            // Decoys: every one a weaker prefix hit — visited only if the
+            // scan does not exit at the ceiling.
+            ['aid' => 12, 'titles' => [['title' => "\u{0130}yz", 'type' => 'main', 'lang' => 'en']]],
+            ['aid' => 13, 'titles' => [['title' => "\u{0130}yza", 'type' => 'main', 'lang' => 'en']]],
+            ['aid' => 14, 'titles' => [['title' => "\u{0130}yzab", 'type' => 'main', 'lang' => 'en']]],
+            ['aid' => 15, 'titles' => [['title' => "\u{0130}yzabc", 'type' => 'main', 'lang' => 'en']]],
+            ['aid' => 16, 'titles' => [['title' => "\u{0130}yzabcd", 'type' => 'main', 'lang' => 'en']]],
+        ]);
+
+        $this->assertSame(11, $manager->search("i\u{0307}"));
+        $this->assertSame(1, $this->lastScanTitleVisits($manager), 'only the ceiling title itself may be visited');
+
+        // The exact map owns the literal title — same AID, zero scanned.
+        $this->assertSame(11, $manager->search("\u{0130}x"));
+        $this->assertSame(0, $this->lastScanTitleVisits($manager));
+    }
+
+    /**
+     * Anti-drift for phlix-anidb-006: the exit may ONLY fire at the formula
+     * ceiling (800). A near-miss best score (799) must NOT end the scan —
+     * stopping there could flip the winner against a later perfect hit and
+     * would change ranking semantics, which the cure explicitly preserves.
+     */
+    public function test_prefix_near_miss_without_perfect_score_scans_fully(): void
+    {
+        $manager = $this->createManagerWithIndex([
+            ['aid' => 21, 'titles' => [['title' => 'abcde', 'type' => 'main', 'lang' => 'en']]],
+            ['aid' => 22, 'titles' => [['title' => 'abcdef', 'type' => 'main', 'lang' => 'en']]],
+            ['aid' => 23, 'titles' => [['title' => 'abcdefg', 'type' => 'main', 'lang' => 'en']]],
+            ['aid' => 24, 'titles' => [['title' => 'abcdefgh', 'type' => 'main', 'lang' => 'en']]],
+        ]);
+
+        // 'abcd' vs 'abcde': prefix, len-delta 1 → 799, the strongest tier
+        // score short of perfect. Winner unchanged, full cost paid.
+        $this->assertSame(21, $manager->search('abcd'));
+        $this->assertSame(4, $this->lastScanTitleVisits($manager));
+    }
+
+    /**
+     * phlix-anidb-006 acceptance: per-folder scan cost. A 24-episode folder
+     * runs one dump search per file against the SAME query; with the ceiling
+     * exit the folder pays titles-up-to-the-perfect-hit per search, never the
+     * whole index per file.
+     */
+    public function test_per_folder_scan_cost_is_bounded(): void
+    {
+        // 12-entry fake index; perfect hit at position 2.
+        $titles = ["\u{0130}yz", "\u{0130}x", "\u{0130}yzabc", "\u{0130}yzabcd", "\u{0130}yzabcde"];
+        $index = [];
+        $aid = 41;
+        foreach ($titles as $title) {
+            $index[] = ['aid' => $aid++, 'titles' => [['title' => $title, 'type' => 'main', 'lang' => 'en']]];
+        }
+        for ($pad = 0; $pad < 7; $pad++) {
+            $index[] = ['aid' => $aid++, 'titles' => [['title' => 'x' . str_repeat('y', $pad), 'type' => 'main', 'lang' => 'en']]];
+        }
+        $this->assertCount(12, $index);
+
+        $manager = $this->createManagerWithIndex($index);
+
+        $folderVisits = 0;
+        for ($episode = 1; $episode <= 24; $episode++) {
+            $this->assertSame(42, $manager->search("i\u{0307}"));
+            $folderVisits += $this->lastScanTitleVisits($manager);
+        }
+
+        // 24 files × 2 titles to the ceiling, not 24 × all 12.
+        $this->assertSame(48, $folderVisits);
+    }
+
+    /**
+     * Read the phlix-anidb-006 cost seam (titles visited by the last scan).
+     */
+    private function lastScanTitleVisits(TitleDumpManager $manager): int
+    {
+        return (new \ReflectionProperty(TitleDumpManager::class, 'lastScanTitleVisits'))->getValue($manager);
+    }
+
     private function createManagerWithIndex(array $index): TitleDumpManager
     {
         $manager = new TitleDumpManager($this->tempDir, 'http://example.com/test.gz');

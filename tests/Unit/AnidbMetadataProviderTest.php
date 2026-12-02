@@ -414,4 +414,217 @@ final class AnidbMetadataProviderTest extends TestCase
         $this->assertSame([], $provider->getDetails('0'));
         $this->assertSame([], $provider->getImages('not-an-aid'));
     }
+
+    /**
+     * phlix-anidb-007: the filename path must ride the adapter memo. A
+     * 24-episode folder resolves every file to the SAME AID; each file
+     * previously re-paid the full paced ANIME(+ANIMEDESC) round-trip. The
+     * repeated lookup pins: exactly one ANIME and one ANIMEDESC for the AID
+     * across multiple lookups (and a second repeat of the first file), while
+     * the per-file episode_number stays file-local and never memoizes.
+     */
+    public function test_repeated_lookup_for_one_aid_sends_one_anime_round_trip(): void
+    {
+        [$provider, $transport, $tempDir] = $this->createMemoTestProvider([
+            ['aid' => 42, 'titles' => [['title' => 'Sword Art Online', 'type' => 'main', 'lang' => 'en']]],
+        ]);
+
+        $r1 = $provider->lookup('/media/Sword Art Online S01E01 [GroupName].mkv');
+
+        $this->assertSame(42, $r1['anidb_id']);
+        $this->assertSame(1, $r1['episode_number']);
+        $this->assertSame('A space opera.', $r1['overview']);
+        $this->assertFalse($r1['description_fetch_failed']);
+        $this->assertSame('https://cdn-eu.anidb.net/images/main/42.jpg', $r1['poster_url']);
+        $this->assertSame(1, $this->countTransportCommands($transport, 'ANIME aid='));
+        $this->assertSame(1, $this->countTransportCommands($transport, 'ANIMEDESC'));
+        $this->assertSame(0, $this->countTransportCommands($transport, 'ANIME aname='), 'the dump owns the AID resolution');
+
+        // Second file, same AID: the shared record comes from the memo; only
+        // the per-file episode number differs.
+        $r2 = $provider->lookup('/media/Sword Art Online S01E02 [GroupName].mkv');
+
+        $this->assertSame(2, $r2['episode_number']);
+        $withoutEpisodeR1 = $r1;
+        $withoutEpisodeR2 = $r2;
+        unset($withoutEpisodeR1['episode_number'], $withoutEpisodeR2['episode_number']);
+        $this->assertSame($withoutEpisodeR1, $withoutEpisodeR2, 'shared record is identical per file');
+        $this->assertSame(1, $r1['episode_number'], 'the memo never absorbs a per-file episode');
+        $this->assertSame(1, $this->countTransportCommands($transport, 'ANIME aid='), 'memo hit — no second round-trip');
+        $this->assertSame(1, $this->countTransportCommands($transport, 'ANIMEDESC'));
+
+        // Third lookup repeats the FIRST file outright: still one round-trip.
+        $r3 = $provider->lookup('/media/Sword Art Online S01E01 [GroupName].mkv');
+        $this->assertSame($r1, $r3);
+        $this->assertSame(1, $this->countTransportCommands($transport, 'ANIME aid='));
+        $this->assertSame(1, $this->countTransportCommands($transport, 'AUTH '), 'one session for the whole folder');
+
+        @rmdir($tempDir);
+    }
+
+    /**
+     * phlix-anidb-007 boundary: the memo is per-AID, not a global slot. A
+     * second title resolving to a different AID must still pay its own (and
+     * only its own) round-trip, and its repeats ride its own memo entry.
+     */
+    public function test_metadata_memo_is_per_aid_not_a_global_slot(): void
+    {
+        [$provider, $transport, $tempDir] = $this->createMemoTestProvider([
+            ['aid' => 42, 'titles' => [['title' => 'Sword Art Online', 'type' => 'main', 'lang' => 'en']]],
+            ['aid' => 7, 'titles' => [['title' => 'Cowboy Bebop', 'type' => 'main', 'lang' => 'en']]],
+        ]);
+
+        $this->assertSame(42, $provider->lookup('/media/Sword Art Online S01E01 [GroupName].mkv')['anidb_id']);
+        $this->assertSame(42, $provider->lookup('/media/Cowboy Bebop S01E01 [GroupName].mkv')['anidb_id']);
+
+        $this->assertSame(1, $this->countTransportCommands($transport, 'ANIME aid=42&'));
+        $this->assertSame(1, $this->countTransportCommands($transport, 'ANIME aid=7&'));
+
+        // Repeat of the second title rides the AID-7 entry, not AID-42's.
+        $this->assertSame(2, $provider->lookup('/media/Cowboy Bebop S01E02 [GroupName].mkv')['episode_number']);
+        $this->assertSame(1, $this->countTransportCommands($transport, 'ANIME aid=7&'));
+    }
+
+    /**
+     * Build a provider whose AID resolution comes from an injected title-dump
+     * index (no network) and whose transport records every command while
+     * answering the single ANIME/ANIMEDESC round-trip the fixed lookup makes.
+     * The dump manager gets a stub HTTP seam so ensureFresh() never reaches
+     * for the real dump.
+     *
+     * @param list<array{aid: int, titles: list<array{title: string, type: string, lang: string}>}> $dumpIndex
+     *
+     * @return array{0: AnidbMetadataProvider, 1: object{commands: list<string>}, 2: string}
+     */
+    private function createMemoTestProvider(array $dumpIndex): array
+    {
+        $tempDir = sys_get_temp_dir() . '/anidb_memo_' . uniqid('', true);
+        mkdir($tempDir, 0755, true);
+
+        $animeResponse = "230 ANIME\n" . implode('|', [
+            '42',      // 0: aid
+            '0',       // 1: dateflags
+            '2012-2012', // 2: year
+            'TV Series', // 3: type
+            '',        // 4: related_aid_list
+            '',        // 5: related_aid_type
+            'Sword Art Online', // 6: romaji
+            '',        // 7: kanji
+            'Sword Art Online', // 8: english
+            '',        // 9: other
+            'SAO',     // 10: short_names
+            '',        // 11: synonyms
+            '25',      // 12: episodes
+            '25',      // 13: highest_ep
+            '2',       // 14: specials
+            '1330527600', // 15: air_date
+            '0',       // 16: end_date
+            'https://anidb.net/42', // 17: url
+            '42.jpg',  // 18: picname
+            '800',     // 19: rating (8.0)
+            '46000',   // 20: vote_count
+            '0',       // 21: temp_rating
+            '0',       // 22: temp_vote_count
+            '0',       // 23: avg_review
+            '0',       // 24: review_count
+            '',        // 25: award_list
+            '0',       // 26: is_18plus
+        ]);
+
+        $transport = new class($animeResponse) implements \Phlix\Anidb\Udp\UdpClientInterface {
+            /** @var list<string> */
+            public array $commands = [];
+            public bool $opened = false;
+
+            public function __construct(private string $animeResponse)
+            {
+            }
+
+            public function open(): void
+            {
+                $this->opened = true;
+            }
+
+            public function send(string $data): ?string
+            {
+                $this->commands[] = $data;
+
+                if (str_starts_with($data, 'AUTH ')) {
+                    return '200 SESSIONKEY LOGIN ACCEPTED';
+                }
+                if (str_contains($data, 'ANIMEDESC')) {
+                    return "233 ANIMEDESC\n0|1|A space opera.";
+                }
+                if (str_contains($data, 'ANIME aid=')) {
+                    return $this->animeResponse;
+                }
+
+                return null;
+            }
+
+            public function close(): void
+            {
+            }
+
+            public function lastReplyHost(): ?string
+            {
+                return 'api.anidb.net';
+            }
+
+            public function lastReplyPort(): ?int
+            {
+                return 9000;
+            }
+        };
+        $waiter = new class implements \Phlix\Anidb\Udp\WaiterInterface {
+            public function wait(float $seconds): void
+            {
+            }
+        };
+        $udpSession = new \Phlix\Anidb\Udp\UdpClient(
+            ['username' => 'testuser', 'api_key' => 'testkey'],
+            $transport,
+            $waiter,
+        );
+
+        $dumpManager = new \Phlix\Anidb\TitleDump\TitleDumpManager(
+            $tempDir,
+            'https://example.com/anime-titles.dat.gz',
+            static function (string $url, callable $onSuccess): void {
+                // Stub transport: records nothing that the test needs and
+                // never invokes the success callback — no download, no reload.
+            },
+        );
+        $dumpManager->injectIndex($dumpIndex);
+
+        $provider = new AnidbMetadataProvider(
+            [
+                'username' => 'testuser',
+                'api_key' => 'testkey',
+                'use_title_dump' => true,
+                'title_dump_url' => 'https://example.com/anime-titles.dat.gz',
+            ],
+            null,
+            null,
+            null,
+            null,
+            null,
+            $dumpManager,
+            $udpSession,
+            $tempDir,
+        );
+
+        return [$provider, $transport, $tempDir];
+    }
+
+    /**
+     * @param object{commands: list<string>} $transport
+     */
+    private function countTransportCommands(object $transport, string $needle): int
+    {
+        return count(array_filter(
+            $transport->commands,
+            static fn (string $command): bool => str_contains($command, $needle),
+        ));
+    }
 }

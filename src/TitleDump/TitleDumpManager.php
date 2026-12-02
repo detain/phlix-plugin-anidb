@@ -73,12 +73,37 @@ final class TitleDumpManager
     private string $titleDumpUrl;
 
     /**
+     * Prefix-tier score base (review anidb__srphp / law phlix-anidb-006).
+     *
+     * 800 is the CEILING of the scan's ranking formula: the prefix arm scores
+     * 800 - |len(query) - len(title)|, and the contains tier (600 - delta) is
+     * lawfully always weaker, so no title visited later in the scan can beat
+     * a score of exactly 800. That is what makes the perfect-score early exit
+     * in {@see search()} result-preserving: the winner is final the moment the
+     * ceiling is reached, and the strict `>` update keeps the first-wins tie
+     * behaviour identical to the full scan.
+     */
+    private const PREFIX_TIER_SCORE = 800;
+
+    /**
      * Minimum wall-clock between freshness passes on the search hot path
      * (seconds). The dump is a 24 h artifact; one-minute granularity is
      * orders finer than anything the cache can produce, and the pass itself
      * is a stat plus — only when stale — a short-circuiting downloadAndIndex().
      */
     private const FRESHNESS_CHECK_INTERVAL_SECONDS = 60;
+
+    /**
+     * Titles the LAST {@see search()} scan visited — a measurement seam.
+     *
+     * The perfect-score early exit (phlix-anidb-006) is deliberately
+     * result-invariant, so a winner assertion alone cannot see it; this
+     * counter is what the tests read (via reflection) to pin the COST of a
+     * scan: exact-map hits and early exits must visit far fewer titles than
+     * the full index. 0 when the search never scanned. Reset at the top of
+     * every search().
+     */
+    private int $lastScanTitleVisits = 0;
 
     /**
      * The ONE scheduler this process owns (lazily built, {@see indexer()}).
@@ -151,10 +176,14 @@ final class TitleDumpManager
      * Ranking (not fuzzy matching): an exact, case-insensitive title hit
      * returns immediately, served from the lowercase-title map built once per
      * loaded index ({@see buildExactIndex()}) — O(1) for the common case.
-     * Near misses come from the full scan: prefix matches score
+     * Near misses come from the scan: prefix matches score
      * 800 - |len(query) - len(title)| and contains matches score
      * 600 - |len(query) - len(title)|, so titles CLOSEST IN LENGTH to the
-     * query win within their tier, and prefix always outranks contains.
+     * query win within their tier, and prefix always outranks contains. The
+     * scan exits as soon as it reaches the perfect score of exactly 800
+     * (phlix-anidb-006): 800 is the formula ceiling, nothing later can beat
+     * it, and ties keep first-wins, so the early exit never changes the
+     * winner — only the work done finding it.
      *
      * @param string $query Title to search for.
      *
@@ -170,6 +199,10 @@ final class TitleDumpManager
         if ($this->titleIndex === null) {
             return null;
         }
+
+        // Cost seam (phlix-anidb-006): reset before the exact consult so an
+        // O(1) exact hit reports zero scanned titles.
+        $this->lastScanTitleVisits = 0;
 
         $queryLower = mb_strtolower($query);
 
@@ -191,6 +224,8 @@ final class TitleDumpManager
             $titles = $entry['titles'];
 
             foreach ($titles as $titleEntry) {
+                $this->lastScanTitleVisits++;
+
                 // Derived fields are precomputed at load (M-ANIDB-23): the
                 // per-query scan pays zero mb_* calls per title.
                 $titleLower = $titleEntry['lower'];
@@ -199,10 +234,21 @@ final class TitleDumpManager
                 // Prefix match: score = 800 - abs(len(query) - len(title))
                 // Prefer titles closer in length to the query
                 if (str_starts_with($titleLower, $queryLower)) {
-                    $score = 800 - abs($queryLen - $titleLen);
+                    $score = self::PREFIX_TIER_SCORE - abs($queryLen - $titleLen);
                     if ($score > $bestScore) {
                         $bestScore = $score;
                         $bestAID = $aid;
+
+                        // Perfect score (phlix-anidb-006): 800 is the scan's
+                        // ceiling, so no later title can outrank this one and
+                        // the strict > above already fixed the first-wins tie
+                        // — stop scanning. Only a length-changing lowercase
+                        // (e.g. 'İ' lowercasing to two codepoints) can reach
+                        // 800 without the exact map having consumed the query;
+                        // for equal strings the map owns the answer.
+                        if ($score >= self::PREFIX_TIER_SCORE) {
+                            return $bestAID;
+                        }
                     }
                 }
 

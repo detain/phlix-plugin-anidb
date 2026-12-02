@@ -939,40 +939,44 @@ final class AnidbMetadataProviderMethodsTest extends TestCase
                 'title_dump_url' => 'http://example.com/anime-titles.dat.gz',
             ]);
 
-        $first = $provider->testCredentials([], $ladder['transport'], $ladder['waiter'], $ladder['clock']);
-        $this->assertFalse($first['success']);
-        $this->assertSame(
-            'AniDB AUTH failed: invalid "AniDB Username" or "AniDB UDP API Key"'
-            . ' (the key is the API password set in your AniDB profile, not your login password)',
-            $first['message'],
-        );
-        $this->assertCount(1, $ladder['transport']->sent);
+            $first = $provider->testCredentials([], $ladder['transport'], $ladder['waiter'], $ladder['clock']);
+            $this->assertFalse($first['success']);
+            $this->assertSame(
+                'AniDB AUTH failed: invalid "AniDB Username" or "AniDB UDP API Key"'
+                . ' (the key is the API password set in your AniDB profile, not your login password)',
+                $first['message'],
+            );
+            $this->assertCount(1, $ladder['transport']->sent);
 
-        $ladder['state']->t = 1002.0;
-        $second = $provider->testCredentials([], $ladder['transport'], $ladder['waiter'], $ladder['clock']);
-        $this->assertFalse($second['success']);
-        $this->assertSame(
-            'AniDB credential test throttled: one press per 4 s (AniDB flood protection)'
-            . ' — wait a moment and try again.',
-            $second['message'],
-        );
-        $this->assertCount(1, $ladder['transport']->sent, 'the floor must cost zero packets');
+            $ladder['state']->t = 1002.0;
+            $second = $provider->testCredentials([], $ladder['transport'], $ladder['waiter'], $ladder['clock']);
+            $this->assertFalse($second['success']);
+            $this->assertSame(
+                'AniDB credential test throttled: one press per 4 s (AniDB flood protection)'
+                . ' — wait a moment and try again.',
+                $second['message'],
+            );
+            $this->assertCount(1, $ladder['transport']->sent, 'the floor must cost zero packets');
 
-        $ladder['state']->t = 1005.0;
-        $third = $provider->testCredentials([], $ladder['transport'], $ladder['waiter'], $ladder['clock']);
-        $this->assertFalse($third['success']);
-        $this->assertSame(
-            'AniDB AUTH suppressed: the post-refusal cooldown window is still running'
-            . ' (do not retry within cooldown)',
-            $third['message'],
-        );
-        $this->assertCount(1, $ladder['transport']->sent, 'the cooldown must cost zero packets too');
+            $ladder['state']->t = 1005.0;
+            $third = $provider->testCredentials([], $ladder['transport'], $ladder['waiter'], $ladder['clock']);
+            $this->assertFalse($third['success']);
+            $this->assertSame(
+                'AniDB AUTH suppressed: the post-refusal cooldown window is still running'
+                . ' (do not retry within cooldown)',
+                $third['message'],
+            );
+            $this->assertCount(1, $ladder['transport']->sent, 'the cooldown must cost zero packets too');
 
-        $ladder['state']->t = 1061.0;
-        $fourth = $provider->testCredentials([], $ladder['transport'], $ladder['waiter'], $ladder['clock']);
-        $this->assertTrue($fourth['success']);
-        $this->assertCount(3, $ladder['transport']->sent, 'AUTH, (retry)AUTH, LOGOUT');
-        $this->assertSame(1, $ladder['transport']->openCount, 'the ladder client persisted across all four presses');
+            $ladder['state']->t = 1061.0;
+            $fourth = $provider->testCredentials([], $ladder['transport'], $ladder['waiter'], $ladder['clock']);
+            $this->assertTrue($fourth['success']);
+            $this->assertCount(3, $ladder['transport']->sent, 'AUTH, (retry)AUTH, LOGOUT');
+            $this->assertSame(
+                1,
+                $ladder['transport']->openCount,
+                'the ladder client persisted across all four presses',
+            );
         } finally {
             foreach (glob($dir . '/*') ?: [] as $f) {
                 @unlink($f);

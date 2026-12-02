@@ -35,6 +35,8 @@ use Psr\Container\ContainerInterface;
  *
  * - UDP API integration with strict flood protection (minimum 4s between every packet)
  * - Session management with keep-alive pings
+ * - Admin credential probe via testCredentials() — a disposable AUTH+LOGOUT
+ *   ladder kept separate from the live lookup session (phlix-anidb-029)
  * - Daily title dump for fast offline title→AID lookups
  * - Maps AniDB responses to the host metadata pipeline's expected return shape
  *
@@ -85,6 +87,22 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
      * @see https://wiki.anidb.net/FAQ:Pictures
      */
     private const IMAGE_CDN_BASE = 'https://cdn-eu.anidb.net/images/main/';
+
+    /**
+     * Minimum interval between admin credential tests, in seconds
+     * (phlix-anidb-029).
+     *
+     * AniDB's 555 exists to punish burst traffic, and every packet a test
+     * costs is 4 s apart INSIDE the ladder client — but each Test-button call
+     * arrives at the provider fresh, so a per-process stamp keeps repeated
+     * presses from bypassing even that floor. Named to mirror the UDP stack's
+     * own flood-protection interval; the ladder client is deliberately NOT
+     * enrolled in the cross-process owner election (it is an extra socket and
+     * must not be gated by unrelated lookup traffic), so this floor is the
+     * test path's own courtesy — documented in the README "Testing
+     * credentials" section.
+     */
+    private const CREDENTIAL_TEST_MIN_INTERVAL_SEC = 4.0;
 
     /**
      * Plugin settings from plugin.json.
@@ -171,6 +189,24 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
      * (item-5c3); {@see onDisable()} resets it alongside close().
      */
     private bool $connected = false;
+
+    /**
+     * Disposable AUTH ladder reserved for the admin credential test
+     * (phlix-anidb-029), the credential pair it was built with, and the clock
+     * reading of the last press.
+     *
+     * Kept SEPARATE from {@see self::$udpSession}: a mistyped key must not
+     * burn the live lookup session's cooldown ledger, and the live session's
+     * state must not shadow what the admin just typed. The pair stamp forces
+     * a rebuild whenever the resolved credentials change — the cooldown
+     * ledger then belongs to the credential context that earned it.
+     */
+    private ?UdpClient $credentialTestSession = null;
+
+    /** @var array{username: string, api_key: string}|null */
+    private ?array $credentialTestSessionCreds = null;
+
+    private float $lastCredentialTestAt = 0.0;
 
     /**
      * Per-instance, per-AID memo of mapped fetchAnimeMetadata() results.
@@ -804,6 +840,9 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
     public function onDisable(): void
     {
         $this->udpSession->close();
+        // phlix-anidb-029: the credential-test ladder is a socket too — it
+        // must not outlive the plugin it belongs to.
+        $this->closeCredentialTestSession();
         $this->connected = false;
         $this->adapter = null;
     }
@@ -921,6 +960,216 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
 
             return [];
         }
+    }
+
+    /**
+     * Validate a candidate AniDB credential pair without touching live state
+     * (phlix-anidb-029) — the host's admin "Test credentials" dispatch target.
+     *
+     * phlix-server's PluginAdminController::testCredentials() resolves the
+     * entry instance through PluginLoader::getEntryInstance() and probes it
+     * with a bare method_exists(); the submitted settings map arrives as the
+     * one required argument and the structured array{success, message} result
+     * is echoed on the wire after the host strips the submitted secret values
+     * from the message. No manifest declaration is involved — this method's
+     * existence IS the capability flag.
+     *
+     * The ladder runs on a client that is NOT {@see self::$udpSession}:
+     * a mistyped key must never poison the live lookup session (and vice
+     * versa). Absent or empty form fields fall back to the persisted settings
+     * — an unchanged secret field arrives empty and MEANS "keep the stored
+     * value" — so the guard below fires only when the pair is unusable in
+     * BOTH places. On success the session is LOGGED OUT, closing the
+     * ~2-paced-packet round trip (ENCRYPT+AUTH, then LOGOUT — every packet
+     * already rides the UDP stack's 4 s floor).
+     *
+     * Contract with the host: ALWAYS a structured result, never a throw —
+     * the same translate-then-degrade posture as the phlix-anidb-021 lookup
+     * boundary. Refusal vocabulary is UdpClient's own (the requireCredentials
+     * guard message, the post-refusal cooldown suppression, and the
+     * parseAuthFailure classes 500/503/504/555), all credential-free by
+     * construction. Ban-class refusals carry a pointer to the README
+     * "Upstream status" section, which documents this client identity's
+     * standing 504: until AniDB clears the registration, a press with
+     * perfectly valid credentials still ends on the ban line — the button
+     * cannot be an offline-verified proof of credentials against a banned
+     * identity, and the README says so.
+     *
+     * AUTH refusals deliberately keep the ladder client alive so its
+     * cooldown window covers the NEXT press (the retry-within-cooldown
+     * refusal applies to the button exactly as to automated traffic); only
+     * an unexpected Throwable resets it, because its socket state is then
+     * unknowable.
+     *
+     * @param array<string, mixed> $submitted Settings from the admin form;
+     *     only `username`/`api_key` are read. Non-string values normalize to
+     *     empty (and fall back) with the ctor's standard error_log line.
+     * @param UdpClientInterface|null $transport Seam for tests: a fake raw
+     *     transport to run the ladder on. Read when the ladder client is
+     *     BUILT (first press, or a press whose resolved credentials differ
+     *     from the last press's) and carried by the persisted client after
+     *     that — pass it on every press for clarity. Null in production.
+     * @param WaiterInterface|null $waiter Seam for tests; production builds
+     *     the ladder on the provider's own waiter.
+     * @param (callable(): float)|null $clock Seam for tests: drives the
+     *     repeat-press floor and, on a freshly built ladder, the cooldown
+     *     horizon without wall time. Defaults to microtime(true).
+     *
+     * @return array{success: bool, message: string}
+     */
+    public function testCredentials(
+        array $submitted,
+        ?UdpClientInterface $transport = null,
+        ?WaiterInterface $waiter = null,
+        ?callable $clock = null,
+    ): array {
+        $username = array_key_exists('username', $submitted)
+            ? self::normalizeCredential($submitted, 'username')
+            : '';
+        $apiKey = array_key_exists('api_key', $submitted)
+            ? self::normalizeCredential($submitted, 'api_key')
+            : '';
+        $username = $username !== '' ? $username : $this->settings['username'];
+        $apiKey = $apiKey !== '' ? $apiKey : $this->settings['api_key'];
+
+        if ($username === '' || $apiKey === '') {
+            // Same shape and vocabulary as UdpClient::requireCredentials()
+            // (pinned against the real guard in the methods test); no packet
+            // is worth sending without something to put in it.
+            $quote = static fn (string $label): string => '"' . $label . '"';
+            $labels = ['username' => 'AniDB Username', 'api_key' => 'AniDB UDP API Key'];
+            $resolved = ['username' => $username, 'api_key' => $apiKey];
+            $unusable = [];
+            foreach ($labels as $key => $label) {
+                if ($resolved[$key] === '') {
+                    $unusable[] = $quote($label);
+                }
+            }
+
+            return [
+                'success' => false,
+                'message' => sprintf(
+                    'AniDB: the %s settings are required (missing or empty: %s)',
+                    implode(' and ', array_map($quote, array_values($labels))),
+                    implode(', ', $unusable),
+                ),
+            ];
+        }
+
+        $now = $clock !== null ? $clock() : microtime(true);
+        if ($now < $this->lastCredentialTestAt + self::CREDENTIAL_TEST_MIN_INTERVAL_SEC) {
+            return [
+                'success' => false,
+                'message' => sprintf(
+                    'AniDB credential test throttled: one press per %d s (AniDB flood protection)'
+                    . ' — wait a moment and try again.',
+                    (int) self::CREDENTIAL_TEST_MIN_INTERVAL_SEC,
+                ),
+            ];
+        }
+        // The slot is spent the moment packets start leaving: refusals and
+        // timeouts alike must not become a retry-every-microsecond button.
+        $this->lastCredentialTestAt = $now;
+
+        $session = $this->credentialTestSession;
+        $pair = ['username' => $username, 'api_key' => $apiKey];
+        if ($session === null || $this->credentialTestSessionCreds !== $pair) {
+            $this->closeCredentialTestSession();
+            $effectiveWaiter = $waiter ?? $this->waiter;
+            $session = new UdpClient(
+                $pair,
+                $transport ?? new SocketUdpClient(
+                    UdpClient::API_HOST,
+                    UdpClient::API_PORT,
+                    9001,
+                    $effectiveWaiter,
+                ),
+                $effectiveWaiter,
+                null,
+                null,
+                null,
+                $clock,
+            );
+            $this->credentialTestSession = $session;
+            $this->credentialTestSessionCreds = $pair;
+        }
+
+        try {
+            $session->open();
+            $session->authenticate();
+        } catch (\RuntimeException $refusal) {
+            // Known UDP-stack refusal (guard wording, cooldown suppression,
+            // parseAuthFailure class, ENCRYPT stage, socket bind): echo the
+            // already-scrubbed message. Ladder state survives — an AUTH
+            // refusal armed its cooldown inside the client, and the next
+            // press must meet it there.
+            $message = $refusal->getMessage();
+            if (preg_match('/^AniDB AUTH failed: (this client version is banned|temporarily banned)/', $message) === 1) {
+                $message .= ' — see the plugin README, section "Upstream status".';
+            }
+
+            return ['success' => false, 'message' => $message];
+        } catch (\Throwable $unexpected) {
+            // Anything outside the UDP stack's documented throw set: the
+            // socket state is unknowable, so the ladder is torn down (the
+            // next press rebuilds) and only the log line carries detail.
+            error_log(sprintf(
+                'AnidbMetadataProvider::testCredentials: unexpected failure: %s',
+                $unexpected->getMessage(),
+            ));
+            $this->closeCredentialTestSession();
+
+            return [
+                'success' => false,
+                'message' => 'AniDB credential test failed unexpectedly'
+                    . ' (details in the server error log, line prefix "AnidbMetadataProvider::testCredentials").',
+            ];
+        }
+
+        $closing = '';
+        try {
+            $session->logout();
+        } catch (\Throwable $logoutFailure) {
+            // The credentials ARE proven by the accepted AUTH; a failed
+            // LOGOUT only means the session ages out idle (35 min).
+            $closing = '; the closing LOGOUT did not complete (the session ages out after idle)';
+            error_log(sprintf(
+                'AnidbMetadataProvider::testCredentials: closing LOGOUT failed: %s',
+                $logoutFailure->getMessage(),
+            ));
+        }
+
+        return [
+            'success' => true,
+            'message' => 'AniDB credentials accepted: the AUTH ladder succeeded' . $closing . '.',
+        ];
+    }
+
+    /**
+     * Best-effort teardown of the persistent credential-test ladder.
+     *
+     * UdpClient::close() logs out first when a session key is live, so a
+     * dangling authenticated test session cannot be left behind by a rebuild
+     * or an onDisable(). The credential stamp is cleared with the client so a
+     * later press with the same pair rebuilds instead of resurrecting.
+     */
+    private function closeCredentialTestSession(): void
+    {
+        if ($this->credentialTestSession === null) {
+            return;
+        }
+
+        try {
+            $this->credentialTestSession->close();
+        } catch (\Throwable $failure) {
+            error_log(sprintf(
+                'AnidbMetadataProvider::closeCredentialTestSession: ladder close failed: %s',
+                $failure->getMessage(),
+            ));
+        }
+
+        $this->credentialTestSession = null;
+        $this->credentialTestSessionCreds = null;
     }
 
     // -------------------------------------------------------------------------

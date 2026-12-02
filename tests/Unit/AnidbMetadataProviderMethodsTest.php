@@ -779,4 +779,283 @@ final class AnidbMetadataProviderMethodsTest extends TestCase
         // Verify the result is a non-empty array with expected structure
         $this->assertIsArray($result);
     }
+
+    // -------------------------------------------------------------------------
+    // testCredentials() — phlix-anidb-029 credential-test ladder
+    // -------------------------------------------------------------------------
+
+    /**
+     * The success contract: the submitted pair (not the persisted one) runs
+     * the two paced packets — AUTH then LOGOUT — and the structured result
+     * never echoes the secret material.
+     */
+    public function test_test_credentials_round_trips_auth_and_logout_with_the_submitted_pair(): void
+    {
+        $ladder = self::credentialTestScaffold(
+            ['200 SESSIONKEY LOGIN ACCEPTED', '203 LOGGED OUT'],
+        );
+
+        $provider = new AnidbMetadataProvider(
+            ['username' => 'stored.user', 'api_key' => 'stored.key', 'use_title_dump' => false, 'title_dump_url' => 'http://example.com/anime-titles.dat.gz'],
+        );
+
+        $result = $provider->testCredentials(
+            ['username' => 'typed.user', 'api_key' => 'typed.key'],
+            $ladder['transport'],
+            $ladder['waiter'],
+            $ladder['clock'],
+        );
+
+        $this->assertTrue($result['success']);
+        $this->assertSame('AniDB credentials accepted: the AUTH ladder succeeded.', $result['message']);
+        $this->assertStringNotContainsString('typed.key', $result['message']);
+
+        // The ladder speaks with the TYPED credentials, not the persisted
+        // settings the provider instance was built from.
+        $this->assertCount(2, $ladder['transport']->sent);
+        $this->assertStringStartsWith('AUTH user=typed.user&pass=typed.key', $ladder['transport']->sent[0]);
+        $this->assertStringNotContainsString('stored.key', $ladder['transport']->sent[0]);
+        $this->assertSame('LOGOUT s=SESSIONKEY', $ladder['transport']->sent[1]);
+        $this->assertSame(1, $ladder['transport']->openCount, 'one socket for the ladder');
+    }
+
+    /**
+     * Missing credentials never touch the wire, and the guard message is the
+     * real UdpClient::requireCredentials() wording — pinned by building the
+     * same unusable pair against the live class and comparing, so the two
+     * vocabularies cannot drift.
+     */
+    public function test_test_credentials_guard_matches_udp_client_vocabulary_and_sends_nothing(): void
+    {
+        $ladder = self::credentialTestScaffold([]);
+
+        $provider = new AnidbMetadataProvider(
+            ['username' => '', 'api_key' => '', 'use_title_dump' => false, 'title_dump_url' => 'http://example.com/anime-titles.dat.gz'],
+        );
+
+        $result = $provider->testCredentials([], $ladder['transport'], $ladder['waiter'], $ladder['clock']);
+
+        $this->assertFalse($result['success']);
+        $this->assertSame([], $ladder['transport']->sent, 'a missing credential is not worth a packet');
+        $this->assertSame(0, $ladder['transport']->openCount);
+
+        // Ground truth: the guard as UdpClient itself phrases it.
+        $reference = new UdpClient(
+            ['username' => '', 'api_key' => ''],
+            self::credentialTestScaffold([])['transport'],
+            $ladder['waiter'],
+        );
+        try {
+            $reference->authenticate();
+            $this->fail('UdpClient::authenticate() must refuse an unusable pair');
+        } catch (\RuntimeException $guard) {
+            $this->assertSame($guard->getMessage(), $result['message']);
+        }
+    }
+
+    /**
+     * An unchanged secret field arrives EMPTY on the admin form and means
+     * "keep the stored value" — the ladder must then speak with the persisted
+     * pair.
+     */
+    public function test_test_credentials_falls_back_to_persisted_values_for_blank_fields(): void
+    {
+        $ladder = self::credentialTestScaffold(
+            ['200 SESSIONKEY LOGIN ACCEPTED', '203 LOGGED OUT'],
+        );
+
+        $provider = new AnidbMetadataProvider(
+            ['username' => 'stored.user', 'api_key' => 'stored.key', 'use_title_dump' => false, 'title_dump_url' => 'http://example.com/anime-titles.dat.gz'],
+        );
+
+        $result = $provider->testCredentials(
+            ['username' => '', 'api_key' => ''],
+            $ladder['transport'],
+            $ladder['waiter'],
+            $ladder['clock'],
+        );
+
+        $this->assertTrue($result['success']);
+        $this->assertStringStartsWith('AUTH user=stored.user&pass=stored.key', $ladder['transport']->sent[0]);
+    }
+
+    /**
+     * The standing upstream state of this client identity is a 504 ban (see
+     * README "Upstream status"); the structured failure must carry the
+     * account-is-not-banned clarification AND point the operator at the
+     * README, without ever echoing the secret.
+     */
+    public function test_test_credentials_ban_class_failure_points_at_the_readme_upstream_status(): void
+    {
+        $ladder = self::credentialTestScaffold(['504 CLIENT BANNED (client=phlix)']);
+
+        $provider = new AnidbMetadataProvider(
+            ['username' => 'typed.user', 'api_key' => 'ultrasecret.key', 'use_title_dump' => false, 'title_dump_url' => 'http://example.com/anime-titles.dat.gz'],
+        );
+
+        $result = $provider->testCredentials([], $ladder['transport'], $ladder['waiter'], $ladder['clock']);
+
+        $this->assertFalse($result['success']);
+        $this->assertSame(
+            'AniDB AUTH failed: this client version is banned (your account is not)'
+            . ' — CLIENT BANNED (client=phlix)'
+            . ' — see the plugin README, section "Upstream status".',
+            $result['message'],
+        );
+        $this->assertStringNotContainsString('ultrasecret.key', $result['message']);
+    }
+
+    /**
+     * The press floor, the cooldown, and recovery — in that order, on ONE
+     * persistent ladder client:
+     *  press 1 (t=1000): 500 refusal — the client arms its 60 s cooldown;
+     *  press 2 (t=1002): the provider floor answers first (no packet);
+     *  press 3 (t=1005): past the floor, inside the cooldown — the client's
+     *                    suppression vocabulary surfaces verbatim, still no
+     *                    packet (the cooldown is what protected the wire);
+     *  press 4 (t=1061): window closed — the ladder re-runs and succeeds.
+     */
+    public function test_test_credentials_floor_then_cooldown_suppression_then_recovery(): void
+    {
+        $ladder = self::credentialTestScaffold(
+            ['500 LOGIN FAILED', '200 SESSIONKEY LOGIN ACCEPTED', '203 LOGGED OUT'],
+        );
+
+        $provider = new AnidbMetadataProvider(
+            ['username' => 'user.a', 'api_key' => 'key.a', 'use_title_dump' => false, 'title_dump_url' => 'http://example.com/anime-titles.dat.gz'],
+        );
+
+        $first = $provider->testCredentials([], $ladder['transport'], $ladder['waiter'], $ladder['clock']);
+        $this->assertFalse($first['success']);
+        $this->assertSame(
+            'AniDB AUTH failed: invalid "AniDB Username" or "AniDB UDP API Key"'
+            . ' (the key is the API password set in your AniDB profile, not your login password)',
+            $first['message'],
+        );
+        $this->assertCount(1, $ladder['transport']->sent);
+
+        $ladder['state']->t = 1002.0;
+        $second = $provider->testCredentials([], $ladder['transport'], $ladder['waiter'], $ladder['clock']);
+        $this->assertFalse($second['success']);
+        $this->assertSame(
+            'AniDB credential test throttled: one press per 4 s (AniDB flood protection)'
+            . ' — wait a moment and try again.',
+            $second['message'],
+        );
+        $this->assertCount(1, $ladder['transport']->sent, 'the floor must cost zero packets');
+
+        $ladder['state']->t = 1005.0;
+        $third = $provider->testCredentials([], $ladder['transport'], $ladder['waiter'], $ladder['clock']);
+        $this->assertFalse($third['success']);
+        $this->assertSame(
+            'AniDB AUTH suppressed: the post-refusal cooldown window is still running'
+            . ' (do not retry within cooldown)',
+            $third['message'],
+        );
+        $this->assertCount(1, $ladder['transport']->sent, 'the cooldown must cost zero packets too');
+
+        $ladder['state']->t = 1061.0;
+        $fourth = $provider->testCredentials([], $ladder['transport'], $ladder['waiter'], $ladder['clock']);
+        $this->assertTrue($fourth['success']);
+        $this->assertCount(3, $ladder['transport']->sent, 'AUTH, (retry)AUTH, LOGOUT');
+        $this->assertSame(1, $ladder['transport']->openCount, 'the ladder client persisted across all four presses');
+    }
+
+    /**
+     * Disabling the plugin tears down BOTH sockets — the live session and the
+     * credential ladder — so no bound UDP port outlives the plugin.
+     */
+    public function test_on_disable_closes_the_credential_test_ladder(): void
+    {
+        $live = self::credentialTestScaffold([]);
+        $ladder = self::credentialTestScaffold(
+            ['200 SESSIONKEY LOGIN ACCEPTED', '203 LOGGED OUT'],
+        );
+
+        $provider = new AnidbMetadataProvider(
+            ['username' => 'stored.user', 'api_key' => 'stored.key', 'use_title_dump' => false, 'title_dump_url' => 'http://example.com/anime-titles.dat.gz'],
+            $live['transport'],
+            $live['waiter'],
+        );
+
+        $result = $provider->testCredentials([], $ladder['transport'], $ladder['waiter'], $ladder['clock']);
+        $this->assertTrue($result['success']);
+
+        $provider->onDisable();
+
+        $this->assertTrue($live['transport']->closed, 'the live session socket is closed on disable');
+        $this->assertTrue($ladder['transport']->closed, 'the credential ladder is closed on disable too');
+    }
+
+    /**
+     * Shared scaffolding for the credential-test ladder: a recording fake
+     * transport, a fast-forwarding waiter and a matching hand-settable clock.
+     * The waiter advances the shared clock by exactly the requested seconds,
+     * so the 4 s flood gate converges instantly instead of spinning wall time.
+     *
+     * @param list<string|null> $responses Scripted AUTH-stage replies.
+     *
+     * @return array{transport: UdpClientInterface&object{sent: list<string>, openCount: int, closed: bool}, waiter: WaiterInterface, clock: (callable(): float), state: \stdClass}
+     */
+    private static function credentialTestScaffold(array $responses): array
+    {
+        $state = new \stdClass();
+        $state->t = 1000.0;
+
+        $clock = static function () use ($state): float {
+            return (float) $state->t;
+        };
+
+        $waiter = new class ($state) implements WaiterInterface {
+            public function __construct(private \stdClass $state)
+            {
+            }
+
+            public function wait(float $seconds): void
+            {
+                $this->state->t += $seconds;
+            }
+        };
+
+        $transport = new class ($responses) implements UdpClientInterface {
+            /** @var list<string> */
+            public array $sent = [];
+            public int $openCount = 0;
+            public bool $closed = false;
+
+            /** @param list<string|null> $responses */
+            public function __construct(private array $responses)
+            {
+            }
+
+            public function open(): void
+            {
+                $this->openCount++;
+            }
+
+            public function send(string $data): ?string
+            {
+                $this->sent[] = $data;
+
+                return array_shift($this->responses);
+            }
+
+            public function close(): void
+            {
+                $this->closed = true;
+            }
+
+            public function lastReplyHost(): ?string
+            {
+                return 'api.anidb.net';
+            }
+
+            public function lastReplyPort(): ?int
+            {
+                return 9000;
+            }
+        };
+
+        return ['transport' => $transport, 'waiter' => $waiter, 'clock' => $clock, 'state' => $state];
+    }
 }

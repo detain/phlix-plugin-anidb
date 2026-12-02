@@ -62,6 +62,41 @@ The plugin is unsigned by design. Install via the Phlix admin UI:
    invalid "AniDB Username" or "AniDB UDP API Key" …`.
 6. Enable the plugin.
 
+## Testing credentials — the admin Test button
+
+Before (or without) enabling, the plugin-admin **Test** button lets you check
+a typed username/API-key pair. The host probes the entry class for a
+`testCredentials()` method (`method_exists`, no manifest declaration), finds
+one here, and forwards the form's settings map to
+`AnidbMetadataProvider::testCredentials()`. What the probe does:
+
+- **Runs a disposable AUTH ladder on the SUBMITTED pair** (an empty or absent
+  form field falls back to the stored value, so leaving the secret blank tests
+  the stored key). It never re-authenticates the provider's live lookup
+  session, and the ladder keeps its own flood gate, AUTH-refusal cooldown
+  ledger, and a per-process floor of one press per 4 s — repeated clicks are
+  answered with a throttled or `AUTH suppressed: … do not retry within
+  cooldown` refusal instead of more datagrams.
+- **Costs 2–3 paced packets**: the `ENCRYPT` handshake plus `AUTH`, and on
+  success a closing `LOGOUT` (the session would otherwise age out after idle).
+- **Reports a structured outcome, never an exception**: success reads `AniDB
+  credentials accepted: the AUTH ladder succeeded.`; failures echo AniDB's
+  own refusal vocabulary (the missing-field guard quoted above, `500` bad
+  credentials, `503` outdated client, `504`/`555` bans — ban-class lines
+  append a pointer to "Upstream status" above — and socket/bind failures), all
+  credential-free by construction and redacted again host-side.
+
+Two honest caveats. First, until the client registration described under
+"Upstream status" lands, `AUTH` answers `504 CLIENT BANNED` **whatever the
+credentials are** — a failing test today is that standing ban, not proof your
+key is wrong. Second, the end-to-end AUTH+LOGOUT round trip needs the live
+UDP endpoint and real credentials, so it cannot be verified from CI or a dev
+checkout: the unit suite pins the contract (submitted-over-stored pairing,
+guard wording shared verbatim with the AUTH-time guard, refusal mapping, the
+4 s floor, cooldown consumption, teardown) against scripted transports only.
+Unexpected (non-refusal) failures are named in the server error log under the
+line prefix `AnidbMetadataProvider::testCredentials`.
+
 ## Requirements
 
 - **PHP** >= 8.3 with `ext-sockets` (AniDB UDP transport), `ext-openssl`

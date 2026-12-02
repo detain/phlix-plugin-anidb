@@ -11,9 +11,9 @@ cooperative and pinned by seam tests.
 
 - `Udp\ProductionWaiter::wait()` is a blocking `usleep` (capped at 5 s) and was
   the default waiter in `AnidbMetadataProvider` and `Udp\UdpClient`.
-- `UdpClient` flood pacing (>= 4 s between packets after the first 5) and the
-  reply budget go through that waiter, so a throttled lookup parked the whole
-  worker for the pacing window plus the socket read budget.
+- `UdpClient` flood pacing (a minimum 4 s between EVERY packet; no burst
+  allowance) and the reply budget go through that waiter, so a throttled lookup
+  parked the whole worker for the pacing window plus the socket read budget.
 - `Udp\SocketUdpClient` parked in one blocking `socket_select()` (10 s).
 
 ## The design
@@ -51,6 +51,12 @@ non-blocking seams (breaks every host that has not been taught to inject), and
 The same transport core is shared with the single-UDP-owner work; see
 `UDP_SINGLE_OWNER_DESIGN.md`. A non-owner worker never opens a socket and so
 never waits at all.
+
+The pacing wait itself is a reserved slot (local gate and shared ledger taken
+jointly, phlix-anidb-004) and is paid through this waiter seam in chunks of at
+most one 4 s flood interval, re-reading the clock between chunks — so a long
+reservation never exceeds a waiter's 5 s cap, and time the worker overslept is
+never paid twice.
 
 ## Cycle teardown on disable (phlix-anidb-051 / S-anidb-36)
 

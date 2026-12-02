@@ -33,7 +33,7 @@ use Psr\Container\ContainerInterface;
  *
  * ## Features
  *
- * - UDP API integration with strict flood protection (4s between commands)
+ * - UDP API integration with strict flood protection (minimum 4s between every packet)
  * - Session management with keep-alive pings
  * - Daily title dump for fast offline title→AID lookups
  * - Maps AniDB responses to the host metadata pipeline's expected return shape
@@ -51,8 +51,12 @@ use Psr\Container\ContainerInterface;
  * ## Protocol notes
  *
  * AniDB uses UDP (not HTTP) on api.anidb.net:9000.
- * Flood protection: max 0.5 pkt/sec after first 5, min 4s between packets long-term.
- * Session timeout: 35 minutes. Keep-alive with PING every ~30 min.
+ * Flood protection: a minimum of 4 seconds between EVERY packet — commands,
+ * AUTH, PING and LOGOUT alike; no burst allowance. With the shared pacing
+ * ledger wired the slot is reserved jointly across host processes, so the
+ * whole host stays at one packet per 4 s.
+ * Session timeout: 35 minutes of inactivity. A PING is sent lazily before the
+ * next command once the session has been idle 30 min or more; there is no timer.
  *
  * @see https://wiki.anidb.net/UDP_API_Definition
  * @package Phlix\Anidb

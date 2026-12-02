@@ -72,11 +72,11 @@ phlix-plugin-anidb/
 
 | Rule | Limit |
 |------|-------|
-| Short-term | ≤ 0.5 pkt/sec after first 5 packets |
+| Short-term | ≤ 0.5 pkt/sec after first 5 packets (documented by AniDB; deliberately unused — see Implementation) |
 | Long-term | ≥ 4 seconds between packets |
 | Ban trigger | Too many different UDP ports from one IP within ~1 hour |
 
-**Implementation:** `UdpClient` MUST enforce a 4-second minimum delay between commands. It MUST reuse the same local UDP port.
+**Implementation:** `UdpClient` enforces one rule — a minimum 4-second gap between **every** packet (commands, `AUTH`, `PING`, `LOGOUT` alike; the short-term allowance above is not used and there is no burst counter). It reuses the same local UDP port. A permanent refusal on the AUTH ladder (500/503/504/555) or a ban-class reply (504/555) mid-session arms a post-refusal cooldown that suspends all sending: `min(60 · 2^(streak−1), 900)` s across repeated AUTH-ladder refusals, a base 60 s window for a mid-session ban reply (phlix-anidb-009).
 
 **Cross-process (ANI-S23, implemented):** the host runs ~14 workers but AniDB
 counts per IP, so a `flock` owner election (`FileUdpCoordinator`) lets exactly
@@ -91,7 +91,7 @@ processes); see `docs/UDP_SINGLE_OWNER_DESIGN.md`.
    → 209 <salt> ENCRYPTION ENABLED   (key = md5(api_key . salt), AES-128-ECB;
      all later datagrams encrypted — see docs/captures/anidb-udp-wire-2026-11-13.md)
 
-1. AUTH user=X&pass=X&protover=3&client=phlix&clientver=1
+1. AUTH user=X&pass=X&protover=3&client=phlix&clientver=0.4.1   (clientver = UdpClient::CLIENT_VERSION, lock-step with plugin.json, pinned by tests/Unit/AnidbClientIdentitySingleSourceTest)
    → 200 SESSION_KEY LOGIN ACCEPTED
    → 201 SESSION_KEY LOGIN ACCEPTED - NEW VERSION AVAILABLE
    → 500 LOGIN FAILED
@@ -99,7 +99,8 @@ processes); see `docs/UDP_SINGLE_OWNER_DESIGN.md`.
 
 2. [Send commands with &s=SESSION_KEY]
 
-3. PING every ~30 min OR logout after 35 min idle   (bare PING → 300 PONG, wire-verified)
+3. PING after ~30 min idle (lazy — sent before the next command, never on a timer)
+   OR logout after 35 min idle   (bare PING → 300 PONG, wire-verified 2026-11-13)
 
 4. LOGOUT s=SESSION_KEY
    → 203 LOGGED OUT
@@ -107,7 +108,9 @@ processes); see `docs/UDP_SINGLE_OWNER_DESIGN.md`.
 
 **Session validity:** 35 minutes of inactivity. Keep-alive via `PING` command.
 
-> PING reply shape is UNVERIFIED (no credentialed capture yet). The client ignores the reply whatever it is; if a capture shows ACK-only, PING/LOGOUT will be exempted from result-frame waiting (gated: capture=credentialed-PING-reply).
+> PING reply shape RESOLVED (capture 2026-11-13): a bare `PING` is answered `300 PONG` — a real result frame, not ACK-only — so PING needs no exemption from result-frame waiting. The shipped keep-alive form is `PING s=<key>`; its reply was never captured (needs the password) and the client ignores it whatever it is; if a session-keyed PING did not extend the session, the 506 re-auth ladder absorbs that.
+
+> ENCRYPT posture (phlix-anidb-064): only `type=1` (AES-128-ECB) is requested; `type=2` (Blowfish) is deliberately not implemented. Any ENCRYPT refusal — including a server that would accept only `type=2` — is logged (`AniDB: server refused ENCRYPT (…); continuing on the cleartext AUTH fallback`) and the ladder proceeds on the cleartext `AUTH`; a 504/555 refusal at the ENCRYPT stage arms the cooldown and throws instead of falling through. The 2026-11-13 live capture shows the server accepting `type=1`, so a `type=2` implementation is parked until evidence of need.
 
 ### 2.4 Key Commands
 
@@ -175,7 +178,7 @@ plain-http URL with 403, which is why the index shipped empty until 0.4.1)
 **Format:** pipe-delimited, gzip-compressed:
 
 ```
-# aid|type| язы|value
+# aid|type| lang|value
 1|main|x-jat|Bokura no Leader
 1|main|ja|僕らのリーダー
 1|official|en|The Leader of Our Group
@@ -223,9 +226,10 @@ plain-http URL with 403, which is why the index shipped empty until 0.4.1)
   - Parse response: `"{code} {message}\n{data}"` pattern
 - [ ] `Session` class:
   - `auth(string $user, string $key): bool` — sends AUTH, stores session key
-  - `logout(): void` — sends LOGOUT, clears session
-  - `ping(): bool` — sends PING to keep session alive
-  - `keepAlive(): void` — called internally if session is ~30 min old
+  - `logout(): void` — sends LOGOUT, clears session (shipped as `UdpClient::logout()`)
+  - `ping(): void` — lazy keep-alive, shipped as private `UdpClient::ping()`:
+    `sendCommand()` sends `PING s=<key>` before the next command once the session
+    has been idle >= 30 min (`PING_INTERVAL_SEC`); there is no timer
   - `getSessionKey(): ?string` — returns current session or null
 - [ ] Connection test: verify login works with provided credentials
 
@@ -337,7 +341,7 @@ plain-http URL with 403, which is why the index shipped empty until 0.4.1)
 ### Phase 7: Error Handling and Edge Cases
 
 - [ ] Handle 500 (login failed) — surface to user as "Invalid AniDB credentials"
-- [x] Handle 504 (client banned) — log and return empty; do not retry within cooldown
+- [x] Handle 504 (client banned) — log and return empty; do not retry within cooldown (shipped: post-refusal cooldown window, phlix-anidb-009)
 - [ ] Handle 601/602 (server busy) — retry with exponential backoff up to 5 minutes
 - [ ] Handle 330 (no such anime) on ANIME — return `[]`
 - [ ] Handle timeout/disconnect — reconnect automatically
@@ -384,19 +388,28 @@ The `lookup()` method returns an array conforming to what `MetadataManager` and 
 ## 5. Rate Limiting Strategy
 
 ```
-UdpClient:
-  - private int $lastSendTimestamp = 0
-  - private const MIN_INTERVAL_SEC = 4.0
+UdpClient (every packet — commands, AUTH, PING, LOGOUT — passes the gate in udpSend):
+  - private float $lastSendTimestamp = 0.0
+  - private const FLOOD_PROTECTION_INTERVAL_SEC = 4.0
 
-  send(string $data):
-    $elapsed = microtime(true) - $this->lastSendTimestamp
-    if $elapsed < self::MIN_INTERVAL_SEC:
-        usleep((self::MIN_INTERVAL_SEC - $elapsed) * 1_000_000)
-    $this->lastSendTimestamp = microtime(true)
-    return $this->socket->send($data)
+  enforceFloodProtection():                        # phlix-anidb-004 / -018
+    $reserved = max(0, self::FLOOD_PROTECTION_INTERVAL_SEC - (now - $this->lastSendTimestamp))
+    if a coordinator is wired:
+        $reserved = max($reserved, $this->coordinator->reserveSendSlot(self::FLOOD_PROTECTION_INTERVAL_SEC))
+    # pay the reservation in chunks, each request <= one flood interval (never
+    # exceeds the waiters' 5 s cap), re-reading the clock between chunks so
+    # overslept time is never paid twice:
+    waitForReservedSlot($reserved)
+    $this->lastSendTimestamp = now                 # stamped only AFTER full payment
+
+  post-refusal cooldown (phlix-anidb-009): a permanent AUTH-ladder refusal
+    (500/503/504/555) arms min(60 · 2^(streak−1), 900) s of total send
+    suspension; a mid-session 504/555 command reply arms a base 60 s window.
 ```
 
-For burst operations (e.g., fetching episodes for a series), add 4-second delays between each.
+There is no burst allowance and no separate short-term delay: series/episode fan-out
+rides the same per-packet gate, and with the shared pacing ledger wired the whole host
+stays at one packet per 4 s (see `docs/UDP_SINGLE_OWNER_DESIGN.md`).
 
 ---
 
@@ -420,8 +433,9 @@ Session:
     → return response
 
   needsKeepAlive(): bool
-    return $this->lastActivityTime !== null
-        && (time() - $this->lastActivityTime) > self::PING_INTERVAL_SEC
+    return $this->sessionKey !== null
+        && $this->lastActivityTime !== null
+        && (time() - $this->lastActivityTime) >= self::PING_INTERVAL_SEC
 ```
 
 ---

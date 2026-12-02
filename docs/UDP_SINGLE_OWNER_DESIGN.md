@@ -6,14 +6,15 @@ environment). `SO_REUSEADDR` was dropped on the strength of that measurement.
 
 ## The problem
 
-`UdpClient` paces packets (>= 4 s apart after the first 5) using
+`UdpClient` paces packets (>= 4 s apart, no burst allowance) using
 `lastSendTimestamp`, which is **per object, per process**. `onEnable()` runs in
 every resident worker (about 14 in production), and each worker builds its own
 `UdpClient` + `SocketUdpClient`. So:
 
-- Pacing is not shared: N workers can each send at 0.25 pkt/s, i.e. up to
-  N x that toward AniDB, against a limit that AniDB counts **per client IP**.
-  14 x 0.5 pkt/s is the ban-math failure mode. The per-AID memo (ANI-S14)
+- Pacing is not shared: each worker may send one packet per 4 s (0.25 pkt/s),
+  i.e. up to N x that toward AniDB, against a limit that AniDB counts **per
+  client IP**. ~14 resident workers at that cadence is up to ~3.5 pkt/s from
+  one IP — the ban-math failure mode. The per-AID memo (ANI-S14)
   reduces call volume; it is mitigation, not a cure.
 - `SocketUdpClient::open()` sets `SO_REUSEADDR` **before** the bind window, and
   workers slide across the same port window. Whether two processes actually
@@ -48,7 +49,12 @@ sequenced, not stacked blind.
   election on `<cache_dir>/anidb-udp-owner.lock` (kernel-released on owner
   death, so a surviving worker takes over on its next call) and a shared
   pacing ledger `<cache_dir>/anidb-udp-ledger` reserved under an exclusive
-  flock: every packet waits `max(local gate, ledger slot)`.
+  flock: every packet waits `max(local gate, ledger slot)`. The ledger take is
+  attempted under a bounded non-blocking window (`LOCK_EX|LOCK_NB`, 5 tries x
+  40 ms, phlix-anidb-018): a wedged holder declines the take and the caller
+  conservatively pays the full 4 s alone (logged once) instead of parking.
+  The reservation itself is paid out in chunks of at most one flood interval
+  and the local stamp is written only after the full payment (phlix-anidb-004).
 - `UdpClient` takes the coordinator; the transport is opened only by the owner,
   and `sendCommand()` returns `null` in non-owners (callers fall back to the
   title dump / cache). Without a coordinator behaviour is unchanged.

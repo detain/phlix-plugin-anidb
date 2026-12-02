@@ -33,7 +33,7 @@ expectation; the title dump is currently the whole working surface.
 - **Title dump search** — offline exact/prefix/contains match search across all AniDB anime titles (exact hits resolve in O(1) from a lowercase-title index built once per load; near-misses are ranked by length similarity — not fuzzy matching)
 - **Full metadata** — romaji/english/kanji titles, synonyms, year, type, rating (the `genres` key is always empty — AniDB category tags are not in the fetched response, see Protocol Notes)
 - **Description** — fetch long descriptions via separate ANIMEDESC command
-- **Flood protection** — 4-second rate limiting between API calls (per AniDB rules)
+- **Flood protection** — minimum 4-second pacing of every UDP packet (commands, AUTH, PING, LOGOUT alike), host-wide when the shared ledger is wired (per AniDB rules)
 - **Session management** — keep-alive pings every 30 min, auto-reconnect on 506 SESSION EXPIRED
 - **Episode info** — episode number parsed from the filename by `src/Parser/EpisodeExtractor.php` and returned as `episode_number`
 
@@ -93,8 +93,11 @@ The UDP path is async-native by default. `CooperativeWaiter` (the default
 loop (`Revolt\EventLoop`, else a one-shot `Workerman\Timer`), and
 `SocketUdpClient` waits for AniDB replies with non-blocking `socket_select()`
 polls that yield between polls. A silent AniDB therefore never parks the worker
-for the 10 s budget or the 2 s flood-protection delay when the lookup runs inside
-a Fiber (Workerman 5 request handlers do). Outside a Fiber (plain CLI, unit
+for the 10 s budget or the flood-protection reservation when the lookup runs inside
+a Fiber (Workerman 5 request handlers do): the reply is polled in yielding slices,
+and pacing waits are taken through the waiter seam in chunks of at most one 4 s
+flood interval, so neither a silent server nor a throttled sender parks the worker
+beyond one chunk. Outside a Fiber (plain CLI, unit
 tests) there is no loop to yield to, so the wait is a bounded blocking
 select/`usleep`. Hosts can inject their own `WaiterInterface` /
 `CooperativeWaiterInterface`; `ProductionWaiter` is the explicit blocking
@@ -148,7 +151,7 @@ resident Workerman worker.
 
 - **Protocol**: UDP (not HTTP) to `api.anidb.net:9000`
 - **Client registration**: the shipped `client=phlix` identity is not registered with AniDB, so `AUTH` is refused with `504 CLIENT BANNED` — live UDP lookup does not work until registration lands (see "Upstream status")
-- **Flood protection**: ≤ 0.5 packets/sec after first 5, minimum 4 seconds between packets
+- **Flood protection**: minimum 4 seconds between EVERY packet — commands, `AUTH`, `PING` and `LOGOUT` alike; AniDB's short-term "first 5 packets" allowance is deliberately unused (no burst counter). With the shared pacing ledger wired the slot is reserved host-wide, not per process
 - **Session**: valid 35 minutes; keep-alive with PING every ~30 minutes (the server answers a bare `PING` with `300 PONG`)
 - **Flood ban**: reusing the same local UDP port is critical to avoid IP-level bans
 - **Field coverage**: the ANIME amask in use (`00f0f0f0000000`) returns titles, episode/date and rating fields only — AniDB's category/genre tags are not part of that response, so `genres` is structurally always empty (deriving real genres would additionally require vote/weight filtering over the tag cloud)
@@ -160,9 +163,12 @@ encryption: the client opens every session with `ENCRYPT user=<name>&type=1`
 (the server answers `209 <salt> ENCRYPTION ENABLED`), derives an AES-128 key as
 `md5(api_key + salt)`, and sends the AUTH datagram and every later command
 encrypted. This handshake was verified against the live server (see
-`docs/captures/anidb-udp-wire-2026-11-13.md`). If the server ever refuses
-ENCRYPT, the client logs that and falls back to the cleartext `pass=` AUTH, in
-which case any party on the network path between the Phlix server and
+`docs/captures/anidb-udp-wire-2026-11-13.md`). The client requests only
+`type=1` (AES-128-ECB); `type=2` (Blowfish) is deliberately not implemented, so a
+server that would accept only `type=2` lands in exactly the refusal case below. If
+the server ever refuses ENCRYPT, the client logs that and falls back to the
+cleartext `pass=` AUTH, in which case any party on the network path between the
+Phlix server and
 `api.anidb.net:9000` could read those bytes. Mitigations, in order of
 importance:
 

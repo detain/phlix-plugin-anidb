@@ -11,6 +11,7 @@ declare(strict_types=1);
 namespace Phlix\Anidb\Tests\Unit\TitleDump;
 
 use Phlix\Anidb\TitleDump\TitleDumpManager;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
 /**
@@ -385,6 +386,134 @@ final class TitleDumpManagerSearchTest extends TestCase
 
         // 24 files × 2 titles to the ceiling, not 24 × all 12.
         $this->assertSame(48, $folderVisits);
+    }
+
+    /**
+     * phlix-anidb-031: the tier-preference law (prefix always outranks contains)
+     * never actually ran on the single-entry fixtures — no two tiers can collide
+     * there. This multi-entry version stages the contains candidate FIRST and
+     * CLOSEST to the query ('MyBebop' is only 2 characters off → 600-2=598) in
+     * front of a worse-matched prefix candidate ('Bebop of the Dead' is 12 off
+     * → 800-12=788): only the 800/600 separation lets the later entry win. A
+     * collapsed single-tier score (798) holds the earlier entry instead, which
+     * reddens this test.
+     */
+    public function test_prefix_entry_outranks_closer_length_contains_entry_across_entries(): void
+    {
+        $manager = $this->createManagerWithIndex([
+            ['aid' => 1, 'titles' => [['title' => 'MyBebop', 'type' => 'syn', 'lang' => 'en']]],
+            ['aid' => 2, 'titles' => [['title' => 'Bebop of the Dead', 'type' => 'main', 'lang' => 'en']]],
+        ]);
+
+        $this->assertSame(2, $manager->search('Bebop'));
+        // Neither title reaches the 800 ceiling (both lengths differ from the
+        // query), so the winner comes from the scan formula, not the exit:
+        // both entries must have been visited.
+        $this->assertSame(2, $this->lastScanTitleVisits($manager));
+    }
+
+    /**
+     * phlix-anidb-031: length-proximity tie-break INSIDE the prefix tier, over
+     * multiple entries. The index is ordered worst-delta first so the winner
+     * must displace the incumbent: strip the length term (a fixed 800 base)
+     * and the first title holds the ceiling — and exits the scan early —
+     * instead, which reddens both assertions.
+     */
+    public function test_prefix_tier_ranks_by_length_proximity_across_entries(): void
+    {
+        $manager = $this->createManagerWithIndex([
+            // 'ghos' is 4 chars: deltas 20, 7, 19 → 780, 793, 781.
+            ['aid' => 1, 'titles' => [['title' => 'Ghost in the Shell Arise', 'type' => 'main', 'lang' => 'en']]],
+            ['aid' => 2, 'titles' => [['title' => 'Ghost Story', 'type' => 'main', 'lang' => 'en']]],
+            ['aid' => 3, 'titles' => [['title' => 'Ghosts of the Afternoon', 'type' => 'main', 'lang' => 'en']]],
+        ]);
+
+        // 'ghos' prefixes all three (ASCII, lower==title lower); 'Ghost Story'
+        // is closest in length to the query and wins from the middle position.
+        $this->assertSame(2, $manager->search('ghos'));
+        $this->assertSame(3, $this->lastScanTitleVisits($manager), 'no score reaches 800 here, so the scan runs to the end');
+    }
+
+    /**
+     * phlix-anidb-031: the same proximity law governs the contains tier — the
+     * realistic filename-search shape, where the extracted title sits INSIDE a
+     * long dump title. Also vacuous single-entry; multi-entry, worst-first.
+     */
+    public function test_contains_tier_ranks_by_length_proximity_across_entries(): void
+    {
+        $manager = $this->createManagerWithIndex([
+            // 'night' is 5 chars: deltas 21, 2 → 579, 598.
+            ['aid' => 1, 'titles' => [['title' => 'The Longest Night in Japan', 'type' => 'main', 'lang' => 'en']]],
+            ['aid' => 2, 'titles' => [['title' => 'A Night', 'type' => 'syn', 'lang' => 'en']]],
+        ]);
+
+        // Both contain 'night' without starting with it (elseif keeps the tier).
+        $this->assertSame(2, $manager->search('night'));
+        $this->assertSame(2, $this->lastScanTitleVisits($manager));
+    }
+
+    /**
+     * First-entry-wins on an exact score TIE, in BOTH tiers: the scan updates
+     * the incumbent with a strict `>`, so equal scores keep the earlier AID —
+     * the property the perfect-score early exit leans on (phlix-anidb-006).
+     * Turn `>` into `>=` and the later twin takes both cases.
+     * (The exact-match map's own first-wins law is pinned separately by
+     * {@see test_search_returns_first_exact_match_when_multiple}; this is the
+     * scan-tier law.)
+     *
+     * @return array<string, array{0: list<array{aid: int, titles: list<array{title: string, type: string, lang: string}>}>, 1: string, 2: int}>
+     */
+    public static function equalScoreTieProvider(): array
+    {
+        return [
+            'prefix tier tie' => [
+                [
+                    ['aid' => 1, 'titles' => [['title' => 'Star Wars', 'type' => 'main', 'lang' => 'en']]],
+                    ['aid' => 2, 'titles' => [['title' => 'Star Trek', 'type' => 'syn', 'lang' => 'en']]],
+                ],
+                'star',
+                1,
+            ],
+            'contains tier tie' => [
+                [
+                    ['aid' => 3, 'titles' => [['title' => 'The Night World', 'type' => 'main', 'lang' => 'en']]],
+                    ['aid' => 4, 'titles' => [['title' => 'Our Night World', 'type' => 'syn', 'lang' => 'en']]],
+                ],
+                'night',
+                3,
+            ],
+        ];
+    }
+
+    #[DataProvider('equalScoreTieProvider')]
+    public function test_first_entry_wins_on_equal_score_across_entries(array $index, string $query, int $expectedAid): void
+    {
+        $manager = $this->createManagerWithIndex($index);
+
+        $this->assertSame($expectedAid, $manager->search($query));
+        $this->assertSame(2, $this->lastScanTitleVisits($manager), 'ties cannot trip the ceiling exit, so both twins are scanned');
+    }
+
+    /**
+     * phlix-anidb-031: the dump groups MANY titles under one AID, so the laws
+     * above must hold per-TITLE, not per-entry. Here AID 2's winning prefix
+     * alias is SECOND in its titles list; a ranker that consulted only each
+     * entry's first title would stop at the opening contains hit (598) and
+     * hand the match to AID 1 — reddening this test.
+     */
+    public function test_ranking_laws_apply_per_title_within_multi_title_entries(): void
+    {
+        $manager = $this->createManagerWithIndex([
+            // 'Bebop' is 5 chars: 600-2=598, then 600-5=595, then 800-22=778.
+            ['aid' => 1, 'titles' => [['title' => 'MyBebop', 'type' => 'main', 'lang' => 'en']]],
+            ['aid' => 2, 'titles' => [
+                ['title' => 'Star Bebop', 'type' => 'syn', 'lang' => 'en'],
+                ['title' => 'Bebop Chronicles of America', 'type' => 'main', 'lang' => 'en'],
+            ]],
+        ]);
+
+        $this->assertSame(2, $manager->search('Bebop'));
+        $this->assertSame(3, $this->lastScanTitleVisits($manager), 'the winner is the third title visited — no early exit below 800');
     }
 
     /**

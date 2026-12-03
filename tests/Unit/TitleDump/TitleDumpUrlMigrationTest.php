@@ -441,9 +441,11 @@ final class TitleDumpUrlMigrationTest extends TestCase
 }
 
 /**
- * PSR-11 container that exposes nothing — onEnable() never consults it (the
- * old registerWithMetadataManager() sniffing path was removed as finding
- * phlix-anidb-008), so the migration tests run without any I/O.
+ * PSR-11 container that exposes nothing — every get() is a NotFoundException,
+ * so onEnable()'s single sanctioned logger-seam probe (phlix-anidb-058) must
+ * miss and degrade silently; the old registerWithMetadataManager() sniffing
+ * path was removed as finding phlix-anidb-008, so the migration tests run
+ * without any I/O.
  *
  * @internal Test fixture only.
  */

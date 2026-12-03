@@ -12,6 +12,7 @@ namespace Phlix\Anidb\TitleDump;
 
 use Phlix\Anidb\AnimeResponseParser;
 use Phlix\Anidb\Udp\UdpClient;
+use Psr\Log\LoggerInterface;
 use RuntimeException;
 use Workerman\Http\Client;
 
@@ -402,6 +403,13 @@ final class TitleDumpIndexer
     private $httpClient;
 
     /**
+     * PSR-3 seam (phlix-anidb-058): host log channel when injected, null
+     * until then. Null keeps the historical error_log sink — zero behavior
+     * change for hosts that never wire a logger.
+     */
+    private ?LoggerInterface $logger = null;
+
+    /**
      * @param string      $cacheDir     Directory to store the index file.
      * @param string      $titleDumpUrl http(s) URL to anime-titles.dat.gz. An
      *     http URL constructs (the scheme guard below admits it) but every
@@ -410,6 +418,8 @@ final class TitleDumpIndexer
      * @param callable|null $httpClient Injectable HTTP client. Defaults to a
      *     non-blocking Workerman\Http\Client wrapper. The callable receives (url, callback)
      *     where callback is invoked with raw gzipped bytes or null on failure.
+     * @param LoggerInterface|null $logger PSR-3 seam (phlix-anidb-058);
+     *     null → the historical error_log sink.
      *
      * @throws RuntimeException If $titleDumpUrl does not use the http or https scheme.
      */
@@ -417,6 +427,7 @@ final class TitleDumpIndexer
         string $cacheDir,
         string $titleDumpUrl,
         ?callable $httpClient = null,
+        ?LoggerInterface $logger = null,
     ) {
         // Scheme policy (review M-ANIDB-28): this URL is fetched with no
         // authentication and its body is written into the plugin cache, so it
@@ -435,7 +446,47 @@ final class TitleDumpIndexer
 
         $this->cacheDir = $cacheDir;
         $this->titleDumpUrl = $titleDumpUrl;
-        $this->httpClient = $httpClient ?? self::defaultHttpClient(...);
+        $this->httpClient = $httpClient ?? function (string $fetchUrl, callable $onResult) use ($logger): void {
+            self::defaultHttpClient($fetchUrl, $onResult, $logger);
+        };
+        $this->logger = $logger;
+    }
+
+    /**
+     * Arm (or disarm with null) the PSR-3 channel after construction — the
+     * title-dump manager forwards the host logger the provider adopted in
+     * onEnable(), which can land after an indexer was already built.
+     */
+    public function setLogger(?LoggerInterface $logger): void
+    {
+        $this->logger = $logger;
+    }
+
+    /**
+     * Single degradation sink (phlix-anidb-058): PSR-3 warning when armed
+     * (every message here is a handled degradation or refusal notice),
+     * error_log otherwise. Message expressions are byte-ident to the
+     * pre-seam calls.
+     */
+    private function logNotice(string $message): void
+    {
+        self::notice($message, $this->logger);
+    }
+
+    /**
+     * Static arm (phlix-anidb-058): defaultHttpClient is private static (it
+     * is bound at construction) and its loop callbacks are static closures —
+     * this is the sink they reach; the instance view above forwards here.
+     */
+    private static function notice(string $message, ?LoggerInterface $logger): void
+    {
+        if ($logger !== null) {
+            $logger->warning($message);
+
+            return;
+        }
+
+        error_log($message);
     }
 
     /**
@@ -739,7 +790,7 @@ final class TitleDumpIndexer
 
             return $this->doDownloadAndIndex();
         } catch (\Throwable $failure) {
-            error_log(sprintf(
+            $this->logNotice(sprintf(
                 'TitleDumpIndexer: deferred download attempt threw %s: %s '
                 . '(treated as a failed attempt; marker kept as retry floor)',
                 $failure::class,
@@ -1050,7 +1101,7 @@ final class TitleDumpIndexer
         // on. Every other path keeps the M-ANIDB-19 pathForLog() default. The
         // line states the action, never a copy-paste destructive command: the
         // operator picks the tool once they have looked at what is there.
-        error_log(sprintf(
+        $this->logNotice(sprintf(
             'TitleDumpIndexer: STALLED — the AniDB title-dump in-flight marker is %s, not a '
             . 'regular file, so no worker can ever claim it and the title dump will never update '
             . 'again. The cache directory "%s" itself is healthy, and nothing in Phlix creates this '
@@ -1359,7 +1410,7 @@ final class TitleDumpIndexer
 
         self::$refusalLogged = true;
 
-        error_log(sprintf(
+        $this->logNotice(sprintf(
             'TitleDumpIndexer: REFUSING to download the AniDB title dump — the cache directory "%s" '
             . 'will not accept the in-flight marker "%s". A directory that cannot hold the marker '
             . 'cannot hold title_index.json either, so the download would be useless work. '
@@ -1429,7 +1480,7 @@ final class TitleDumpIndexer
             // leave the file for the TTL rather than risk deleting a live
             // owner's claim. The index is already written at this point; the
             // cost is at most one TTL window of deferred refresh.
-            error_log(
+            $this->logNotice(
                 'TitleDumpIndexer: RELEASE-UNPROVED - releasing the in-flight marker without a '
                 . 'claim identity; leaving it for the TTL to expire',
             );
@@ -1448,7 +1499,7 @@ final class TitleDumpIndexer
             // Not ours any more — a later reclaim (fresh mtime) or a replaced
             // file (fresh inode) owns the path now. Needs a TTL-crossing
             // overlap to log at all, so there is no storm risk.
-            error_log(sprintf(
+            $this->logNotice(sprintf(
                 'TitleDumpIndexer: RELEASE-SKIPPED - the in-flight marker %s no longer carries '
                 . "this attempt's claim identity; leaving it to its current owner",
                 self::pathForLog($marker),
@@ -1488,7 +1539,7 @@ final class TitleDumpIndexer
             // only (settings values can embed credentials); once per attempt,
             // and the failed attempt keeps its in-flight marker, so the TTL
             // retry floor bounds how often this line can repeat.
-            error_log(sprintf(
+            $this->logNotice(sprintf(
                 'TitleDumpIndexer: REFUSING download — title_dump_url uses cleartext HTTP (http://%s). '
                 . 'The dump feeds every worker\'s title index and an HTTP leg has no certificate to verify. '
                 . 'Point title_dump_url at an HTTPS mirror, or set %s=1 if your mirror truly has no HTTPS.',
@@ -1526,7 +1577,7 @@ final class TitleDumpIndexer
             // message in defaultHttpClient's error arm, or its off-loop
             // refusal); this names WHICH stage refused so the log lines
             // correlate.
-            error_log('TitleDumpIndexer: download attempt received no response body — see the fetch error above if one was logged');
+            $this->logNotice('TitleDumpIndexer: download attempt received no response body — see the fetch error above if one was logged');
             $this->settleAttempt(false);
 
             return;
@@ -1537,7 +1588,7 @@ final class TitleDumpIndexer
         // means a wrong/malicious endpoint, never a truncated good file.
         $bodyBytes = strlen($fetchResult);
         if ($bodyBytes > self::MAX_DOWNLOAD_BYTES) {
-            error_log(sprintf(
+            $this->logNotice(sprintf(
                 'TitleDumpIndexer: REFUSING response — body is %s (%d bytes), over the %s (%d-byte) compressed-download cap.',
                 self::mebibytes($bodyBytes),
                 $bodyBytes,
@@ -1552,14 +1603,14 @@ final class TitleDumpIndexer
 
         $decoded = @gzdecode($fetchResult, self::MAX_DECOMPRESSED_BYTES);
         if ($decoded === false) {
-            error_log('TitleDumpIndexer: REFUSING response — body is not valid gzip data (corrupt transfer or wrong endpoint)');
+            $this->logNotice('TitleDumpIndexer: REFUSING response — body is not valid gzip data (corrupt transfer or wrong endpoint)');
             $this->settleAttempt(false);
 
             return;
         }
 
         if (strlen($decoded) >= self::MAX_DECOMPRESSED_BYTES) {
-            error_log(sprintf(
+            $this->logNotice(sprintf(
                 'TitleDumpIndexer: REFUSING response — decompressed size reached the %s (%d-byte) cap (gzip bomb or truncated dump).',
                 self::mebibytes(self::MAX_DECOMPRESSED_BYTES),
                 self::MAX_DECOMPRESSED_BYTES,
@@ -1578,7 +1629,7 @@ final class TitleDumpIndexer
             // marker, and — fresh mtime and all — leave offline title lookup
             // dead for a full MAX_AGE_SECONDS. Fail the attempt instead; the
             // held marker's TTL stands as the retry floor.
-            error_log('TitleDumpIndexer: REFUSING response — parsed zero valid entries from the decompressed body (empty or unrecognized dump)');
+            $this->logNotice('TitleDumpIndexer: REFUSING response — parsed zero valid entries from the decompressed body (empty or unrecognized dump)');
             $this->settleAttempt(false);
 
             return;
@@ -1749,7 +1800,7 @@ final class TitleDumpIndexer
             // records regardless of where the breach lands; a breach refuses
             // the WHOLE dump (return [] with no partial index), never truncates.
             if (++$acceptedRecords > $recordCeiling) {
-                error_log(sprintf(
+                $this->logNotice(sprintf(
                     'TitleDumpIndexer: REFUSING the dump — it carries more than %d title records (ceiling breached at record %d); nothing is written.',
                     $recordCeiling,
                     $acceptedRecords,
@@ -1770,7 +1821,7 @@ final class TitleDumpIndexer
         }
 
         if ($refusedLongLines > 0) {
-            error_log(sprintf(
+            $this->logNotice(sprintf(
                 'TitleDumpIndexer: REFUSING %d dump line(s) longer than %d bytes.',
                 $refusedLongLines,
                 self::MAX_LINE_BYTES,
@@ -1780,7 +1831,7 @@ final class TitleDumpIndexer
         if ($refusedAidLines > 0) {
             // Count and ceiling only — never the violating line content, which
             // is untrusted dump data (log-injection class).
-            error_log(sprintf(
+            $this->logNotice(sprintf(
                 'TitleDumpIndexer: REFUSING %d dump lines whose AID column is malformed or out-of-range (ceiling %d).',
                 $refusedAidLines,
                 self::MAX_AID,
@@ -1790,7 +1841,7 @@ final class TitleDumpIndexer
         if ($refusedShortLines > 0) {
             // phlix-anidb-048: loud-drop law — count and reason only, the
             // dropped content never reaches the log.
-            error_log(sprintf(
+            $this->logNotice(sprintf(
                 'TitleDumpIndexer: REFUSING %d dump line(s) with fewer than 4 pipe-delimited fields (malformed or truncated records).',
                 $refusedShortLines,
             ));
@@ -1831,7 +1882,8 @@ final class TitleDumpIndexer
      * B5: Now uses callback-based async pattern to avoid blocking the event loop.
      *
      * The seam is unconditionally callable: the constructor coalesces an
-     * absent injection to `defaultHttpClient(...)` (a first-class callable),
+     * absent injection to a closure forwarding to `defaultHttpClient(...)`
+     * with the PSR-3 seam (phlix-anidb-058),
      * and that default reports failure as `$onResult(null)` itself whenever it
      * cannot fetch — no Workerman runtime in the process, or classes present
      * but no pumping loop (S-anidb-11 refusals) — so there is no "client is
@@ -1850,7 +1902,7 @@ final class TitleDumpIndexer
         // credentials). The warning sits at this seam so it fires for every
         // transport, production client and injected fakes alike.
         if (!self::isHttpsUrl($this->titleDumpUrl)) {
-            error_log(
+            $this->logNotice(
                 'TitleDumpIndexer: WARNING — title dump fetch over cleartext HTTP (http://'
                 . self::hostForLog($this->titleDumpUrl)
                 . ') — allowed only because ' . self::ALLOW_HTTP_DUMP_MIRROR_ENV . '=1 is set; '
@@ -1951,7 +2003,7 @@ final class TitleDumpIndexer
             // file_put_contents(mixed) then wrote a 0-byte file whose return of 0
             // read back as `0 !== false` → SUCCESS. An index we cannot encode is
             // a failed attempt, loudly — never a persisted empty success.
-            error_log('TitleDumpIndexer: REFUSING write — title index could not be JSON-encoded: ' . $exception->getMessage());
+            $this->logNotice('TitleDumpIndexer: REFUSING write — title index could not be JSON-encoded: ' . $exception->getMessage());
 
             return false;
         }
@@ -1961,7 +2013,7 @@ final class TitleDumpIndexer
         // reaches here) and names only the basename, per the M-ANIDB-19
         // path-privacy rule.
         if (is_link($indexFile)) {
-            error_log(sprintf(
+            $this->logNotice(sprintf(
                 'TitleDumpIndexer: REFUSING write — the index path "%s" is a symbolic link and writing through it '
                 . 'would follow the redirect. Remove the link to resume title-dump updates. '
                 . '(Set PHLIX_ANIDB_DEBUG=1 to log full paths.)',
@@ -1976,7 +2028,7 @@ final class TitleDumpIndexer
         $tempFile = $dir . '/title_index.json.' . bin2hex(random_bytes(8)) . '.tmp';
 
         if (@file_put_contents($tempFile, $json) === false) {
-            error_log('TitleDumpIndexer: REFUSING write — could not create the temporary index file in the cache directory.');
+            $this->logNotice('TitleDumpIndexer: REFUSING write — could not create the temporary index file in the cache directory.');
 
             return false;
         }
@@ -1990,7 +2042,7 @@ final class TitleDumpIndexer
             // The swap failed (directory raced into read-only, disk full at
             // the last step) — do not litter the cache dir for the retries.
             @unlink($tempFile);
-            error_log('TitleDumpIndexer: REFUSING write — the temporary index could not be renamed into place.');
+            $this->logNotice('TitleDumpIndexer: REFUSING write — the temporary index could not be renamed into place.');
 
             return false;
         }
@@ -2033,20 +2085,21 @@ final class TitleDumpIndexer
      *
      * @param string                $url       URL to fetch.
      * @param callable(?string): void $onResult Callback invoked EXACTLY ONCE with raw gzipped bytes or null.
+     * @param LoggerInterface|null    $logger  phlix-anidb-058 seam; null = error_log.
      */
-    private static function defaultHttpClient(string $url, callable $onResult): void
+    private static function defaultHttpClient(string $url, callable $onResult, ?LoggerInterface $logger = null): void
     {
         // No blocking fallback, and no wait: Workerman\Http\Client on a
         // pumping loop is the ONLY shape in which this fetch can complete.
         if (!class_exists(Client::class) || !self::workermanIsPumping()) {
-            error_log(sprintf(
+            self::notice(sprintf(
                 'TitleDumpIndexer: dump fetch over %s refused — %s; an async request cannot complete without one, '
                 . 'and it is refused rather than waited for (S-anidb-11: this replaces the 60 s busy-poll that occupied the worker).',
                 self::hostForLog($url),
                 class_exists(Client::class)
                     ? 'no Workerman event loop is pumping in this process'
                     : 'the Workerman HTTP client is not in the runtime',
-            ));
+            ), $logger);
             $onResult(null);
 
             return;
@@ -2084,7 +2137,7 @@ final class TitleDumpIndexer
 
         $gate['deadline'] = \Workerman\Timer::add(
             (float) self::HTTP_TIMEOUT_SECONDS,
-            static function () use (&$gate, $startNs, $url, $settle): void {
+            static function () use (&$gate, $startNs, $url, $settle, $logger): void {
                 if ($gate['settled']) {
                     return;
                 }
@@ -2093,12 +2146,12 @@ final class TitleDumpIndexer
                 // (phlix-anidb-040): hrtime, not time().
                 $elapsedSeconds = (hrtime(true) - $startNs) / 1_000_000_000;
 
-                error_log(sprintf(
+                self::notice(sprintf(
                     'TitleDumpIndexer: dump fetch over %s hit its %d s wall-clock deadline after %.3f s — no response; settling the attempt as failed.',
                     self::hostForLog($url),
                     self::HTTP_TIMEOUT_SECONDS,
                     $elapsedSeconds,
-                ));
+                ), $logger);
 
                 $settle(null);
             },
@@ -2112,16 +2165,16 @@ final class TitleDumpIndexer
                     $body = (string) $response->getBody();
                     $settle($body !== '' ? $body : null);
                 },
-                'error' => static function ($exception) use ($settle): void {
+                'error' => static function ($exception) use ($settle, $logger): void {
                     // Log the concrete upstream cause (review M-ANIDB-19): class +
                     // message. Workerman\Http\Client passes the Throwable; a
                     // transport error without one is still recorded, never swallowed.
-                    error_log(sprintf(
+                    self::notice(sprintf(
                         'TitleDumpIndexer: dump fetch failed — %s',
                         $exception instanceof \Throwable
                             ? $exception::class . ': ' . $exception->getMessage()
                             : 'unspecified transport error',
-                    ));
+                    ), $logger);
                     $settle(null);
                 },
             ]);

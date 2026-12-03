@@ -27,6 +27,7 @@ use Phlix\Anidb\Udp\WaiterInterface;
 use Phlix\Shared\Metadata\MetadataSourceInterface;
 use Phlix\Shared\Plugin\LifecycleInterface;
 use Psr\Container\ContainerInterface;
+use Psr\Log\LoggerInterface;
 
 /**
  * AniDB metadata provider plugin for Phlix.
@@ -228,6 +229,15 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
     private ?UdpCoordinatorInterface $udpCoordinator = null;
 
     /**
+     * phlix-anidb-058: PSR-3 seam. Null until a logger is injected or adopted
+     * from the host container in onEnable(); while null every notice falls back
+     * to the historical error_log sink (zero behavior change for un-armed
+     * hosts). Never a retained container reference — see onEnable()'s M-ANIDB-20
+     * note (review anidb srphp: a stored container is a dead write).
+     */
+    private ?LoggerInterface $logger = null;
+
+    /**
      * Per-instance, per-AID memo of mapped fetchAnimeMetadata() results.
      *
      * Staleness note: a resident worker keeps this object alive for its whole
@@ -301,6 +311,10 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
      * @param callable|null $clock Seam for tests: drives the metadata memo TTL
      *     (phlix-anidb-033). Defaults to the wall clock; inject a fake to age
      *     memo entries honestly instead of poking the private memo array.
+     * @param LoggerInterface|null $logger phlix-anidb-058: PSR-3 seam for the
+     *     plugin's degradation notices (adopted by the host loader via the
+     *     LoggerInterface container binding, or injected directly in tests).
+     *     Null keeps the historical error_log sink — zero behavior change.
      */
     public function __construct(
         array $settings,
@@ -313,6 +327,7 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
         ?UdpClient $udpSession = null,
         ?string $cacheDir = null,
         ?callable $clock = null,
+        ?LoggerInterface $logger = null,
     ) {
         // One-shot fix-up of a stored `title_dump_url` (SM-0.3). This is the
         // single choke point through which the host delivers persisted
@@ -346,10 +361,11 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
         // AUTH-time safety net, and construction must not hard-fail without
         // them); a PRESENT wrong type is reported once, loudly, value-free
         // (api_key is secret material), and falls back to its default.
+        $this->logger = $logger;
         $this->settings = $settings;
-        $this->settings['username'] = self::normalizeCredential($settings, 'username');
-        $this->settings['api_key'] = self::normalizeCredential($settings, 'api_key');
-        $this->settings['use_title_dump'] = self::normalizeFlag($settings, 'use_title_dump', true);
+        $this->settings['username'] = self::normalizeCredential($settings, 'username', $logger);
+        $this->settings['api_key'] = self::normalizeCredential($settings, 'api_key', $logger);
+        $this->settings['use_title_dump'] = self::normalizeFlag($settings, 'use_title_dump', true, $logger);
         $this->settings['title_dump_url'] = $effectiveDumpUrl;
         $this->cacheDir = $this->resolveCacheDir($settings, $cacheDir);
         $this->clock = $clock ?? static fn (): float => (float) time();
@@ -385,7 +401,7 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
         // shares this same ledger through a pacing-only adapter — see
         // testCredentials() and LadderPacingCoordinator.
         $coordinator = $udpSession === null && $udpClient === null
-            ? new FileUdpCoordinator($this->cacheDir)
+            ? new FileUdpCoordinator($this->cacheDir, null, $logger)
             : null;
         $this->udpCoordinator = $coordinator;
         $this->udpSession = $udpSession ?? new UdpClient(
@@ -395,6 +411,7 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
             null,
             null,
             $coordinator,
+            logger: $logger,
         );
     }
 
@@ -403,14 +420,16 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
      * explicitly-null values are the fresh-install shape and pass through
      * silently as '' — UdpClient::requireCredentials() still refuses to AUTH
      * with them, descriptively, at use time. A PRESENT but wrongly-typed
-     * value is a misconfiguration: named once via error_log (type only —
-     * api_key is secret material and never reaches the log) and collapsed to
+     * value is a misconfiguration: reported once via the PSR-3 seam (the
+     * error_log sink until a host logger is armed — type only, api_key is
+     * secret material and never reaches the log) and collapsed to
      * '', so no hot path can warn again on it.
      *
      * @param array<string, mixed> $settings Raw host-delivered map.
      * @param string               $key      Declared credential key.
+     * @param LoggerInterface|null $logger   phlix-anidb-058 seam; null = error_log.
      */
-    private static function normalizeCredential(array $settings, string $key): string
+    private static function normalizeCredential(array $settings, string $key, ?LoggerInterface $logger = null): string
     {
         $value = $settings[$key] ?? null;
 
@@ -422,11 +441,11 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
             return $value;
         }
 
-        error_log(sprintf(
+        self::staticNotice(sprintf(
             'AnidbMetadataProvider: the %s setting must be a string; got %s — treated as unset.',
             $key,
             gettype($value),
-        ));
+        ), $logger);
 
         return '';
     }
@@ -443,8 +462,9 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
      * @param array<string, mixed> $settings Raw host-delivered map.
      * @param string               $key      Declared boolean key.
      * @param bool                 $default  plugin.json declared default.
+     * @param LoggerInterface|null $logger   phlix-anidb-058 seam; null = error_log.
      */
-    private static function normalizeFlag(array $settings, string $key, bool $default): bool
+    private static function normalizeFlag(array $settings, string $key, bool $default, ?LoggerInterface $logger = null): bool
     {
         $value = $settings[$key] ?? null;
 
@@ -459,16 +479,40 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
         $coerced = filter_var($value, FILTER_VALIDATE_BOOLEAN, FILTER_NULL_ON_FAILURE);
 
         if ($coerced === null) {
-            error_log(sprintf(
+            self::staticNotice(sprintf(
                 'AnidbMetadataProvider: the %s setting must be a boolean; got %s — falling back to the declared default.',
                 $key,
                 gettype($value),
-            ));
+            ), $logger);
 
             return $default;
         }
 
         return $coerced;
+    }
+
+    /**
+     * phlix-anidb-058: the single PSR-3 sink shared by every notice in this
+     * class (instance and static arms). A warning carries the message when a
+     * logger is armed — every site is a handled degradation notice — and the
+     * historical error_log sink stays for un-armed hosts (zero behavior
+     * change by construction). Message expressions stay byte-ident.
+     */
+    private static function staticNotice(string $message, ?LoggerInterface $logger): void
+    {
+        if ($logger !== null) {
+            $logger->warning($message);
+
+            return;
+        }
+
+        error_log($message);
+    }
+
+    /** Instance view of {@see self::staticNotice()}. */
+    private function logNotice(string $message): void
+    {
+        self::staticNotice($message, $this->logger);
     }
 
     /**
@@ -486,23 +530,43 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
      * host-wide and shares the pacing ledger; non-owners never open a socket
      * and fall back to the title dump. See docs/UDP_SINGLE_OWNER_DESIGN.md.
      *
-     * The wire step: construct the title-dump manager seam (no download).
-     * Host-side registration of this plugin's typed source is done by the
-     * server's PluginLoader::enable() via the {@see MetadataSourceInterface}
-     * triad below — the plugin itself never touches the container.
+     * The wire step: adopt the host's PSR-3 logger (the seam ONLY — the
+     * container is never stored) and construct the title-dump manager seam
+     * (no download). Host-side registration of this plugin's typed source is
+     * done by the server's PluginLoader::enable() via the
+     * {@see MetadataSourceInterface} triad below — the plugin still never
+     * retains a container reference.
      *
-     * @param ContainerInterface $container Host PSR-11 container (unused by
-     *     this hook; kept for the LifecycleInterface contract).
+     * @param ContainerInterface $container Host PSR-11 container, consulted
+     *     ONLY for the LoggerInterface seam (phlix-anidb-058); never stored.
      *
      * @return void
      */
     public function onEnable(ContainerInterface $container): void
     {
-        // The container is deliberately NOT consulted or stored: the host
-        // registers this source through the typed MetadataSourceInterface
-        // contract in PluginLoader::enable(), and nothing in this class reads
-        // a retained container (phpstan's property.onlyWritten would report a
-        // dead write — review M-ANIDB-20).
+        // phlix-anidb-058: the container is consulted for the logger seam
+        // ONLY and is never stored (review M-ANIDB-20 stays: a retained
+        // container is a dead write). Host registration of this source runs
+        // through the typed MetadataSourceInterface contract regardless.
+        // A miss is silent by design: null keeps the error_log sink, so a
+        // container without a LoggerInterface binding behaves exactly like
+        // every pre-seam host.
+        if ($this->logger === null) {
+            try {
+                $adopted = $container->get(LoggerInterface::class);
+            } catch (\Throwable) {
+                $adopted = null;
+            }
+
+            if ($adopted instanceof LoggerInterface) {
+                $this->logger = $adopted;
+                $this->udpSession->setLogger($adopted);
+
+                if ($this->udpCoordinator instanceof FileUdpCoordinator) {
+                    $this->udpCoordinator->setLogger($adopted);
+                }
+            }
+        }
 
         // Construct the title-dump manager seam WITHOUT touching the network or
         // disk. The download + index load are deferred to ensureConnected().
@@ -511,6 +575,12 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
                 $this->cacheDir,
                 $this->settings['title_dump_url'],
             );
+        }
+
+        // Arm the manager — freshly built or injected before any logger
+        // existed — with the seam resolved above.
+        if ($this->logger !== null) {
+            $this->titleDumpManager?->setLogger($this->logger);
         }
     }
 
@@ -563,7 +633,7 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
             $this->udpSession->open();
             $this->connected = true;
         } catch (\RuntimeException $failure) {
-            error_log(sprintf(
+            $this->logNotice(sprintf(
                 'AnidbMetadataProvider: UDP open() failed (%s); provider degrades to title-dump matching for this pass',
                 $failure->getMessage(),
             ));
@@ -1098,10 +1168,10 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
         ?UdpCoordinatorInterface $coordinator = null,
     ): array {
         $username = array_key_exists('username', $submitted)
-            ? self::normalizeCredential($submitted, 'username')
+            ? self::normalizeCredential($submitted, 'username', $this->logger)
             : '';
         $apiKey = array_key_exists('api_key', $submitted)
-            ? self::normalizeCredential($submitted, 'api_key')
+            ? self::normalizeCredential($submitted, 'api_key', $this->logger)
             : '';
         $username = $username !== '' ? $username : $this->settings['username'];
         $apiKey = $apiKey !== '' ? $apiKey : $this->settings['api_key'];
@@ -1173,6 +1243,7 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
                     ? new LadderPacingCoordinator($effectiveCoordinator)
                     : null,
                 $clock,
+                logger: $this->logger,
             );
             $this->credentialTestSession = $session;
             $this->credentialTestSessionCreds = $pair;
@@ -1198,7 +1269,7 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
             // Anything outside the UDP stack's documented throw set: the
             // socket state is unknowable, so the ladder is torn down (the
             // next press rebuilds) and only the log line carries detail.
-            error_log(sprintf(
+            $this->logNotice(sprintf(
                 'AnidbMetadataProvider::testCredentials: unexpected failure: %s',
                 $unexpected->getMessage(),
             ));
@@ -1218,7 +1289,7 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
             // The credentials ARE proven by the accepted AUTH; a failed
             // LOGOUT only means the session ages out idle (35 min).
             $closing = '; the closing LOGOUT did not complete (the session ages out after idle)';
-            error_log(sprintf(
+            $this->logNotice(sprintf(
                 'AnidbMetadataProvider::testCredentials: closing LOGOUT failed: %s',
                 $logoutFailure->getMessage(),
             ));
@@ -1247,7 +1318,7 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
         try {
             $this->credentialTestSession->close();
         } catch (\Throwable $failure) {
-            error_log(sprintf(
+            $this->logNotice(sprintf(
                 'AnidbMetadataProvider::closeCredentialTestSession: ladder close failed: %s',
                 $failure->getMessage(),
             ));
@@ -1280,7 +1351,7 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
      */
     private function logUdpBoundaryFailure(\RuntimeException $failure, string $entryPoint): void
     {
-        error_log(sprintf(
+        $this->logNotice(sprintf(
             'AnidbMetadataProvider::%s degraded to its empty result after a UDP stack failure: %s',
             $entryPoint,
             $failure->getMessage(),

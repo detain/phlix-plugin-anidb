@@ -10,6 +10,8 @@ declare(strict_types=1);
 
 namespace Phlix\Anidb\TitleDump;
 
+use Psr\Log\LoggerInterface;
+
 /**
  * Manages the AniDB title dump index for fast offline title→AID lookups.
  *
@@ -157,6 +159,14 @@ final class TitleDumpManager
     private $clock;
 
     /**
+     * PSR-3 seam (phlix-anidb-058): armed by the provider's onEnable() and
+     * forwarded to the lazily-built indexer. The manager's OWN three log
+     * statements stay on error_log (outside this step's scope); only the
+     * indexer seam is wired through here.
+     */
+    private ?LoggerInterface $logger = null;
+
+    /**
      * @param string                           $cacheDir     Directory for cached index file.
      * @param string                           $titleDumpUrl URL to anime-titles.dat.gz
      *     (https; http only behind {@see TitleDumpIndexer::ALLOW_HTTP_DUMP_MIRROR_ENV}).
@@ -190,7 +200,20 @@ final class TitleDumpManager
             $this->cacheDir,
             $this->titleDumpUrl,
             $this->httpClient,
+            $this->logger,
         );
+    }
+
+    /**
+     * Arm (or disarm with null) the PSR-3 channel (phlix-anidb-058) and pass
+     * it down to the indexer — covering both a not-yet-built indexer (the
+     * lazily-built one adopts the stored seam) and one already built (the
+     * indexer's own setter).
+     */
+    public function setLogger(?LoggerInterface $logger): void
+    {
+        $this->logger = $logger;
+        $this->indexer?->setLogger($logger);
     }
 
     /**

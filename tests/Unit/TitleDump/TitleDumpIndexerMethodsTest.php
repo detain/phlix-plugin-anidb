@@ -124,9 +124,14 @@ final class TitleDumpIndexerMethodsTest extends TestCase
         $this->assertSame($dir . '/title_index.json', $result);
     }
 
-    public function test_default_http_client_returns_null_when_workerman_unavailable(): void
+    public function test_default_http_client_returns_null_when_loop_not_pumping(): void
     {
-        // When Workerman\Client is not available, defaultHttpClient should invoke callback with null
+        // S-anidb-11 refusal: with no pumping Workerman event loop in this
+        // process, defaultHttpClient refuses the fetch immediately and invokes
+        // the callback with null — no wait, no worker parked. (The retired
+        // premise was "Workerman\Http\Client absent from the runtime"; the
+        // runtime now has the class — require-dev since S-anidb-11 — and the
+        // honest arm is the pumping check.)
         $dir = $this->makeTmpDir();
         $indexer = new TitleDumpIndexer($dir, 'http://example.com/test.gz');
 
@@ -141,7 +146,7 @@ final class TitleDumpIndexerMethodsTest extends TestCase
         // Call the private static method directly
         $method->invoke(null, 'http://example.com/test.gz', $callback);
 
-        // When Client class doesn't exist, callback is invoked with null
+        // Off-loop refusal delivers null exactly once.
         $this->assertNull($receivedResult);
     }
 
@@ -175,12 +180,13 @@ final class TitleDumpIndexerMethodsTest extends TestCase
 
     /**
      * The seam can never be null (review anidb__srphp item 9 cure): passing
-     * null at construction coalesces to the default transport, which — with
-     * Workerman\Http\Client absent from this test runtime — reports failure
-     * as `null` to the callback. Same observable contract as before the dead
-     * "httpClient === null" branch was removed; the name now tells the truth.
+     * null at construction coalesces to the default transport, which — outside
+     * a pumping Workerman loop — refuses the fetch immediately and reports
+     * failure as `null` to the callback. Same observable contract as before
+     * the dead "httpClient === null" branch was removed; the name now tells
+     * the truth.
      */
-    public function test_fetch_without_injection_yields_null_via_default_transport_without_workerman(): void
+    public function test_fetch_without_injection_yields_null_via_default_transport_off_loop(): void
     {
         $dir = $this->makeTmpDir();
 

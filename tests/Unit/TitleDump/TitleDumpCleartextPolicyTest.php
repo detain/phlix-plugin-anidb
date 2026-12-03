@@ -64,16 +64,10 @@ final class TitleDumpCleartextPolicyTest extends TestCase
         );
     }
 
-    public function test_defaultHttpClientActuallyUsesTheOptionSet(): void
-    {
-        $source = (string) file_get_contents(dirname(__DIR__, 3) . '/src/TitleDump/TitleDumpIndexer.php');
-
-        $this->assertStringContainsString(
-            '$client->request($url, self::dumpRequestOptions() + [',
-            $source,
-            'M-ANIDB-10: the redirect cap is theater unless defaultHttpClient hands it to the client'
-        );
-    }
+    // The retired source-grep pin ("...ActuallyUsesTheOptionSet") lives on as
+    // BEHAVIOR in tests/Unit/TitleDump/TitleDumpAsyncTransportTest.php: the
+    // request recorded by the async-client double must carry the merged
+    // dumpRequestOptions() — S-anidb-11.
 
     /**
      * Run one download attempt through the private seam and report whether the

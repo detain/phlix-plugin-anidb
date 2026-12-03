@@ -109,15 +109,8 @@ final class TitleDumpHttpClientConfigTest extends TestCase
         TitleDumpIndexer::httpClientConfig('https://anidb.net/api/anime-titles.dat.gz');
     }
 
-    public function test_defaultHttpClientActuallyConsumesTheStrictConfig(): void
-    {
-        // Wiring pin: a correct, never-used config method is security theater.
-        $source = (string) file_get_contents(dirname(__DIR__, 3) . '/src/TitleDump/TitleDumpIndexer.php');
-
-        $this->assertStringContainsString(
-            'new Client(self::httpClientConfig($url))',
-            $source,
-            'M-ANIDB-08: defaultHttpClient must construct the Workerman client WITH the strict context'
-        );
-    }
+    // The retired source-grep pin ("...ActuallyConsumesTheStrictConfig") lives
+    // on as BEHAVIOR in tests/Unit/TitleDump/TitleDumpAsyncTransportTest.php:
+    // the async-client double records the exact constructor options, asserted
+    // against httpClientConfig() — S-anidb-11.
 }

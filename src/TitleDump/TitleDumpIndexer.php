@@ -250,9 +250,11 @@ final class TitleDumpIndexer
      * How long an in-flight marker is honoured before it is treated as stale
      * and reclaimed, in seconds.
      *
-     * MUST exceed the 60 s cooperative-wait budget in
-     * {@see defaultHttpClient()}, otherwise a legitimately slow download would
-     * be treated as abandoned and a second downloader would start alongside it.
+     * MUST exceed the {@see HTTP_TIMEOUT_SECONDS} fetch-deadline budget that
+     * {@see defaultHttpClient()} arms, otherwise a legitimately slow download
+     * would be treated as abandoned and a second downloader would start
+     * alongside it. (S-anidb-11 turned that budget from a busy-poll into a
+     * real event-loop deadline; the numeric law is unchanged.)
      *
      * The TTL has two jobs:
      *   1. a worker killed mid-download must not wedge the index permanently;
@@ -351,6 +353,26 @@ final class TitleDumpIndexer
      * machine a suspended body still owns.
      */
     private bool $deferredAttemptStarted = false;
+
+    /**
+     * S-anidb-11: per-attempt settle state.
+     *
+     * An attempt completes when its transport's callback lands — the instant
+     * {@see fetch()} returns for synchronous transports and every refusal arm,
+     * or later (response / deadline) for the real async client. These fields
+     * let synchronous callers observe an attempt that settled inside the
+     * callback chain, while a still-pending attempt keeps its in-flight guard
+     * held — and the marker with it — until its own settle runs. Reset at the
+     * start of every {@see runDeferredDownload()}; guarded so a double-settle
+     * is a no-op, never a second marker release.
+     */
+    private bool $attemptSettled = false;
+
+    /**
+     * Outcome recorded by the settle of the current or most recent attempt.
+     * Only meaningful once {@see $attemptSettled} is true.
+     */
+    private bool $attemptOutcome = false;
 
     /**
      * Schedulers in this process holding an armed, unfinished one-shot.
@@ -513,8 +535,12 @@ final class TitleDumpIndexer
         // synchronous fallback below.
         // The class_exists() leg is workermanIsPumping()'s own first check
         // restated at the call site: static analysis narrows class references
-        // through a literal guard it can see, and this plugin must not
-        // declare workerman/workerman as a dependency.
+        // through a literal guard it can see. The guard IS the coupling
+        // contract: production installs need no Workerman (the refusal arms in
+        // defaultHttpClient handle its absence), and the workerman packages in
+        // require-dev since S-anidb-11 exist only so CI resolves the real
+        // classes while tests exercise the async path against
+        // process-isolated doubles.
         if (class_exists(\Workerman\Timer::class) && self::workermanIsPumping()) {
             $timerId = \Workerman\Timer::add(self::DEFER_SECONDS, function (): void {
                 $this->runDeferredDownload();
@@ -634,8 +660,42 @@ final class TitleDumpIndexer
     }
 
     /**
+     * Single completion point for one download attempt.
+     *
+     * Replaces the old finally-block teardown in {@see
+     * runDeferredDownload()}: with a real off-loop fetch the attempt is NOT
+     * finished when that method returns — the response, the deadline, or a
+     * transport error completes it later, and the flag/deregistration/marker
+     * teardown must follow that completion, not the return.
+     *
+     * Exactly-once by construction: the transport itself guards its callback
+     * (deadline and response settle one or the other, never both — see
+     * {@see defaultHttpClient()}), and this method's own guard makes any other
+     * double-settle an inert no-op rather than a second marker release. The
+     * marker is released only on success (retry-floor law); failure leaves it
+     * for {@see IN_FLIGHT_TTL_SECONDS}.
+     */
+    private function settleAttempt(bool $succeeded): void
+    {
+        if ($this->attemptSettled) {
+            return;
+        }
+
+        $this->attemptSettled = true;
+        $this->attemptOutcome = $succeeded;
+        $this->downloadInFlight = false;
+        $this->deregisterDeferredTimer();
+
+        if ($succeeded) {
+            $this->releaseInFlightMarker();
+        }
+    }
+
+    /**
      * Body of the deferred download: re-check freshness, run the attempt, then
-     * always clear the in-flight state.
+     * settle the in-flight state exactly once — synchronously for injected and
+     * refusing transports, or, for the real async fetch, when the response or
+     * its deadline lands ({@see settleAttempt()}).
      *
      * The freshness re-check matters because time passes between arming the
      * timer and the callback firing — another worker sharing the cache dir may
@@ -656,25 +716,29 @@ final class TitleDumpIndexer
      * download was scheduled. The absorbed outcome is reported as the failed
      * attempt it is, so the marker keeps its TTL retry floor.
      *
-     * @return bool True on success (or when the index turned out to be fresh),
-     *     false on failure.
+     * @return bool True on success (or when the index turned out to be fresh,
+     *     or when a genuinely async fetch is still in flight — its final
+     *     outcome arrives later through the settle, matching the
+     *     scheduled-true contract of {@see downloadAndIndex()}), false on
+     *     failure.
      */
     private function runDeferredDownload(): bool
     {
-        $succeeded = false;
         $this->deferredAttemptStarted = true;
+        $this->attemptSettled = false;
+        $this->attemptOutcome = false;
 
         try {
             $indexFile = $this->indexFilePath();
 
-            $succeeded = is_file($indexFile) && !$this->isStale($indexFile)
-                ? true
-                : $this->doDownloadAndIndex();
+            if (is_file($indexFile) && !$this->isStale($indexFile)) {
+                $this->settleAttempt(true);
 
-            return $succeeded;
+                return true;
+            }
+
+            return $this->doDownloadAndIndex();
         } catch (\Throwable $failure) {
-            $succeeded = false;
-
             error_log(sprintf(
                 'TitleDumpIndexer: deferred download attempt threw %s: %s '
                 . '(treated as a failed attempt; marker kept as retry floor)',
@@ -682,14 +746,9 @@ final class TitleDumpIndexer
                 $failure->getMessage(),
             ));
 
-            return false;
-        } finally {
-            $this->downloadInFlight = false;
-            $this->deregisterDeferredTimer();
+            $this->settleAttempt(false);
 
-            if ($succeeded) {
-                $this->releaseInFlightMarker();
-            }
+            return false;
         }
     }
 
@@ -1412,16 +1471,18 @@ final class TitleDumpIndexer
     /**
      * Actual download and index implementation (called within Timer callback).
      *
-     * @return bool True on success, false on failure.
+     * S-anidb-11: the body-processing chain (null body, size caps, gzip,
+     * parse, write) moved into {@see processFetchedDump()}, which is the
+     * continuation handed to the transport. A synchronous transport still runs
+     * the whole chain before fetch() returns and the bool contract is
+     * unchanged; a genuinely async response completes the chain — and the
+     * attempt — later, from inside the event loop.
+     *
+     * @return bool True on success or while a real async fetch is still in
+     *     flight (final outcome via the settle), false on failure.
      */
     private function doDownloadAndIndex(): bool
     {
-        $fetchResult = null;
-
-        $onFetched = static function (?string $body) use (&$fetchResult): void {
-            $fetchResult = $body;
-        };
-
         if (!$this->schemeIsFetchable()) {
             // ANI-S9: default-deny a cleartext integrity source. Named by host
             // only (settings values can embed credentials); once per attempt,
@@ -1435,17 +1496,40 @@ final class TitleDumpIndexer
                 self::ALLOW_HTTP_DUMP_MIRROR_ENV,
             ));
 
+            $this->settleAttempt(false);
+
             return false;
         }
 
-        $this->fetch($onFetched);
+        $this->fetch(function (?string $body): void {
+            $this->processFetchedDump($body);
+        });
 
+        // fetch() has returned. An injected synchronous transport (every test
+        // fake, and both refusal arms of the default transport) already ran
+        // the chain and settled; the real async client has only just started.
+        return $this->attemptSettled ? $this->attemptOutcome : true;
+    }
+
+    /**
+     * The continuation of one download attempt: everything that happens to a
+     * fetched body, then the settle.
+     *
+     * Invoked exactly once per attempt by the transport callback; every arm
+     * ends in {@see settleAttempt()} so the in-flight flag and marker cannot
+     * be left dangling by whichever failure shape arrives.
+     */
+    private function processFetchedDump(?string $fetchResult): void
+    {
         if ($fetchResult === null) {
             // The transport layer logged the concrete cause (exception class and
-            // message in defaultHttpClient's error arm, or the absent-Workerman
-            // skip); this names WHICH stage refused so the log lines correlate.
+            // message in defaultHttpClient's error arm, or its off-loop
+            // refusal); this names WHICH stage refused so the log lines
+            // correlate.
             error_log('TitleDumpIndexer: download attempt received no response body — see the fetch error above if one was logged');
-            return false;
+            $this->settleAttempt(false);
+
+            return;
         }
 
         // Size caps (review M-ANIDB-28): refuse an oversize payload before it is
@@ -1461,13 +1545,17 @@ final class TitleDumpIndexer
                 self::MAX_DOWNLOAD_BYTES,
             ));
 
-            return false;
+            $this->settleAttempt(false);
+
+            return;
         }
 
         $decoded = @gzdecode($fetchResult, self::MAX_DECOMPRESSED_BYTES);
         if ($decoded === false) {
             error_log('TitleDumpIndexer: REFUSING response — body is not valid gzip data (corrupt transfer or wrong endpoint)');
-            return false;
+            $this->settleAttempt(false);
+
+            return;
         }
 
         if (strlen($decoded) >= self::MAX_DECOMPRESSED_BYTES) {
@@ -1477,7 +1565,9 @@ final class TitleDumpIndexer
                 self::MAX_DECOMPRESSED_BYTES,
             ));
 
-            return false;
+            $this->settleAttempt(false);
+
+            return;
         }
 
         $index = $this->parse($decoded);
@@ -1489,11 +1579,12 @@ final class TitleDumpIndexer
             // dead for a full MAX_AGE_SECONDS. Fail the attempt instead; the
             // held marker's TTL stands as the retry floor.
             error_log('TitleDumpIndexer: REFUSING response — parsed zero valid entries from the decompressed body (empty or unrecognized dump)');
+            $this->settleAttempt(false);
 
-            return false;
+            return;
         }
 
-        return $this->writeIndex($index);
+        $this->settleAttempt($this->writeIndex($index));
     }
 
     /**
@@ -1741,9 +1832,10 @@ final class TitleDumpIndexer
      *
      * The seam is unconditionally callable: the constructor coalesces an
      * absent injection to `defaultHttpClient(...)` (a first-class callable),
-     * and that default reports failure as `$onResult(null)` itself when
-     * Workerman\Http\Client is not in the runtime — so there is no
-     * "client is null" arm to guard here.
+     * and that default reports failure as `$onResult(null)` itself whenever it
+     * cannot fetch — no Workerman runtime in the process, or classes present
+     * but no pumping loop (S-anidb-11 refusals) — so there is no "client is
+     * null" arm to guard here.
      *
      * @param callable(?string): void $onResult Callback invoked with raw gzipped
      *     bytes or null on failure.
@@ -1915,74 +2007,134 @@ final class TitleDumpIndexer
     }
 
     /**
-     * Default non-blocking HTTP client using {@see \Workerman\Http\Client}.
+     * Default transport: a real off-loop async fetch via
+     * {@see \Workerman\Http\Client} — fire, arm a wall-clock deadline, return.
      *
-     * Uses the canonical cooperative-wait pattern from phlix-server/CLAUDE.md:
-     * fire the async request, then poll `usleep(1000)` until the success/error
-     * callback flips a done flag (or the 60 s max wait elapses). The socket
-     * read itself always happens inside Workerman's event loop, so this method
-     * never performs a synchronous socket read — but be honest about the rest:
-     * the busy-poll OCCUPIES the calling worker task for up to the full 60 s
-     * wait (wall-clock; `usleep` yields the CPU, not the worker). A fully
-     * non-blocking client is the open M-ANIDB-16 architecture question.
+     * S-anidb-11 closed the M-ANIDB-16 architecture question this method used
+     * to confess: the busy-poll that "occupied the calling worker for up to
+     * 60 s" — and, being a bare usleep loop that never pumped the very event
+     * loop its own callbacks lived on, could not even observe its own
+     * completion — is gone. Nothing here waits. The response, the transport
+     * error, or the one-shot deadline settles the continuation EXACTLY ONCE
+     * from inside the loop, and the download state machine in {@see
+     * doDownloadAndIndex()} completes through that continuation.
      *
-     * When the Workerman runtime is unavailable (unit tests / CLI), we return
-     * null immediately rather than falling back to a blocking
-     * `file_get_contents` — that fallback was the 60s boot-hang landmine
-     * (item-5c3, the 2026-07-18 prod revert). The download only ever runs on
-     * the lazy/deferred connect path, never at boot.
+     * Two honest refusals, neither of which waits:
+     *   - No Workerman runtime in this process: skip the download (the offline
+     *     index simply stays empty and the UDP path serves as fallback).
+     *     Never a blocking `file_get_contents` fallback — that was the 60 s
+     *     boot-hang landmine (item-5c3, the 2026-07-18 prod revert).
+     *   - Workerman classes present but no loop pumping ({@see
+     *     workermanIsPumping()}, phlix-anidb-053's question): an armed request
+     *     could never receive its response, so the fetch is refused NOW and
+     *     logged, instead of parking a worker for the whole wait budget. The
+     *     download only ever runs on the lazy/deferred connect path inside a
+     *     resident worker, never at boot.
      *
-     * @param string               $url      URL to fetch.
-     * @param callable(?string): void $onResult Callback with raw bytes or null.
+     * @param string                $url       URL to fetch.
+     * @param callable(?string): void $onResult Callback invoked EXACTLY ONCE with raw gzipped bytes or null.
      */
     private static function defaultHttpClient(string $url, callable $onResult): void
     {
-        // No blocking fallback: Workerman\Http\Client is the ONLY acceptable
-        // transport. Without the runtime, skip the download (offline index
-        // simply stays empty and the UDP path serves as fallback).
-        if (!class_exists(Client::class)) {
+        // No blocking fallback, and no wait: Workerman\Http\Client on a
+        // pumping loop is the ONLY shape in which this fetch can complete.
+        if (!class_exists(Client::class) || !self::workermanIsPumping()) {
+            error_log(sprintf(
+                'TitleDumpIndexer: dump fetch over %s refused — %s; an async request cannot complete without one, '
+                . 'and it is refused rather than waited for (S-anidb-11: this replaces the 60 s busy-poll that occupied the worker).',
+                self::hostForLog($url),
+                class_exists(Client::class)
+                    ? 'no Workerman event loop is pumping in this process'
+                    : 'the Workerman HTTP client is not in the runtime',
+            ));
             $onResult(null);
 
             return;
         }
 
-        /** @var array{done: bool, body: ?string} $state */
-        $state = ['done' => false, 'body' => null];
+        /**
+         * Exactly-once settle gate, shared by the response arms and the
+         * deadline: whichever lands first wins; Timer::del best-effort
+         * retires the deadline once a real response settles.
+         *
+         * @var array{settled: bool, deadline: int} $gate
+         */
+        $gate = ['settled' => false, 'deadline' => 0];
+        $startNs = hrtime(true);
+
+        $settle = static function (?string $body) use (&$gate, $onResult): void {
+            if ($gate['settled']) {
+                return;
+            }
+
+            $gate['settled'] = true;
+
+            if ($gate['deadline'] !== 0) {
+                \Workerman\Timer::del($gate['deadline']);
+            }
+
+            $onResult($body);
+        };
 
         // M-ANIDB-08: strict TLS verification is NOT the vendored default —
         // the pool's base context accepts any certificate unless the caller
         // overlays context.ssl, and the overlay replaces the whole ssl
         // sub-array (peer_name included). One source of truth: the config.
         $client = new Client(self::httpClientConfig($url));
-        $client->request($url, self::dumpRequestOptions() + [
-            'success' => static function ($response) use (&$state): void {
-                $body = (string) $response->getBody();
-                $state['body'] = $body !== '' ? $body : null;
-                $state['done'] = true;
-            },
-            'error' => static function ($exception) use (&$state): void {
-                // Log the concrete upstream cause (review M-ANIDB-19): class +
-                // message. Workerman\Http\Client passes the Throwable; a
-                // transport error without one is still recorded, never swallowed.
+
+        $gate['deadline'] = \Workerman\Timer::add(
+            (float) self::HTTP_TIMEOUT_SECONDS,
+            static function () use (&$gate, $startNs, $url, $settle): void {
+                if ($gate['settled']) {
+                    return;
+                }
+
+                // Wall-clock accounting per the monotonic-law posture
+                // (phlix-anidb-040): hrtime, not time().
+                $elapsedSeconds = (hrtime(true) - $startNs) / 1_000_000_000;
+
                 error_log(sprintf(
-                    'TitleDumpIndexer: dump fetch failed — %s',
-                    $exception instanceof \Throwable
-                        ? $exception::class . ': ' . $exception->getMessage()
-                        : 'unspecified transport error',
+                    'TitleDumpIndexer: dump fetch over %s hit its %d s wall-clock deadline after %.3f s — no response; settling the attempt as failed.',
+                    self::hostForLog($url),
+                    self::HTTP_TIMEOUT_SECONDS,
+                    $elapsedSeconds,
                 ));
-                $state['body'] = null;
-                $state['done'] = true;
+
+                $settle(null);
             },
-        ]);
+            [],
+            false, // ← $persistent = false: ONE-SHOT deadline. The attempt's own timer.
+        );
 
-        // Cooperative wait — yields to the event loop so other tasks proceed.
-        $waited  = 0.0;
-        $maxWait = 60.0;
-        while (!$state['done'] && $waited < $maxWait) {
-            usleep(1000); // 1ms
-            $waited += 0.001;
+        try {
+            $client->request($url, self::dumpRequestOptions() + [
+                'success' => static function ($response) use ($settle): void {
+                    $body = (string) $response->getBody();
+                    $settle($body !== '' ? $body : null);
+                },
+                'error' => static function ($exception) use ($settle): void {
+                    // Log the concrete upstream cause (review M-ANIDB-19): class +
+                    // message. Workerman\Http\Client passes the Throwable; a
+                    // transport error without one is still recorded, never swallowed.
+                    error_log(sprintf(
+                        'TitleDumpIndexer: dump fetch failed — %s',
+                        $exception instanceof \Throwable
+                            ? $exception::class . ': ' . $exception->getMessage()
+                            : 'unspecified transport error',
+                    ));
+                    $settle(null);
+                },
+            ]);
+        } catch (\Throwable $failure) {
+            // A synchronous throw from request setup is a programming/config
+            // fault, not a transport outcome: retire the armed deadline so it
+            // can never deliver a phantom timeout into a later attempt, then
+            // let the caller's phlix-anidb-003 absorption net report it
+            // exactly as it always has.
+            \Workerman\Timer::del($gate['deadline']);
+            $gate['settled'] = true;
+
+            throw $failure;
         }
-
-        $onResult($state['body']);
     }
 }

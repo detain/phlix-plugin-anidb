@@ -55,6 +55,11 @@ final class CooperativeWaiterAutodetectTest extends TestCase
         require_once self::FIXTURES . 'WorkermanTimerSpy.php';
         \Workerman\Timer::reset();
         \Workerman\Timer::$autoRun = false;
+        // S-anidb-11 turned detection on its head for honesty: a Workerman
+        // class merely INSTALLED (no pumping loop) is no longer selected —
+        // the real Timer::add throws outside a running environment, so only a
+        // pumped worker arms the timer. Drive the arm through the pump.
+        \Workerman\Worker::$globalEvent = new \stdClass();
         $waiter = new CooperativeWaiter();
 
         $done = false;
@@ -142,6 +147,9 @@ final class CooperativeWaiterAutodetectTest extends TestCase
     {
         require_once self::FIXTURES . 'WorkermanTimerSpy.php';
         \Workerman\Timer::reset();
+        // Pumped, per S-anidb-11 (see the one-shot test): the Workerman arm
+        // is selected only while the loop actually runs.
+        \Workerman\Worker::$globalEvent = new \stdClass();
         $waiter = new CooperativeWaiter();
 
         $detect = new \ReflectionMethod(CooperativeWaiter::class, 'detectSuspend');

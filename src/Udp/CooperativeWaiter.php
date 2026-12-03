@@ -61,8 +61,9 @@ final class CooperativeWaiter implements CooperativeWaiterInterface
      * @param (\Closure(float): void)|null $suspend Host-supplied "suspend the
      *     current Fiber for N seconds via the event loop" closure. Null
      *     auto-detects the pumping loop first: Workerman while its event loop
-     *     is initialized, then Revolt when present, then the Workerman Timer
-     *     arm whenever that class exists; none found means blocking fallback.
+     *     is initialized, then Revolt when present — never a workerman class
+     *     that is merely installed (S-anidb-11); none found means blocking
+     *     fallback.
      */
     public function __construct(?\Closure $suspend = null)
     {
@@ -115,9 +116,12 @@ final class CooperativeWaiter implements CooperativeWaiterInterface
             return self::revoltSuspend();
         }
 
-        if (class_exists(\Workerman\Timer::class)) {
-            return self::workermanSuspend();
-        }
+        // S-anidb-11 retired a third arm here ("Workerman\Timer class exists"
+        // with no pumping loop): once workerman became resolvable in
+        // require-dev, that arm selected a Timer::add that the real class
+        // refuses OUTSIDE a running Workerman environment — it would throw
+        // where the bounded blocking fallback below is exactly the right
+        // degradation. A loop merely installed is not a loop that runs.
 
         return null;
     }

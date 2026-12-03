@@ -396,7 +396,9 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
      * closed and the next lookup reconnects lazily — the same posture as an
      * onDisable/onEnable cycle, so a revoked credential never serves commands.
      * Injected transports and sessions (test seams, hosts with their own
-     * owner) are never touched — their injector keeps ownership.
+     * owner) are never replaced by a re-delivery — their injector keeps
+     * ownership; a retired default-path session does still close the
+     * transport it runs on, and only an injected SESSION object is immune.
      *
      * @param array<string, mixed> $settings Raw host-delivered settings map.
      */

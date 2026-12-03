@@ -53,6 +53,12 @@ final class TitleIndexSchemaValidationTest extends TestCase
         );
     }
 
+    /**
+     * Legacy-shape acceptance: a pre-016 on-disk index whose title elements
+     * are still {title,type,lang} objects must keep loading — the extra keys
+     * are ignored and the title extracted (self-healing on next write, no
+     * migration step exists or is needed).
+     */
     public function test_valid_entries_load_and_are_used(): void
     {
         $indexFile = $this->tempDir . '/title_index.json';
@@ -191,7 +197,10 @@ final class TitleIndexSchemaValidationTest extends TestCase
     public function test_title_entry_missing_lang_rejected(): void
     {
         $indexFile = $this->tempDir . '/title_index.json';
-        // Entry with title missing 'lang' field
+        // phlix-anidb-016 inverted this law: 'lang' is no longer part of the
+        // persisted shape, and a legacy object that carries no lang still
+        // provides its title — the extra-field check was validating data
+        // nobody consumes, so its absence must NOT condemn the entry.
         $data = [
             [
                 'aid' => 12345,
@@ -206,13 +215,16 @@ final class TitleIndexSchemaValidationTest extends TestCase
         $manager = $this->createManager($this->tempDir);
         $manager->ensureLoaded();
 
-        // The entry should be rejected entirely because one of its titles is malformed
-        $this->assertNull($manager->search('Valid Title'));
+        // Both titles resolve: the entry is accepted, legacy extras ignored.
+        $this->assertSame(12345, $manager->search('Valid Title'));
+        $this->assertSame(12345, $manager->search('Missing Lang'));
     }
 
     public function test_title_entry_missing_type_rejected(): void
     {
         $indexFile = $this->tempDir . '/title_index.json';
+        // phlix-anidb-016: same inverted law for 'type' — a legacy object
+        // without type still carries its title and loads.
         $data = [
             [
                 'aid' => 12345,
@@ -227,8 +239,8 @@ final class TitleIndexSchemaValidationTest extends TestCase
         $manager = $this->createManager($this->tempDir);
         $manager->ensureLoaded();
 
-        // The entry should be rejected entirely
-        $this->assertNull($manager->search('Valid Title'));
+        $this->assertSame(12345, $manager->search('Valid Title'));
+        $this->assertSame(12345, $manager->search('Missing Type'));
     }
 
     public function test_title_entry_missing_title_field_rejected(): void
@@ -305,9 +317,12 @@ final class TitleIndexSchemaValidationTest extends TestCase
     }
 
     /**
-     * Drop-policy arm (review anidb__srphp item 6): a NON-ARRAY element in
-     * the titles list condemns the whole AID entry — the valid sibling title
-     * must not survive in the index.
+     * Drop-policy arm (review anidb__srphp item 6, re-aimed for the compact
+     * shape by phlix-anidb-016): a title element that is NEITHER a string
+     * (compact payload) NOR a legacy object with a string title condemns the
+     * whole AID entry — the valid sibling title must not survive in the
+     * index. A bare string element is now VALID (it is the new shape), so the
+     * convicting plant is a non-string scalar.
      */
     public function test_non_array_title_element_drops_whole_entry(): void
     {
@@ -316,7 +331,7 @@ final class TitleIndexSchemaValidationTest extends TestCase
             [
                 'aid' => 12345,
                 'titles' => [
-                    'just-a-string-not-an-array',
+                    12345,
                     ['title' => 'Good Title', 'type' => 'main', 'lang' => 'en'],
                 ],
             ],
@@ -327,5 +342,32 @@ final class TitleIndexSchemaValidationTest extends TestCase
         $manager->ensureLoaded();
 
         $this->assertNull($manager->search('Good Title'));
+    }
+
+    /**
+     * phlix-anidb-016: the compact shape IS the on-disk contract — plain
+     * title strings load and search exactly like legacy objects.
+     */
+    public function test_compact_string_titles_load_and_are_used(): void
+    {
+        $indexFile = $this->tempDir . '/title_index.json';
+        $data = [
+            [
+                'aid' => 12345,
+                'titles' => ['Fate/stay night', 'フェイト・ステイル'],
+            ],
+            [
+                'aid' => 67890,
+                'titles' => ['Cowboy Bebop'],
+            ],
+        ];
+        file_put_contents($indexFile, json_encode($data));
+
+        $manager = $this->createManager($this->tempDir);
+        $manager->ensureLoaded();
+
+        $this->assertSame(12345, $manager->search('Fate/stay night'));
+        $this->assertSame(12345, $manager->search('フェイト・ステイル'));
+        $this->assertSame(67890, $manager->search('cowboy bebop'));
     }
 }

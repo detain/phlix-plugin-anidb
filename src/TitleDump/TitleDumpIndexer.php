@@ -26,9 +26,22 @@ use Workerman\Http\Client;
  *
  * Produces title_index.json in the shape:
  *   [
- *     ["aid" => 12345, "titles" => [["title" => "Fate/stay night", "type" => "main", "lang" => "en"], ...]],
+ *     ["aid" => 12345, "titles" => ["Fate/stay night", ...]],
  *     ...
  *   ]
+ *
+ * The persisted shape carries ONLY the raw title string (phlix-anidb-016): the
+ * dump's type/lang columns are consumed at the line and never persisted, and
+ * the case-folded/length fields TitleDumpManager::search() actually uses are
+ * re-derived on load by the Manager (M-ANIDB-23). Encoding contract (S-anidb-12):
+ * unescaped UTF-8 with invalid bytes substituted (phlix-anidb-014), compact
+ * single-line output (no JSON_PRETTY_PRINT, phlix-anidb-016), and a strlen()
+ * size gate BEFORE any file is staged — the write cap is the very constant the
+ * Manager reads with, TitleDumpManager::MAX_INDEX_FILE_BYTES, so the producer
+ * can never outgrow the reader (phlix-anidb-013). Temp files orphaned between
+ * write and rename (hard death) are swept from the cache directory on every
+ * downloadAndIndex() entry, at boot seeding and on each refresh window
+ * (phlix-anidb-043).
  *
  * The index file is only re-downloaded if its mtime is older than MAX_AGE_SECONDS (24 hours).
  */
@@ -551,6 +564,13 @@ final class TitleDumpIndexer
      */
     public function downloadAndIndex(): bool
     {
+        // phlix-anidb-043: startup/refresh sweep. This entry point fires at
+        // boot seeding (TitleDumpManager::ensureCacheDir()), on every throttled
+        // refresh window (ensureFresh) and on each CLI call, so orphaned
+        // title_index.json.<hex>.tmp files left by a death between write and
+        // rename are reclaimed within one refresh cycle.
+        $this->garbageCollectStaleTempFiles();
+
         if ($this->downloadInFlight) {
             return true;
         }
@@ -1723,13 +1743,16 @@ final class TitleDumpIndexer
     /**
      * Parse raw decompressed title dump content into grouped index structure.
      *
-     * The persisted shape carries raw fields only: case and length are derived
-     * state, computed once per load by {@see \Phlix\Anidb\TitleDump\TitleDumpManager},
-     * so the on-disk form never stores them (review anidb__srphp M-ANIDB-23).
+     * The persisted shape carries ONLY the raw title string: the dump's type and
+     * lang columns are consumed at the line and never persisted (phlix-anidb-016
+     * — nothing in the estate reads them after schema validation), and case and
+     * length are derived state, computed once per load by
+     * {@see \Phlix\Anidb\TitleDump\TitleDumpManager}, so the on-disk form never
+     * stores them (review anidb__srphp M-ANIDB-23).
      *
      * @param string $content Decompressed content of anime-titles.dat.
      *
-     * @return list<array{aid: int, titles: list<array{title: string, type: string, lang: string}>}>
+     * @return list<array{aid: int, titles: list<string>}>
      */
     public function parse(string $content): array
     {
@@ -1748,7 +1771,7 @@ final class TitleDumpIndexer
      *                              a dump past it is refused WHOLE (loudly),
      *                              never truncated.
      *
-     * @return list<array{aid: int, titles: list<array{title: string, type: string, lang: string}>}>
+     * @return list<array{aid: int, titles: list<string>}>
      */
     private function parseWithRecordCeiling(string $content, int $recordCeiling): array
     {
@@ -1783,6 +1806,10 @@ final class TitleDumpIndexer
             }
 
             [$aidStr, $type, $lang, $title] = $parts;
+            // phlix-anidb-016: $type and $lang are consumed by nothing after
+            // this loop — they stay destructured because the four-field line
+            // shape (above) is still the parse contract, but they are no
+            // longer persisted. The title string is the whole payload.
 
             // PG-155: the AID column is boundary-parsed exactly like the UDP
             // path (M-ANIDB-16), and a violating LINE is refused — mirroring
@@ -1817,11 +1844,7 @@ final class TitleDumpIndexer
                 $grouped[$aid] = ['aid' => $aid, 'titles' => []];
             }
 
-            $grouped[$aid]['titles'][] = [
-                'title' => $title,
-                'type'  => $type,
-                'lang'  => $lang,
-            ];
+            $grouped[$aid]['titles'][] = $title;
         }
 
         if ($refusedLongLines > 0) {
@@ -1979,11 +2002,16 @@ final class TitleDumpIndexer
      * keeps firing exactly as the in-place write did — that law is what the
      * 2-byte incident made load-bearing, and it stays untouched.
      *
-     * @param list<array{aid: int, titles: list<array{title: string, type: string, lang: string}>}> $index
+     * @param list<array{aid: int, titles: list<string>}> $index
+     * @param int  $maxJsonBytes Write ceiling — defaults to the very cap the
+     *                           TitleDumpManager reads with (single source,
+     *                           cannot drift; phlix-anidb-013). Seam mirrors
+     *                           the {@see parseWithRecordCeiling()} idiom so
+     *                           the arm is testable without a 128 MiB buffer.
      *
      * @return bool True on success.
      */
-    private function writeIndex(array $index): bool
+    private function writeIndex(array $index, int $maxJsonBytes = TitleDumpManager::MAX_INDEX_FILE_BYTES): bool
     {
         $indexFile = $this->indexFilePath();
         $dir = dirname($indexFile);
@@ -2001,13 +2029,41 @@ final class TitleDumpIndexer
         }
 
         try {
-            $json = json_encode($index, JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR);
+            // S-anidb-12 encode contract:
+            //  - JSON_UNESCAPED_UNICODE keeps CJK titles as raw UTF-8 instead of
+            //    6x-inflated \uXXXX escapes (phlix-anidb-013 inflation class);
+            //  - JSON_INVALID_UTF8_SUBSTITUTE maps a corrupt source byte to
+            //    U+FFFD instead of throwing, so one bad byte can never wedge the
+            //    daily refresh in a fail-forever state (phlix-anidb-014);
+            //  - no JSON_PRETTY_PRINT: the index is machine-read, pretty output
+            //    only bloated disk and parse cost (phlix-anidb-016).
+            $json = json_encode($index, JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE | JSON_THROW_ON_ERROR);
         } catch (\JsonException $exception) {
             // Review anidb__srphp M2: the unthrown form returned false here, and
             // file_put_contents(mixed) then wrote a 0-byte file whose return of 0
             // read back as `0 !== false` → SUCCESS. An index we cannot encode is
             // a failed attempt, loudly — never a persisted empty success.
             $this->logNotice('TitleDumpIndexer: REFUSING write — title index could not be JSON-encoded: ' . $exception->getMessage());
+
+            return false;
+        }
+
+        // phlix-anidb-013: size gate BEFORE any file is staged. The Manager
+        // refuses to read an index larger than MAX_INDEX_FILE_BYTES and falls
+        // back to an empty one — so an oversized write is a guaranteed daily
+        // estate outage wearing a SUCCESS report. Checking strlen() here,
+        // strictly pre-rename, keeps the healthy on-disk index untouched,
+        // litters nothing (no temp file exists yet), and fails the attempt
+        // loudly; the in-flight marker stays, keeping the TTL retry floor.
+        $bytes = strlen($json);
+        if ($bytes > $maxJsonBytes) {
+            $this->logNotice(sprintf(
+                'TitleDumpIndexer: REFUSING write — the encoded index is %s (%d bytes), over the %s (%d-byte) cap the TitleDumpManager reads with; nothing is written.',
+                self::mebibytes($bytes),
+                $bytes,
+                self::mebibytes($maxJsonBytes),
+                $maxJsonBytes,
+            ));
 
             return false;
         }
@@ -2060,6 +2116,67 @@ final class TitleDumpIndexer
     private function indexFilePath(): string
     {
         return $this->cacheDir . '/title_index.json';
+    }
+
+    /**
+     * Reclaim orphaned temporary index files (phlix-anidb-043).
+     *
+     * A hard death between the temp write and the rename in
+     * {@see writeIndex()} leaves `title_index.json.<16-hex>.tmp` in the cache
+     * directory forever — nothing ever swept them. This runs on every
+     * {@see downloadAndIndex()} entry: boot seeding, each throttled refresh
+     * window, and CLI calls.
+     *
+     * Conservative by construction:
+     *  - only files whose basename is EXACTLY the writeIndex temp shape (16
+     *    lowercase hex chars) are candidates — foreign names are never touched;
+     *  - only files older than IN_FLIGHT_TTL_SECONDS are removed, mirroring the
+     *    marker's wall-clock posture (phlix-anidb-040): temps minted by live
+     *    concurrent workers are seconds old and stay undisturbed;
+     *  - unstatable or future-dated files are kept (a missing clock reading is
+     *    never evidence of staleness);
+     *  - unlink() on a symlink removes the link itself and never follows the
+     *    target, so a planted link named like a temp cannot delete anything it
+     *    points at.
+     *
+     * Logging is counts-only — never paths (M-ANIDB-19 privacy law).
+     *
+     * @return int Number of files removed.
+     */
+    private function garbageCollectStaleTempFiles(): int
+    {
+        if (!is_dir($this->cacheDir)) {
+            return 0;
+        }
+
+        $removed = 0;
+        $now = time();
+        $candidates = glob($this->cacheDir . '/title_index.json.*.tmp');
+
+        foreach ($candidates === false ? [] : $candidates as $path) {
+            if (preg_match('/^title_index\.json\.[0-9a-f]{16}\.tmp$/', basename($path)) !== 1) {
+                continue;
+            }
+
+            $mtime = @filemtime($path);
+            if (!is_int($mtime) || ($now - $mtime) <= self::IN_FLIGHT_TTL_SECONDS) {
+                continue;
+            }
+
+            if (@unlink($path)) {
+                ++$removed;
+            }
+        }
+
+        if ($removed > 0) {
+            $this->logNotice(sprintf(
+                'TitleDumpIndexer: swept %d stale temporary index file(s) older than %d seconds.',
+                $removed,
+                self::IN_FLIGHT_TTL_SECONDS,
+            ));
+        }
+
+        return $removed;
     }
 
     /**

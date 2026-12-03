@@ -194,7 +194,7 @@ final class TitleIndexSchemaValidationTest extends TestCase
         $this->assertNull($manager->search('anything'));
     }
 
-    public function test_title_entry_missing_lang_rejected(): void
+    public function test_title_entry_missing_lang_accepted(): void
     {
         $indexFile = $this->tempDir . '/title_index.json';
         // phlix-anidb-016 inverted this law: 'lang' is no longer part of the
@@ -220,7 +220,7 @@ final class TitleIndexSchemaValidationTest extends TestCase
         $this->assertSame(12345, $manager->search('Missing Lang'));
     }
 
-    public function test_title_entry_missing_type_rejected(): void
+    public function test_title_entry_missing_type_accepted(): void
     {
         $indexFile = $this->tempDir . '/title_index.json';
         // phlix-anidb-016: same inverted law for 'type' — a legacy object
@@ -324,7 +324,7 @@ final class TitleIndexSchemaValidationTest extends TestCase
      * index. A bare string element is now VALID (it is the new shape), so the
      * convicting plant is a non-string scalar.
      */
-    public function test_non_array_title_element_drops_whole_entry(): void
+    public function test_non_string_title_element_drops_whole_entry(): void
     {
         $indexFile = $this->tempDir . '/title_index.json';
         $data = [

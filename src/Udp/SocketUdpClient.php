@@ -36,6 +36,13 @@ use Socket;
  *   Multi-packet 002 payload REASSEMBLY is not implemented — a fragment-split
  *   result ends as a bounded timeout failure, never a half-read reply
  *   (disclosed residual, see send());
+ * - phlix-anidb-020: the destination name is resolved once per TTL through a
+ *   DNS seam and `socket_sendto()` is only ever handed a PRE-RESOLVED numeric
+ *   IP. Passing the hostname made PHP resolve it per packet, and Swoole does
+ *   not hook the implicit resolution inside `socket_sendto` — a resident
+ *   worker paid a potentially blocking A lookup on every datagram. An
+ *   unresolved destination returns null before the kernel sees anything
+ *   (the owner's flood gate paces the retry);
  * - {@see close()} closes the socket if open and clears the bound port.
  *
  * The reply's source host/port are captured by {@see send()} for the caller —
@@ -88,6 +95,15 @@ final class SocketUdpClient implements UdpClientInterface, EncryptableTransportI
      * Default for the {@see self::$maxDatagramBytes} seam (phlix-anidb-033).
      */
     private const MAX_DATAGRAM_BYTES = 1400;
+
+    /**
+     * TTL of the pre-resolved destination memo (phlix-anidb-020).
+     *
+     * Matches UdpClient::ORIGIN_HOSTS_TTL_SEC: the dial-side memo and the
+     * reply-origin memo describe the SAME rotating A-record set, so one TTL
+     * governs both healing paths.
+     */
+    private const DESTINATION_DNS_TTL_SEC = 3600;
 
     /**
      * AniDB UDP API server hostname (datagram destination).
@@ -174,6 +190,32 @@ final class SocketUdpClient implements UdpClientInterface, EncryptableTransportI
     private int $maxDatagramBytes;
 
     /**
+     * Destination DNS seam ({@see destinationAddress()}, phlix-anidb-020).
+     *
+     * @var callable(string): (list<string>|false)
+     */
+    private $dnsResolver;
+
+    /**
+     * Clock seam aging the destination memo; injectable so tests rotate the
+     * IP without sleeps (mirrors the UdpClient origin-memo seam).
+     *
+     * @var callable(): float
+     */
+    private $destinationClock;
+
+    /**
+     * Pre-resolved numeric destination IP; null while unresolved.
+     */
+    private ?string $destinationIp = null;
+
+    /**
+     * Stamp of the last successful destination resolution; 0.0 is the
+     * expired sentinel (UdpClient::originHostsResolvedAt convention).
+     */
+    private float $destinationIpResolvedAt = 0.0;
+
+    /**
      * Per-datagram reply-origin predicate installed by the owner — see
      * {@see setReplyOriginValidator()}. Null keeps the capture-only stance
      * (transports only capture, they do not learn origin truth).
@@ -198,6 +240,18 @@ final class SocketUdpClient implements UdpClientInterface, EncryptableTransportI
      * @param int|null $maxDatagramBytes Framing seam: read-buffer ceiling in bytes
      *                          (default MAX_DATAGRAM_BYTES = 1400, the AniDB MTU
      *                          contract). Injectable for framing tests (phlix-anidb-033).
+     * @param callable|null $dnsResolver Destination DNS seam:
+     *                          callable(string $host): (list<string>|false),
+     *                          default @gethostbynamel(). The numeric-destination
+     *                          law (phlix-anidb-020): socket_sendto() is only ever
+     *                          handed a pre-resolved IP — Swoole does not hook its
+     *                          implicit per-call resolution, so a hostname argument
+     *                          would stall the resident worker on a blocking A
+     *                          lookup for every datagram.
+     * @param callable|null $clock Destination-memo clock seam: callable(): float
+     *                          seconds, default microtime(true()). Injectable so
+     *                          tests expire the memo without sleeps (mirrors the
+     *                          UdpClient pacing seam, phlix-anidb-033/040 lineage).
      */
     public function __construct(
         string $host = UdpClient::API_HOST,
@@ -205,7 +259,9 @@ final class SocketUdpClient implements UdpClientInterface, EncryptableTransportI
         int $localPort = 9001,
         ?WaiterInterface $waiter = null,
         ?float $responseBudgetSeconds = null,
-        ?int $maxDatagramBytes = null
+        ?int $maxDatagramBytes = null,
+        ?callable $dnsResolver = null,
+        ?callable $clock = null
     ) {
         $this->waiter = $waiter ?? new CooperativeWaiter();
         $this->host = $host;
@@ -213,6 +269,8 @@ final class SocketUdpClient implements UdpClientInterface, EncryptableTransportI
         $this->localPort = $localPort;
         $this->responseBudgetSeconds = $responseBudgetSeconds ?? (float) self::RESPONSE_BUDGET_SECONDS;
         $this->maxDatagramBytes = $maxDatagramBytes ?? self::MAX_DATAGRAM_BYTES;
+        $this->dnsResolver = $dnsResolver ?? self::resolveDestinationHost(...);
+        $this->destinationClock = $clock ?? static fn (): float => microtime(true);
     }
 
     /**
@@ -235,6 +293,64 @@ final class SocketUdpClient implements UdpClientInterface, EncryptableTransportI
     public function setReplyOriginValidator(?callable $validator): void
     {
         $this->replyOriginValidator = $validator;
+    }
+
+    /**
+     * Force the next {@see send()} to re-resolve the destination (phlix-anidb-020).
+     *
+     * {@see UdpClient::udpSend()} calls this from its rejected-origin heal arm:
+     * the dialed IP and the reply-origin allowlist describe the SAME rotating
+     * A-record set, so one refused packet expires both memos and a vendor
+     * rotation heals within a single rejection instead of up to a TTL of
+     * silent timeouts (the phlix-anidb-035 law, mirrored onto the dial side).
+     */
+    public function expireDestinationMemo(): void
+    {
+        $this->destinationIpResolvedAt = 0.0;
+    }
+
+    /**
+     * The numeric datagram destination — memoized one TTL per name (phlix-anidb-020).
+     *
+     * A literal IPv4 host bypasses DNS entirely (the loopback test seam and
+     * any IP-valued configuration); a named host resolves through the seam at
+     * most once per {@see DESTINATION_DNS_TTL_SEC} seconds.
+     *
+     * @return string|null The pre-resolved IP for socket_sendto(), or null when
+     *                     resolution refused — the caller fails the exchange
+     *                     before the kernel sees anything.
+     */
+    private function destinationAddress(): ?string
+    {
+        if (filter_var($this->host, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) !== false) {
+            return $this->host;
+        }
+
+        $now = ($this->destinationClock)();
+        if ($this->destinationIp !== null && ($now - $this->destinationIpResolvedAt) < self::DESTINATION_DNS_TTL_SEC) {
+            return $this->destinationIp;
+        }
+
+        $records = ($this->dnsResolver)($this->host);
+        if ($records === false || count($records) === 0) {
+            return null;
+        }
+
+        $this->destinationIp = $records[0];
+        $this->destinationIpResolvedAt = $now;
+
+        return $this->destinationIp;
+    }
+
+    /**
+     * Default DNS seam: the A records of the API host.
+     *
+     * @return list<string>|false False when resolution fails — {@see destinationAddress()}
+     *                            treats it as unresolved and retries on the next send.
+     */
+    private static function resolveDestinationHost(string $host): array|false
+    {
+        return @gethostbynamel($host);
     }
 
     /**
@@ -354,13 +470,26 @@ final class SocketUdpClient implements UdpClientInterface, EncryptableTransportI
         $expected = self::expectedResultCodes($data);
         $wire = $this->cipherKey !== null ? AnidbCipher::encrypt($data, $this->cipherKey) : $data;
 
+        // phlix-anidb-020: the kernel must NEVER see a hostname here. The
+        // destination resolves once per TTL on the DNS seam below and only a
+        // numeric IP reaches socket_sendto() — Swoole does not hook the
+        // implicit per-call resolution, so passing $this->host meant every
+        // packet paid a blocking A lookup on the resident worker. An
+        // unresolved destination early-exits as a null exchange BEFORE any
+        // datagram leaves (nothing was sent, so there is nothing to wait on);
+        // the owner's flood gate paces the retry.
+        $destination = $this->destinationAddress();
+        if ($destination === null) {
+            return null;
+        }
+
         $wireLength = strlen($wire);
         $bytesSent = @socket_sendto(
             $this->socket,
             $wire,
             $wireLength,
             0,
-            $this->host,
+            $destination,
             $this->port
         );
 

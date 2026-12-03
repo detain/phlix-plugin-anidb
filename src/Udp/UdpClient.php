@@ -988,6 +988,17 @@ final class UdpClient
                     $this->originHostsResolvedAt = 0.0;
                 }
 
+                // phlix-anidb-020: the IP we DIALED is the same rotating
+                // A-record set as the allowlist — when the transport is our
+                // own socket client, expire its destination memo too, so a
+                // rotation heals the dial side within one rejected packet
+                // regardless of whether the origin list was memo-backed or
+                // an injected trusted seam (an injected list says nothing
+                // about which IP the transport keeps dialing).
+                if ($this->transport instanceof SocketUdpClient) {
+                    $this->transport->expireDestinationMemo();
+                }
+
                 return null; // Spoofed or misrouted reply
             }
         }

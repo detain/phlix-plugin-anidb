@@ -453,7 +453,18 @@ final class SocketUdpClientTest extends TestCase
         // return check must abort BEFORE the reply loop, proven by bounding
         // a 30 s response budget: an unguarded fall-through would wait (and
         // this test would take half a minute and still fail the assertion).
-        $client = new SocketUdpClient('api.anidb.net', 9000, 19461, null, 30.0);
+        // phlix-anidb-020: the destination arrives pre-resolved through the
+        // DNS seam (TEST-NET-3 numeric — route-independent, hermetic) so the
+        // only thing this exchange can trip is the oversized datagram itself.
+        $client = new SocketUdpClient(
+            'api.anidb.net',
+            9000,
+            19461,
+            null,
+            30.0,
+            null,
+            static fn (string $host): array => ['203.0.113.7'],
+        );
         $client->open();
 
         try {
@@ -652,6 +663,232 @@ final class SocketUdpClientTest extends TestCase
             foreach ($blockers as $blocker) {
                 @socket_close($blocker);
             }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // phlix-anidb-020 — pre-resolved destinations (DNS seam + dial memo)
+    // -------------------------------------------------------------------------
+
+    /**
+     * Build a fake AniDB server socket on loopback plus a transport whose
+     * destination is a NAME only the injected DNS seam can turn into an
+     * address — every exchange therefore proves socket_sendto() was handed
+     * the pre-resolved numeric IP, never the name (.invalid is reserved
+     * permanently unresolvable by RFC 6761, so a lingering hostname argument
+     * cannot fake its way through the kernel resolver either).
+     *
+     * @return array{0: \Socket, 1: SocketUdpClient}
+     */
+    private function dialThroughResolver(int $serverPort, int $clientLocalPort, string $host, callable $dnsResolver, ?callable $clock = null, ?float $budget = 2.0): array
+    {
+        $server = @socket_create(AF_INET, SOCK_DGRAM, SOL_UDP);
+        $this->assertNotFalse($server, 'socket_create for fake server failed');
+        $this->assertTrue(@socket_bind($server, '127.0.0.1', $serverPort), "server bind {$serverPort} failed");
+
+        $client = new SocketUdpClient($host, $serverPort, $clientLocalPort, null, $budget, null, $dnsResolver, $clock);
+        $client->open();
+
+        return [$server, $client];
+    }
+
+    /**
+     * @requires extension sockets
+     */
+    public function test_send_dials_the_pre_resolved_numeric_ip_never_the_hostname(): void
+    {
+        // The acceptance law itself: the configured host is unresolvable by
+        // any resolver, and only the seam knows the numeric address — a
+        // reply arriving at all proves socket_sendto() saw the resolved IP.
+        $resolverCalled = false;
+        $resolver = function (string $host) use (&$resolverCalled): array {
+            $resolverCalled = true;
+
+            return ['127.0.0.1'];
+        };
+
+        [$server, $client] = $this->dialThroughResolver(19601, 19602, 'api.anidb.test.invalid', $resolver);
+
+        try {
+            $this->queueFromServer($server, $client, ['300 PONG']);
+            $this->assertSame('300 PONG', $client->send('PING s=K'));
+            $this->assertSame('127.0.0.1', $client->lastReplyHost());
+            $this->assertTrue($resolverCalled, 'a named destination must consult the DNS seam once');
+        } finally {
+            $this->closePair($server, $client);
+        }
+    }
+
+    /**
+     * @requires extension sockets
+     */
+    public function test_destination_memo_resolves_the_name_at_most_once_per_ttl(): void
+    {
+        // Hot-path law: resolution is not per-packet. Two full exchanges on
+        // one fresh memo must cost exactly one DNS call.
+        $calls = 0;
+        $resolver = function (string $host) use (&$calls): array {
+            $calls++;
+
+            return ['127.0.0.1'];
+        };
+
+        [$server, $client] = $this->dialThroughResolver(19603, 19604, 'api.anidb.test.invalid', $resolver);
+
+        try {
+            $this->queueFromServer($server, $client, ['300 PONG-1']);
+            $this->assertSame('300 PONG-1', $client->send('PING s=1'));
+
+            $this->queueFromServer($server, $client, ['300 PONG-2']);
+            $this->assertSame('300 PONG-2', $client->send('PING s=2'));
+
+            $this->assertSame(1, $calls, 'the second send must ride the memo, not DNS');
+        } finally {
+            $this->closePair($server, $client);
+        }
+    }
+
+    /**
+     * @requires extension sockets
+     */
+    public function test_numeric_host_never_reaches_the_dns_seam(): void
+    {
+        // Operators (and every loopback test in this file) may configure a
+        // numeric destination directly — the bypass must hold so no DNS
+        // outage can ever interpose itself on an already-numeric dial.
+        $calls = 0;
+        $resolver = function (string $host) use (&$calls): array {
+            $calls++;
+
+            return ['127.0.0.1'];
+        };
+
+        [$server, $client] = $this->dialThroughResolver(19605, 19606, '127.0.0.1', $resolver);
+
+        try {
+            $this->queueFromServer($server, $client, ['300 PONG']);
+            $this->assertSame('300 PONG', $client->send('PING s=K'));
+            $this->assertSame(0, $calls, 'a numeric host must skip resolution entirely');
+        } finally {
+            $this->closePair($server, $client);
+        }
+    }
+
+    /**
+     * @requires extension sockets
+     */
+    public function test_unresolvable_destination_returns_null_without_paying_the_reply_wait(): void
+    {
+        // Fail-closed arm: a DNS outage makes the seam return false — send()
+        // must refuse BEFORE the kernel sees anything, surfacing null fast so
+        // the owner's flood gate paces the retry. The 30 s budget with a sub-
+        // 5 s elapsed pins that no reply wait is paid; the memo stays
+        // expired, so the next send retries resolution (pinning no
+        // last-known-good stale fallback).
+        $resolver = static fn (string $host): array|false => false;
+
+        $client = new SocketUdpClient('api.anidb.test.invalid', 19699, 19607, null, 30.0, null, $resolver);
+        $client->open();
+
+        try {
+            $start = microtime(true);
+            $reply = $client->send('PING s=K');
+            $elapsed = microtime(true) - $start;
+
+            $this->assertNull($reply);
+            $this->assertLessThan(5.0, $elapsed, 'an unresolved destination must not enter the reply wait');
+            $this->assertNull($client->lastReplyHost(), 'nothing left the socket — nothing to capture');
+        } finally {
+            $client->close();
+        }
+    }
+
+    /**
+     * @requires extension sockets
+     */
+    public function test_expired_destination_memo_dials_the_rotated_ip(): void
+    {
+        // Simulated DNS rotation (the finding's production scenario): two
+        // fake AniDB endpoints live on the loopback /8 — 127.0.0.1 and
+        // 127.0.0.2 — and the seam serves the old IP first, the new one once
+        // the injected clock reports the TTL elapsed. The second exchange
+        // arriving from 127.0.0.2 is only explainable by a re-resolved
+        // numeric dial: no real environment lets an A-record flip on demand.
+        $now = 100000.0;
+        $clock = static function () use (&$now): float {
+            return $now;
+        };
+
+        $calls = 0;
+        $resolver = function (string $host) use (&$calls): array {
+            $calls++;
+
+            return $calls === 1 ? ['127.0.0.1'] : ['127.0.0.2'];
+        };
+
+        $serverOld = @socket_create(AF_INET, SOCK_DGRAM, SOL_UDP);
+        $this->assertNotFalse($serverOld, 'socket_create for old server failed');
+        $this->assertTrue(@socket_bind($serverOld, '127.0.0.1', 19608), 'old server bind 19608 failed');
+
+        $serverNew = @socket_create(AF_INET, SOCK_DGRAM, SOL_UDP);
+        $this->assertNotFalse($serverNew, 'socket_create for new server failed');
+        $this->assertTrue(@socket_bind($serverNew, '127.0.0.2', 19608), 'new server bind 127.0.0.2:19608 failed');
+
+        $client = new SocketUdpClient('api.anidb.test.invalid', 19608, 19609, null, 2.0, null, $resolver, $clock);
+        $client->open();
+
+        try {
+            $this->queueFromServer($serverOld, $client, ['300 PONG-OLD']);
+            $this->assertSame('300 PONG-OLD', $client->send('PING s=1'));
+            $this->assertSame('127.0.0.1', $client->lastReplyHost());
+            $this->assertSame(1, $calls);
+
+            $now += 3601.0; // the TTL lapses between exchanges, as in production
+
+            $this->queueFromServer($serverNew, $client, ['300 PONG-NEW']);
+            $this->assertSame('300 PONG-NEW', $client->send('PING s=2'));
+            $this->assertSame('127.0.0.2', $client->lastReplyHost(), 'the rotated numeric dial is the only endpoint that can answer');
+            $this->assertSame(2, $calls);
+        } finally {
+            $client->close();
+            @socket_close($serverOld);
+            @socket_close($serverNew);
+        }
+    }
+
+    /**
+     * @requires extension sockets
+     */
+    public function test_expire_destination_memo_forces_re_resolution(): void
+    {
+        // The heal seam itself (phlix-anidb-035 law mirrored to the dial
+        // side): expireDestinationMemo() parks the stamp on the 0.0 expired
+        // sentinel and the next send re-resolves even though no TTL elapsed —
+        // a refused reply origin must never leave a stale destination dialed.
+        $calls = 0;
+        $resolver = function (string $host) use (&$calls): array {
+            $calls++;
+
+            return ['127.0.0.1'];
+        };
+
+        [$server, $client] = $this->dialThroughResolver(19610, 19611, 'api.anidb.test.invalid', $resolver);
+
+        try {
+            $this->queueFromServer($server, $client, ['300 PONG-1']);
+            $this->assertSame('300 PONG-1', $client->send('PING s=1'));
+
+            $property = (new \ReflectionClass($client))->getProperty('destinationIpResolvedAt');
+            $this->assertGreaterThan(0.0, $property->getValue($client), 'a resolved destination must stamp the clock');
+
+            $client->expireDestinationMemo();
+            $this->assertSame(0.0, $property->getValue($client), 'the heal must park the stamp on the expired sentinel');
+
+            $this->queueFromServer($server, $client, ['300 PONG-2']);
+            $this->assertSame('300 PONG-2', $client->send('PING s=2'));
+            $this->assertSame(2, $calls, 'expiry must force exactly one re-resolution, not a stale fallback');
+        } finally {
+            $this->closePair($server, $client);
         }
     }
 }

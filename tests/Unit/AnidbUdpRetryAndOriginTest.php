@@ -12,6 +12,7 @@ namespace Phlix\Anidb\Tests\Unit;
 
 use Phlix\Anidb\AnidbMetadataProvider;
 use Phlix\Anidb\Udp\EncryptableTransportInterface;
+use Phlix\Anidb\Udp\SocketUdpClient;
 use Phlix\Anidb\Udp\UdpClient;
 use Phlix\Anidb\Udp\UdpClientInterface;
 use Phlix\Anidb\Udp\WaiterInterface;
@@ -1000,6 +1001,92 @@ final class AnidbUdpRetryAndOriginTest extends TestCase
 
         $this->assertSame('LOGOUT s=K3', $udp->sent[1] ?? null, 'a wait within budget is paid, not skipped');
         $this->assertSame([0.5], $waiter->waits, 'the paid wait is exactly the remaining reserve');
+    }
+
+    /**
+     * phlix-anidb-020 dial-side heal: a rejected reply origin must expire
+     * BOTH memos. The trusted origin list is injected here (so the owner's
+     * own memo arm never fires — originHostsFromMemo stays false) and the
+     * transport is a REAL SocketUdpClient dialing through the DNS seam, so
+     * the only code that can drop the dial stamp is the new transport arm in
+     * udpSend(). The proof is behavioral: the second refused exchange
+     * re-resolves (resolver call count climbs to 2) even though no TTL
+     * elapsed — one refused packet rotated both sides, mirroring the
+     * phlix-anidb-035 law to the dial the transport actually uses.
+     *
+     * @requires extension sockets
+     */
+    public function test_rejected_origin_expires_the_dialed_destination_memo(): void
+    {
+        $calls = 0;
+        $resolver = function (string $host) use (&$calls): array {
+            $calls++;
+
+            return ['127.0.0.1'];
+        };
+
+        $transport = new SocketUdpClient('api.anidb.test.invalid', 19612, 19613, null, 2.0, null, $resolver);
+
+        // The soak server stands where the transport dials (so any reply it
+        // would send is legitimate) — the FORGED frame instead arrives from
+        // the stranger below, off-list and off-port.
+        $server = @socket_create(AF_INET, SOCK_DGRAM, SOL_UDP);
+        $this->assertNotFalse($server, 'socket_create for soak server failed');
+        $this->assertTrue(@socket_bind($server, '127.0.0.1', 19612), 'soak server bind 19612 failed');
+
+        $stranger = @socket_create(AF_INET, SOCK_DGRAM, SOL_UDP);
+        $this->assertNotFalse($stranger, 'socket_create for stranger failed');
+        $this->assertTrue(@socket_bind($stranger, '127.0.0.1', 19614), 'stranger bind 19614 failed');
+
+        $client = new UdpClient(
+            ['username' => 'testuser', 'api_key' => 'testkey'],
+            $transport,
+            new NoOpWaiter(),
+            ['10.0.0.1'],
+        );
+        $client->open();
+
+        $property = (new \ReflectionClass($transport))->getProperty('destinationIpResolvedAt');
+        $boundPort = $transport->boundPort();
+        $this->assertNotNull($boundPort);
+        $forged = '200 FORGED-ORIGIN LOGIN ACCEPTED';
+
+        try {
+            // Exchange 1: the ladder's first datagram dials the seam-
+            // resolved numeric IP; the only frame that answers comes from an
+            // off-list origin — udpSend refuses it and must heal the dial
+            // memo alongside its own verdict.
+            $this->assertNotFalse(@socket_sendto($stranger, $forged, strlen($forged), 0, '127.0.0.1', $boundPort));
+
+            $thrown = null;
+            try {
+                $client->sendCommand('ANIME aid=1');
+            } catch (\RuntimeException $e) {
+                $thrown = $e;
+            }
+            $this->assertNotNull($thrown, 'a refused forged reply must surface as a no-response failure');
+            $this->assertStringContainsString('no response', $thrown->getMessage());
+            $this->assertSame(1, $calls, 'the destination resolved exactly once for the first ladder');
+            $this->assertSame(0.0, $property->getValue($transport), 'the rejection arm must expire the transport dial memo');
+
+            // Exchange 2: the healed memo forces a re-resolution even though
+            // the TTL never elapsed (the flood gate pays no real wait under
+            // NoOpWaiter — established precedent in this file).
+            $this->assertNotFalse(@socket_sendto($stranger, $forged, strlen($forged), 0, '127.0.0.1', $boundPort));
+
+            $thrown = null;
+            try {
+                $client->sendCommand('ANIME aid=1');
+            } catch (\RuntimeException $e) {
+                $thrown = $e;
+            }
+            $this->assertNotNull($thrown);
+            $this->assertSame(2, $calls, 'the healed memo must force exactly one re-resolution');
+        } finally {
+            $client->close();
+            @socket_close($server);
+            @socket_close($stranger);
+        }
     }
 }
 

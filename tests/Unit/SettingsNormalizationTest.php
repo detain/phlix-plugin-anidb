@@ -28,6 +28,7 @@ use Phlix\Anidb\TitleDump\TitleDumpUrlMigration;
 use Phlix\Anidb\Udp\UdpClient;
 use Phlix\Anidb\Udp\UdpClientInterface;
 use Phlix\Anidb\Udp\WaiterInterface;
+use Phlix\Shared\Plugin\ConfigurableInterface;
 use PHPUnit\Framework\TestCase;
 use PHPUnit\Framework\Attributes\DataProvider;
 
@@ -320,5 +321,155 @@ final class SettingsNormalizationTest extends TestCase
         $this->assertSame('real-key', $handed['api_key']);
         $this->assertFalse($handed['use_title_dump']);
         $this->assertSame(TitleDumpUrlMigration::DEFAULT_URL, $handed['title_dump_url']);
+    }
+
+    // ------------------------------------------------------------------
+    // S-anidb-35 — shared ConfigurableInterface intake (phlix-anidb-062).
+    // The provider now autowires (settings optional) and takes its settings
+    // through configure(); the legacy positional ctor door stays open for one
+    // release and must behave IDENTICALLY (these files' existing positional
+    // pins are the broad compat proof — the explicit pin below names it).
+    // ------------------------------------------------------------------
+
+    /**
+     * No-arg (autowire-shape) construction with a counting fake transport and
+     * a no-op waiter — exactly the posture PluginLoader::instantiateEntry
+     * prefers, with the transport observed for close() hand-offs.
+     *
+     * @return array{0: AnidbMetadataProvider, 1: object{closeCount: int}}
+     */
+    private function configurableProvider(): array
+    {
+        $transport = new class implements UdpClientInterface {
+            public int $closeCount = 0;
+
+            public function open(): void
+            {
+            }
+
+            public function send(string $data): ?string
+            {
+                return null;
+            }
+
+            public function close(): void
+            {
+                $this->closeCount++;
+            }
+
+            public function lastReplyHost(): string
+            {
+                return 'api.anidb.net';
+            }
+
+            public function lastReplyPort(): int
+            {
+                return 9000;
+            }
+        };
+
+        $waiter = new class implements WaiterInterface {
+            public function wait(float $seconds): void
+            {
+            }
+        };
+
+        return [new AnidbMetadataProvider(udpClient: $transport, waiter: $waiter), $transport];
+    }
+
+    public function test_provider_satisfies_the_shared_configurable_contract(): void
+    {
+        [$provider] = $this->configurableProvider();
+
+        $this->assertInstanceOf(ConfigurableInterface::class, $provider);
+    }
+
+    public function test_configure_is_the_canonical_intake_normalizing_like_the_ctor(): void
+    {
+        [$provider] = $this->configurableProvider();
+
+        $provider->configure(['username' => 'cfg-user', 'api_key' => 'cfg-key']);
+
+        $reflection = new \ReflectionProperty($provider, 'settings');
+        /** @var array<string, mixed> $settings */
+        $settings = $reflection->getValue($provider);
+        $this->assertSame('cfg-user', $settings['username']);
+        $this->assertSame('cfg-key', $settings['api_key']);
+        $this->assertTrue($settings['use_title_dump'], 'declared default applied at intake, not read time');
+        $this->assertSame(TitleDumpUrlMigration::DEFAULT_URL, $settings['title_dump_url']);
+
+        // The default-path session is built against the DELIVERED (normalized)
+        // map — the host flow is construct-bare → configure → onEnable, so the
+        // AUTH path must read what configure delivered.
+        $sessionProperty = new \ReflectionProperty($provider, 'udpSession');
+        /** @var UdpClient $udpSession */
+        $udpSession = $sessionProperty->getValue($provider);
+        $sessionSettings = new \ReflectionProperty(UdpClient::class, 'settings');
+        /** @var array<string, mixed> $handed */
+        $handed = $sessionSettings->getValue($udpSession);
+        $this->assertSame('cfg-user', $handed['username']);
+        $this->assertSame('cfg-key', $handed['api_key']);
+
+        // Injected transport → standalone posture survives intake: no
+        // process-owner coordinator (ANI-S23 law unchanged by the seam move).
+        $coordinator = new \ReflectionProperty($provider, 'udpCoordinator');
+        $this->assertNull($coordinator->getValue($provider));
+    }
+
+    public function test_redelivery_before_connection_swaps_the_default_session_without_closing(): void
+    {
+        [$provider, $transport] = $this->configurableProvider();
+        $provider->configure(['username' => 'first', 'api_key' => 'one']);
+
+        $sessionProperty = new \ReflectionProperty($provider, 'udpSession');
+        /** @var UdpClient $beforeSession */
+        $beforeSession = $sessionProperty->getValue($provider);
+
+        $provider->configure(['username' => 'second', 'api_key' => 'two']);
+
+        /** @var UdpClient $afterSession */
+        $afterSession = $sessionProperty->getValue($provider);
+        $this->assertNotSame($beforeSession, $afterSession, 'the default-path session tracks the newest delivery');
+        $this->assertSame(0, $transport->closeCount, 'a never-connected session is dropped, not closed out from under its owner');
+
+        $sessionSettings = new \ReflectionProperty(UdpClient::class, 'settings');
+        /** @var array<string, mixed> $handed */
+        $handed = $sessionSettings->getValue($afterSession);
+        $this->assertSame('second', $handed['username']);
+    }
+
+    public function test_live_redelivery_while_connected_retires_the_old_default_session(): void
+    {
+        [$provider, $transport] = $this->configurableProvider();
+        $provider->configure(['username' => 'first', 'api_key' => 'one']);
+
+        // Mark the provider as connected (the lazy ensureConnected flip) without
+        // any socket work: the retire-on-replace law is about the flag and the
+        // hand-off, both observable through the injected fake transport.
+        $connected = new \ReflectionProperty($provider, 'connected');
+        $connected->setValue($provider, true);
+
+        $provider->configure(['username' => 'second', 'api_key' => 'two']);
+
+        $this->assertSame(
+            1,
+            $transport->closeCount,
+            'a revoked-credential session must close before the next lookup re-auths under the delivered map',
+        );
+        $this->assertFalse($connected->getValue($provider), 'reconnect is deferred lazily, never inline at intake');
+    }
+
+    public function test_legacy_positional_ctor_door_still_intakes_settings(): void
+    {
+        // Compat pin (one release): the positional settings argument behaves
+        // exactly as before S-anidb-35. The whole pre-existing suite drives
+        // this door; this named pin marks it for retirement review.
+        [$provider] = $this->provider(['username' => 'legacy', 'api_key' => 'key', 'use_title_dump' => false]);
+
+        $reflection = new \ReflectionProperty($provider, 'settings');
+        /** @var array<string, mixed> $settings */
+        $settings = $reflection->getValue($provider);
+        $this->assertSame('legacy', $settings['username']);
+        $this->assertFalse($settings['use_title_dump']);
     }
 }

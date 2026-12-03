@@ -25,6 +25,7 @@ use Phlix\Anidb\Udp\UdpClientInterface;
 use Phlix\Anidb\Udp\UdpCoordinatorInterface;
 use Phlix\Anidb\Udp\WaiterInterface;
 use Phlix\Shared\Metadata\MetadataSourceInterface;
+use Phlix\Shared\Plugin\ConfigurableInterface;
 use Phlix\Shared\Plugin\LifecycleInterface;
 use Psr\Container\ContainerInterface;
 use Psr\Log\LoggerInterface;
@@ -68,7 +69,7 @@ use Psr\Log\LoggerInterface;
  * @package Phlix\Anidb
  * @since 0.1.0
  */
-final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceInterface
+final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceInterface, ConfigurableInterface
 {
     /**
      * Default anime data mask — bytes 1-4 (basic info + names + episodes + ratings).
@@ -229,6 +230,24 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
     private ?UdpCoordinatorInterface $udpCoordinator = null;
 
     /**
+     * S-anidb-35: which collaborators arrived as injected ctor seams. The
+     * settings intake (applySettings) consults these markers to decide whether
+     * it owns the default (production) transport path — an injected transport
+     * or session belongs to its injector (tests, hosts with their own owner)
+     * and is never replaced by a re-delivery.
+     */
+    private ?UdpClientInterface $injectedTransport = null;
+
+    private ?UdpClient $injectedSession = null;
+
+    /**
+     * The explicit $cacheDir constructor argument, kept for applySettings so
+     * the documented resolution order (explicit arg → settings cache_dir →
+     * env → temp) survives across configure() re-delivery unchanged.
+     */
+    private ?string $explicitCacheDir = null;
+
+    /**
      * phlix-anidb-058: PSR-3 seam. Null until a logger is injected or adopted
      * from the host container in onEnable(); while null every notice falls back
      * to the historical error_log sink (zero behavior change for un-armed
@@ -276,9 +295,19 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
     private ?AnidbMetadataProviderAdapter $adapter = null;
 
     /**
-     * @param array{username: string, api_key: string, use_title_dump: bool, title_dump_url: string, cache_dir?: string} $settings
-     *     Plugin settings from plugin.json. api_key is the AniDB API password
-     *     (NOT the website login password).
+     * @param array<string,mixed> $settings
+     *     The raw persisted plugin.json map — partial and wrongly-typed
+     *     deliveries are legal at this boundary (intake normalizes every
+     *     declared key to its type: username/api_key strings,
+     *     use_title_dump bool, title_dump_url string, optional cache_dir).
+     *     api_key is the AniDB API password (NOT the website login password).
+     *     Optional since S-anidb-35: the
+     *     shared ConfigurableInterface::configure() is the canonical intake
+     *     path the host loader drives (construct bare, then configure once
+     *     before onEnable); passing settings positionally here stays accepted
+     *     for one release as a compat door (and is what the pre-0.52 host
+     *     loader fallback binds) — retire it only after configure() carries
+     *     every deployment.
      * @param UdpClientInterface|null $udpClient Transport seam. Defaults to a
      *     {@see SocketUdpClient} bound to the AniDB endpoint, preserving the
      *     original inline-socket behavior. Inject a fake in tests to drive
@@ -317,7 +346,7 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
      *     Null keeps the historical error_log sink — zero behavior change.
      */
     public function __construct(
-        array $settings,
+        array $settings = [],
         ?UdpClientInterface $udpClient = null,
         ?WaiterInterface $waiter = null,
         ?AnimeResponseParser $animeParser = null,
@@ -329,6 +358,62 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
         ?callable $clock = null,
         ?LoggerInterface $logger = null,
     ) {
+        $this->logger = $logger;
+        $this->injectedTransport = $udpClient;
+        $this->injectedSession = $udpSession;
+        $this->explicitCacheDir = $cacheDir;
+        $this->clock = $clock ?? static fn (): float => (float) time();
+        $this->waiter = $waiter ?? new CooperativeWaiter();
+        $this->udpClient = $udpClient ?? new SocketUdpClient(
+            UdpClient::API_HOST,
+            UdpClient::API_PORT,
+            9001,
+            $this->waiter,
+        );
+        $this->animeParser = $animeParser ?? new AnimeResponseParser();
+        $this->filenameExtractor = $filenameExtractor ?? new FilenameTitleExtractor();
+        $this->episodeExtractor = $episodeExtractor ?? new EpisodeExtractor();
+        $this->titleDumpManager = $titleDumpManager;
+        // Everything settings-driven arrives through the one intake seam;
+        // configure() re-runs it with the host's persisted map.
+        $this->applySettings($settings);
+    }
+
+    /**
+     * S-anidb-35: the canonical settings intake from the shared plugin contract.
+     *
+     * The host loader calls this exactly once, between construction and
+     * onEnable(), with the persisted plugin.json settings map
+     * (PluginLoader::applyPersistedSettings). Taking it here instead of only
+     * through the legacy positional ctor argument lets the provider autowire
+     * (no-arg construction) and runs the fossil normalization and the
+     * default-path transport build against the DELIVERED map. Re-delivery of
+     * the same values is idempotent: normalization is pure and the migration
+     * notice is one-shot per fossil value (phlix-anidb-046 marker).
+     *
+     * A later re-delivery on a resident worker (live admin re-save) replaces
+     * the default-path session under the new settings: the retired session is
+     * closed and the next lookup reconnects lazily — the same posture as an
+     * onDisable/onEnable cycle, so a revoked credential never serves commands.
+     * Injected transports and sessions (test seams, hosts with their own
+     * owner) are never touched — their injector keeps ownership.
+     *
+     * @param array<string, mixed> $settings Raw host-delivered settings map.
+     */
+    public function configure(array $settings): void
+    {
+        $this->applySettings($settings);
+    }
+
+    /**
+     * Normalize a raw host-delivered settings map and (re)build the default
+     * pacing coordinator + UDP session against it, honouring the injected-seam
+     * markers recorded by the constructor.
+     *
+     * @param array<string, mixed> $settings Raw host-delivered settings map.
+     */
+    private function applySettings(array $settings): void
+    {
         // One-shot fix-up of a stored `title_dump_url` (SM-0.3). This is the
         // single choke point through which the host delivers persisted
         // settings, and it MUST run here rather than relying on the manifest
@@ -360,15 +445,19 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
         // silent (the fresh-install shape — requireCredentials() remains the
         // AUTH-time safety net, and construction must not hard-fail without
         // them); a PRESENT wrong type is reported once, loudly, value-free
-        // (api_key is secret material), and falls back to its default.
-        $this->logger = $logger;
-        $this->settings = $settings;
-        $this->settings['username'] = self::normalizeCredential($settings, 'username', $logger);
-        $this->settings['api_key'] = self::normalizeCredential($settings, 'api_key', $logger);
-        $this->settings['use_title_dump'] = self::normalizeFlag($settings, 'use_title_dump', true, $logger);
-        $this->settings['title_dump_url'] = $effectiveDumpUrl;
-        $this->cacheDir = $this->resolveCacheDir($settings, $cacheDir);
-        $this->clock = $clock ?? static fn (): float => (float) time();
+        // (api_key is secret material), and falls back to its default. The raw
+        // host map enters as array<string,mixed>; the @var below is the parse-
+        // don't-validate boundary — every subscripted key is assigned its
+        // declared type right after, so the normalized map genuinely carries
+        // the shape the property promises.
+        /** @var array{username: string, api_key: string, use_title_dump: bool, title_dump_url: string, cache_dir?: string} $normalized */
+        $normalized = $settings;
+        $normalized['username'] = self::normalizeCredential($settings, 'username', $this->logger);
+        $normalized['api_key'] = self::normalizeCredential($settings, 'api_key', $this->logger);
+        $normalized['use_title_dump'] = self::normalizeFlag($settings, 'use_title_dump', true, $this->logger);
+        $normalized['title_dump_url'] = $effectiveDumpUrl;
+        $this->settings = $normalized;
+        $this->cacheDir = $this->resolveCacheDir($settings, $this->explicitCacheDir);
         // phlix-anidb-046: emit the migration notice ONE-SHOT per fossil value.
         // The claim marker lives in the cache dir (the plugin's only
         // sanctioned writable state), so worker restarts and repeat
@@ -383,36 +472,33 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
                 $effectiveDumpUrl,
             );
         }
-        $this->waiter = $waiter ?? new CooperativeWaiter();
-        $this->udpClient = $udpClient ?? new SocketUdpClient(
-            UdpClient::API_HOST,
-            UdpClient::API_PORT,
-            9001,
-            $this->waiter,
-        );
-        $this->animeParser = $animeParser ?? new AnimeResponseParser();
-        $this->filenameExtractor = $filenameExtractor ?? new FilenameTitleExtractor();
-        $this->episodeExtractor = $episodeExtractor ?? new EpisodeExtractor();
-        $this->titleDumpManager = $titleDumpManager;
         // ANI-S23: with the default (production) transport, exactly one
         // process host-wide owns the AniDB socket and all packets are paced
         // against a shared ledger. Injected transports/sessions (tests, hosts
         // with their own owner) stay standalone. The credential-test ladder
         // shares this same ledger through a pacing-only adapter — see
         // testCredentials() and LadderPacingCoordinator.
-        $coordinator = $udpSession === null && $udpClient === null
-            ? new FileUdpCoordinator($this->cacheDir, null, $logger)
+        $coordinator = $this->injectedSession === null && $this->injectedTransport === null
+            ? new FileUdpCoordinator($this->cacheDir, null, $this->logger)
             : null;
+        $previousSession = isset($this->udpSession) ? $this->udpSession : null;
         $this->udpCoordinator = $coordinator;
-        $this->udpSession = $udpSession ?? new UdpClient(
+        $this->udpSession = $this->injectedSession ?? new UdpClient(
             $this->settings,
             $this->udpClient,
             $this->waiter,
             null,
             null,
             $coordinator,
-            logger: $logger,
+            logger: $this->logger,
         );
+        if ($this->connected && $previousSession !== null && $previousSession !== $this->udpSession) {
+            // A live re-delivery replaced the default-path session while the
+            // old one was connected: retire it and let the next lookup
+            // reconnect lazily under the newly delivered settings.
+            $previousSession->close();
+            $this->connected = false;
+        }
     }
 
     /**

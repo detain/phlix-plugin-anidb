@@ -446,8 +446,12 @@ final class TitleDumpIndexer
 
         $this->cacheDir = $cacheDir;
         $this->titleDumpUrl = $titleDumpUrl;
-        $this->httpClient = $httpClient ?? function (string $fetchUrl, callable $onResult) use ($logger): void {
-            self::defaultHttpClient($fetchUrl, $onResult, $logger);
+        $this->httpClient = $httpClient ?? function (string $fetchUrl, callable $onResult): void {
+            // Live property read (review S-anidb-34-r1 M2): a late-armed
+            // setLogger() must reach the fetch sink too, so the default
+            // closure forwards $this->logger at CALL time, not the
+            // constructor value captured at build time.
+            self::defaultHttpClient($fetchUrl, $onResult, $this->logger);
         };
         $this->logger = $logger;
     }

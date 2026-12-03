@@ -21,7 +21,6 @@ declare(strict_types=1);
 namespace Phlix\Anidb\Tests\Unit;
 
 use Phlix\Anidb\AnidbMetadataProvider;
-use Phlix\Anidb\TitleDump\TitleDumpIndexer;
 use Phlix\Anidb\TitleDump\TitleDumpManager;
 use Phlix\Anidb\Udp\FileUdpCoordinator;
 use Phlix\Anidb\Udp\UdpClientInterface;
@@ -271,24 +270,45 @@ final class LoggerSeamTest extends TestCase
         }
     }
 
-    public function test_manager_and_indexer_logger_forwarding_is_live_state(): void
+    public function test_manager_setLogger_reaches_an_already_built_indexer(): void
     {
         $dir = self::scratchDir();
-        $url = 'https://api.anidb.net/title_dump/anime-titles.dat.gz';
-        $capture = self::captureLogger();
+        $url = 'https://example.invalid/dump.gz';
 
-        $indexer = new TitleDumpIndexer($dir, $url, null, $capture);
         $manager = new TitleDumpManager($dir, $url);
 
-        // Arm an existing manager with an already-built indexer: setLogger
-        // must forward to the indexer's slot (late-arming proof) and the
-        // indexer's constructor slot must be the injected logger itself.
-        $managerIndexer = new \ReflectionProperty(TitleDumpManager::class, 'indexer');
-        $managerIndexer->setValue($manager, $indexer);
+        // Build the indexer through the manager's own lazy path while NO
+        // logger exists anywhere (review S-anidb-34-r1 M3: the old pin
+        // supplied the capture at construction, so it proved nothing about
+        // the forwarding line). The private indexer() seam is used here as
+        // wiring only — the assertion below is behavioral.
+        $buildIndexer = new \ReflectionMethod(TitleDumpManager::class, 'indexer');
+        $indexer = $buildIndexer->invoke($manager);
 
+        $capture = self::captureLogger();
         $manager->setLogger($capture);
 
-        $indexerLogger = new \ReflectionProperty(TitleDumpIndexer::class, 'logger');
-        self::assertSame($capture, $indexerLogger->getValue($indexer));
+        // Late-arming proof by BEHAVIOR: drive a real indexer notice — the
+        // synchronous fetch-refusal arm of the default client — and convict
+        // that it routes to the capture armed AFTER the indexer existed,
+        // and that nothing raw reached error_log. Delete
+        // TitleDumpManager::setLogger()'s indexer forward and this test
+        // reddens: the notice falls to the un-armed error_log sink.
+        $errFile = sys_get_temp_dir() . '/anidb-logger-seam-errlog-' . bin2hex(random_bytes(6)) . '.log';
+        $previous = ini_get('error_log');
+        ini_set('error_log', $errFile);
+
+        try {
+            self::assertFalse($indexer->downloadAndIndex(), 'refusal arm must settle the attempt as failed');
+        } finally {
+            ini_set('error_log', (string) ($previous === false ? '' : $previous));
+        }
+
+        self::assertNotEmpty($capture->messages, 'the late-armed indexer must route its fetch notices to the manager-supplied capture');
+        self::assertSame([], array_diff($capture->levels, ['warning']), 'every seam notice is a handled degradation warning');
+        self::assertStringContainsString('dump fetch over', $capture->messages[0]);
+
+        $written = is_file($errFile) ? (string) file_get_contents($errFile) : '';
+        self::assertSame('', $written, 'an armed seam must never leave a fetch notice on raw error_log');
     }
 }

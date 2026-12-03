@@ -658,36 +658,6 @@ final class UdpClient
      *
      * @throws \RuntimeException On no reply, or a ban-class refusal.
      */
-    /**
-     * Arm (or disarm with null) the PSR-3 channel after construction — the
-     * provider's onEnable() wires the host logger into the session it built
-     * before any container existed.
-     */
-    public function setLogger(?LoggerInterface $logger): void
-    {
-        $this->logger = $logger;
-    }
-
-    /**
-     * Single degradation sink (phlix-anidb-058): PSR-3 warning when armed
-     * (every message here is a handled degradation notice), error_log
-     * otherwise. Message expressions stay byte-ident to the pre-seam calls,
-     * so the scrub-auth law (no secret material past scrubAuthFailureBody)
-     * is untouched.
-     */
-    private function logNotice(string $message): void
-    {
-        $logger = $this->logger;
-
-        if ($logger !== null) {
-            $logger->warning($message);
-
-            return;
-        }
-
-        error_log($message);
-    }
-
     private function negotiateEncryption(): void
     {
         if (!$this->transport instanceof EncryptableTransportInterface) {
@@ -726,6 +696,36 @@ final class UdpClient
         // body bounded.
         $this->logNotice('AniDB: server refused ENCRYPT (' . self::scrubAuthFailureBody($response)
             . '); continuing on the cleartext AUTH fallback');
+    }
+
+    /**
+     * Arm (or disarm with null) the PSR-3 channel after construction — the
+     * provider's onEnable() wires the host logger into the session it built
+     * before any container existed.
+     */
+    public function setLogger(?LoggerInterface $logger): void
+    {
+        $this->logger = $logger;
+    }
+
+    /**
+     * Single degradation sink (phlix-anidb-058): PSR-3 warning when armed
+     * (every message here is a handled degradation notice), error_log
+     * otherwise. Message expressions stay byte-ident to the pre-seam calls,
+     * so the scrub-auth law (no secret material past scrubAuthFailureBody)
+     * is untouched.
+     */
+    private function logNotice(string $message): void
+    {
+        $logger = $this->logger;
+
+        if ($logger !== null) {
+            $logger->warning($message);
+
+            return;
+        }
+
+        error_log($message);
     }
 
     /**

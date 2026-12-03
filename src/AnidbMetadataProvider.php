@@ -236,9 +236,23 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
      * durable cache and is never shared between workers. Only successful
      * (non-empty) results are memoised, so a transient UDP failure is retried.
      *
-     * @var array<int, array{expires: int, data: array<string, mixed>}>
+     * @var array<int, array{expires: float, data: array<string, mixed>}>
      */
     private array $metadataMemo = [];
+
+    /**
+     * Clock seam for the process-local metadata memo TTL (phlix-anidb-033).
+     *
+     * Production reads the wall clock — the memo is a benign in-process
+     * throttle whose worst failure mode under a clock jump is one early (or
+     * one late) refetch, the same posture phlix-anidb-040 documents for the
+     * TitleDump freshness throttle. Tests inject a fake and ADVANCE it to age
+     * the memo, instead of mutating the private $metadataMemo shape through a
+     * ReflectionClass (the drift-prone poke the finding names).
+     *
+     * @var callable(): float
+     */
+    private $clock;
 
     /**
      * Lazily-built host-contract adapter used by the
@@ -284,6 +298,9 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
      *     override); both are validated at construction — non-string or
      *     non-absolute values are refused loudly (see resolveCacheDir), so the
      *     temp-dir tail is a last resort, not the shipped story.
+     * @param callable|null $clock Seam for tests: drives the metadata memo TTL
+     *     (phlix-anidb-033). Defaults to the wall clock; inject a fake to age
+     *     memo entries honestly instead of poking the private memo array.
      */
     public function __construct(
         array $settings,
@@ -295,6 +312,7 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
         ?TitleDumpManager $titleDumpManager = null,
         ?UdpClient $udpSession = null,
         ?string $cacheDir = null,
+        ?callable $clock = null,
     ) {
         // One-shot fix-up of a stored `title_dump_url` (SM-0.3). This is the
         // single choke point through which the host delivers persisted
@@ -334,6 +352,7 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
         $this->settings['use_title_dump'] = self::normalizeFlag($settings, 'use_title_dump', true);
         $this->settings['title_dump_url'] = $effectiveDumpUrl;
         $this->cacheDir = $this->resolveCacheDir($settings, $cacheDir);
+        $this->clock = $clock ?? static fn (): float => (float) time();
         // phlix-anidb-046: emit the migration notice ONE-SHOT per fossil value.
         // The claim marker lives in the cache dir (the plugin's only
         // sanctioned writable state), so worker restarts and repeat
@@ -801,7 +820,7 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
             return [];
         }
 
-        $now = time();
+        $now = ($this->clock)();
         $memo = $this->metadataMemo[$aid] ?? null;
         if ($memo !== null && $memo['expires'] > $now) {
             return $memo['data'];

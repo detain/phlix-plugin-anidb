@@ -59,6 +59,10 @@ final class SocketUdpClient implements UdpClientInterface, EncryptableTransportI
      * datagram the read loop consumes (review anidb__srphp M3: with framing
      * frames to skip, the budget must bound the WHOLE exchange, not restart
      * per datagram — an endless stale stream can never extend the wait).
+     *
+     * Default for the {@see self::$responseBudgetSeconds} seam; the seam
+     * exists so tests can shrink the budget instead of reflecting into
+     * private const shape (phlix-anidb-033).
      */
     private const RESPONSE_BUDGET_SECONDS = 10;
 
@@ -68,6 +72,8 @@ final class SocketUdpClient implements UdpClientInterface, EncryptableTransportI
     /**
      * Maximum datagram size the transport reads, matching the AniDB UDP MTU
      * contract.
+     *
+     * Default for the {@see self::$maxDatagramBytes} seam (phlix-anidb-033).
      */
     private const MAX_DATAGRAM_BYTES = 1400;
 
@@ -140,6 +146,22 @@ final class SocketUdpClient implements UdpClientInterface, EncryptableTransportI
     private WaiterInterface $waiter;
 
     /**
+     * Framing seam: seconds a single send()/reply exchange may consume before
+     * the bounded read loop gives up (defaults to RESPONSE_BUDGET_SECONDS).
+     * Constructor-injectable so tests exercise the timeout and the socket
+     * options without reflection or a 10 s real wait (phlix-anidb-033).
+     */
+    private float $responseBudgetSeconds;
+
+    /**
+     * Framing seam: maximum datagram size the read loop accepts (defaults to
+     * MAX_DATAGRAM_BYTES, the AniDB UDP MTU contract). Injecting it lets a
+     * test pin the chunking behaviour against oversized datagrams without
+     * mutating a private const (phlix-anidb-033).
+     */
+    private int $maxDatagramBytes;
+
+    /**
      * @param string $host      AniDB UDP API hostname (default api.anidb.net).
      * @param int    $port      AniDB UDP API port (default 9000).
      * @param int    $localPort Preferred local port to bind above 1024 (default 9001);
@@ -148,17 +170,28 @@ final class SocketUdpClient implements UdpClientInterface, EncryptableTransportI
      *                          {@see CooperativeWaiter}: inside a Fiber host the reply
      *                          wait is non-blocking (poll + suspend), elsewhere it is a
      *                          blocking select.
+     * @param float|null $responseBudgetSeconds Framing seam: whole-exchange reply
+     *                          budget in seconds (default RESPONSE_BUDGET_SECONDS = 10).
+     *                          Tests shrink it to exercise the timeout path without a
+     *                          real 10 s wait (phlix-anidb-033).
+     * @param int|null $maxDatagramBytes Framing seam: read-buffer ceiling in bytes
+     *                          (default MAX_DATAGRAM_BYTES = 1400, the AniDB MTU
+     *                          contract). Injectable for framing tests (phlix-anidb-033).
      */
     public function __construct(
         string $host = UdpClient::API_HOST,
         int $port = UdpClient::API_PORT,
         int $localPort = 9001,
-        ?WaiterInterface $waiter = null
+        ?WaiterInterface $waiter = null,
+        ?float $responseBudgetSeconds = null,
+        ?int $maxDatagramBytes = null
     ) {
         $this->waiter = $waiter ?? new CooperativeWaiter();
         $this->host = $host;
         $this->port = $port;
         $this->localPort = $localPort;
+        $this->responseBudgetSeconds = $responseBudgetSeconds ?? (float) self::RESPONSE_BUDGET_SECONDS;
+        $this->maxDatagramBytes = $maxDatagramBytes ?? self::MAX_DATAGRAM_BYTES;
     }
 
     /**
@@ -166,7 +199,8 @@ final class SocketUdpClient implements UdpClientInterface, EncryptableTransportI
      *
      * Creates the datagram socket (no SO_REUSEADDR), binds to a local port
      * above 1024 (the preferred port, sliding forward across a small window if
-     * it is already claimed), and applies 10s send/receive timeouts.
+     * it is already claimed), and applies send/receive timeouts matching the
+     * framed response budget.
      */
     public function open(): void
     {
@@ -224,15 +258,26 @@ final class SocketUdpClient implements UdpClientInterface, EncryptableTransportI
             );
         }
 
-        socket_set_option($this->socket, SOL_SOCKET, SO_RCVTIMEO, ['sec' => 10, 'usec' => 0]);
-        socket_set_option($this->socket, SOL_SOCKET, SO_SNDTIMEO, ['sec' => 10, 'usec' => 0]);
+        // Socket-level timeouts track the framed budget seam (ceil to the
+        // second floor, sub-second remainder in microseconds) so a test that
+        // injects a small budget also gets small blocking-mode fallback
+        // timeouts (phlix-anidb-033).
+        $budgetSec = (int) floor($this->responseBudgetSeconds);
+        socket_set_option($this->socket, SOL_SOCKET, SO_RCVTIMEO, [
+            'sec' => $budgetSec,
+            'usec' => (int) round(($this->responseBudgetSeconds - $budgetSec) * 1e6),
+        ]);
+        socket_set_option($this->socket, SOL_SOCKET, SO_SNDTIMEO, [
+            'sec' => $budgetSec,
+            'usec' => (int) round(($this->responseBudgetSeconds - $budgetSec) * 1e6),
+        ]);
     }
 
     /**
      * {@inheritDoc}
      *
-     * Async-native by default (ANI-S22): within the 10 s budget the reply wait
-     * is a non-blocking `socket_select()` poll with a Fiber-suspending yield
+     * Async-native by default (ANI-S22): within the response budget the reply
+     * wait is a non-blocking `socket_select()` poll with a Fiber-suspending yield
      * between polls (see {@see awaitReadable()}), so a silent AniDB no longer
      * occupies the resident worker. Only when no event loop is reachable
      * (CLI, a dedicated blocking worker) does it fall back to one blocking
@@ -273,7 +318,7 @@ final class SocketUdpClient implements UdpClientInterface, EncryptableTransportI
         // previous one's trailing frame. Skipping frames inside one bounded
         // loop fixes both shapes without a pre-send drain: any stale framing
         // frame is consumed by the same loop that then waits for the result.
-        $deadline = microtime(true) + self::RESPONSE_BUDGET_SECONDS;
+        $deadline = microtime(true) + $this->responseBudgetSeconds;
 
         while (true) {
             $remaining = $deadline - microtime(true);
@@ -291,7 +336,7 @@ final class SocketUdpClient implements UdpClientInterface, EncryptableTransportI
             $recvFrom = '';
             $port = 0;
 
-            $recvResult = @socket_recvfrom($this->socket, $recvBuf, self::MAX_DATAGRAM_BYTES, 0, $recvFrom, $port);
+            $recvResult = @socket_recvfrom($this->socket, $recvBuf, $this->maxDatagramBytes, 0, $recvFrom, $port);
 
             if ($recvResult === false) {
                 return null;

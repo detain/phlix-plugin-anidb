@@ -4,10 +4,18 @@
  * Flood-interval invariant tests (review plugin-anidb__srphp #1).
  *
  * AniDB's UDP API forbids more than one packet every four seconds, and the
- * server counts EVERY datagram toward the rate limit — PING keep-alives and
- * AUTH retries included. These tests drive {@see UdpClient} through a
- * transport fake that records a send/wait event timeline, pinning that no
- * sender path (command, PING, 506 re-auth AUTH) bypasses the interval gate.
+ * server counts EVERY datagram toward the rate limit — PING keep-alives,
+ * AUTH retries and the ENCRYPT rung of the auth ladder included. These tests
+ * drive {@see UdpClient} through a transport fake that records a send/wait
+ * event timeline, pinning that no sender path (command, PING, 506 re-auth
+ * ENCRYPT+AUTH) bypasses the interval gate.
+ *
+ * phlix-anidb-030: the timeline transport implements the encryptable seam,
+ * so the ENCRYPT→AUTH ladder pays the pacing gate like every other packet —
+ * the boot test pins the full paced ladder end to end.
+ * phlix-anidb-033: every client here runs on the injected clock seam; aging
+ * happens by advancing the fake clock, never by mutating private stamps
+ * through a ReflectionClass.
  *
  * @copyright 2026 Joe Huss <detain@interserver.net>
  * @license   MIT
@@ -16,6 +24,7 @@ declare(strict_types=1);
 
 namespace Phlix\Anidb\Tests\Unit;
 
+use Phlix\Anidb\Udp\EncryptableTransportInterface;
 use Phlix\Anidb\Udp\FileUdpCoordinator;
 use Phlix\Anidb\Udp\UdpClient;
 use Phlix\Anidb\Udp\UdpClientInterface;
@@ -40,47 +49,36 @@ final class AnidbFloodIntervalTest extends TestCase
         return $interval;
     }
 
-    private static function setPrivateProperty(UdpClient $client, string $name, mixed $value): void
-    {
-        $property = (new \ReflectionClass($client))->getProperty($name);
-        $property->setValue($client, $value);
-    }
-
-    /**
-     * A send stamp aged by $ageSeconds in the CLIENT'S OWN clock scale
-     * (phlix-anidb-040): the production pacing clock is monotonic hrtime,
-     * not wall-clock, so a microtime(true)-derived poke would mix scales
-     * and the gate would read a send millennia in the future.
-     */
-    private static function agedStamp(UdpClient $client, float $ageSeconds): float
-    {
-        $clock = (new \ReflectionProperty(UdpClient::class, 'clock'))->getValue($client);
-        self::assertIsCallable($clock);
-
-        return $clock() - $ageSeconds;
-    }
-
     /**
      * Keep-alive leg: with a due ping and a clean pre-window, the PING and
      * the command must not leave back-to-back — the command pays the full
      * interval behind the PING.
+     *
+     * phlix-anidb-033: the session is aged by ADVANCING the injected clock
+     * seam past the keep-alive interval — no reflection writes into the
+     * private stamps.
      */
     public function test_command_after_keepalive_ping_pays_the_flood_interval(): void
     {
         $timeline = new PacketTimeline();
         $waiter = null;
+        $clock = null;
         $client = $this->makeClientWithResponses(
             $timeline,
-            ['200 K1 LOGIN ACCEPTED', '300 PONG', '230 ANIME ok'],
+            ['209 S1 ENCRYPTION ENABLED', '200 K1 LOGIN ACCEPTED', '300 PONG', '230 ANIME ok'],
             $waiter,
+            $clock,
         );
         $client->authenticate();
 
-        // Force the keep-alive branch; make the window before the ping clean
-        // so the only legitimate wait left is the one behind the PING.
-        self::setPrivateProperty($client, 'lastActivityTime', time() - (30 * 60) - 1);
-        self::setPrivateProperty($client, 'lastSendTimestamp', self::agedStamp($client, 10.0));
+        // Age the session past the keep-alive interval on the seam; the
+        // last send is also >4 s old on that scale, so the window before the
+        // PING is clean and the only legitimate wait left is the one behind
+        // the PING.
+        $this->assertNotNull($clock);
+        $clock->advance(30 * 60 + 1);
         $timeline->events = [];
+        $waiter->durations = [];
 
         $result = $client->sendCommand('ANIME aid=1');
 
@@ -92,34 +90,44 @@ final class AnidbFloodIntervalTest extends TestCase
             $timeline->hasWaitBetween($pingIndex, $commandIndex),
             'the command followed its PING back-to-back — AniDB counts both packets toward the rate limit',
         );
-        $this->assertNotNull($waiter);
-        $this->assertCount(1, $waiter->durations);
-        $this->assertEqualsWithDelta(self::floodInterval(), $waiter->durations[0], 0.5);
+        // The frozen seam makes the arithmetic exact: the command pays one
+        // whole interval behind the PING and nothing else pays.
+        $this->assertSame([self::floodInterval()], $waiter->durations);
     }
 
     /**
-     * 506 re-auth leg: the AUTH that replaces an expired session must pay the
-     * interval behind the command that just received the 506 — and the retried
-     * command must pay again behind that AUTH.
+     * 506 re-auth leg: the ENCRYPT+AUTH ladder that replaces an expired
+     * session must pay the interval rung by rung — the re-auth ENCRYPT behind
+     * the command that received the 506, the AUTH behind its ENCRYPT, and the
+     * retried command behind that AUTH (phlix-anidb-030).
      */
     public function test_session_expired_reauth_pays_the_flood_interval_before_and_after_auth(): void
     {
         $timeline = new PacketTimeline();
         $waiter = null;
+        $clock = null;
         $client = $this->makeClientWithResponses(
             $timeline,
             [
-                '200 K1 LOGIN ACCEPTED', // bootstrap AUTH
-                '506 INVALID SESSION',   // first command answer
-                '200 K2 LOGIN ACCEPTED', // re-auth AUTH
-                '230 ANIME ok',          // retried command
+                '209 S1 ENCRYPTION ENABLED', // bootstrap ENCRYPT
+                '200 K1 LOGIN ACCEPTED',      // bootstrap AUTH
+                '506 INVALID SESSION',        // first command answer
+                '209 S2 ENCRYPTION ENABLED',  // re-auth ENCRYPT
+                '200 K2 LOGIN ACCEPTED',      // re-auth AUTH
+                '230 ANIME ok',               // retried command
             ],
             $waiter,
+            $clock,
         );
         $client->authenticate();
 
-        self::setPrivateProperty($client, 'lastSendTimestamp', self::agedStamp($client, 10.0));
+        // Clean the window on the seam (replaces the agedStamp poke): the
+        // first command leaves immediately and every ladder rung behind it
+        // pays.
+        $this->assertNotNull($clock);
+        $clock->advance(10.0);
         $timeline->events = [];
+        $waiter->durations = [];
 
         $result = $client->sendCommand('ANIME aid=1');
 
@@ -127,32 +135,45 @@ final class AnidbFloodIntervalTest extends TestCase
         $this->assertSame('K2', $this->sessionKeyOf($client));
 
         $firstCommand = $timeline->indexOfSend('ANIME aid=1');
-        $reauthAuth = $timeline->indexOfSend('AUTH', $firstCommand);
+        $reauthEncrypt = $timeline->indexOfSend('ENCRYPT', $firstCommand);
+        $reauthAuth = $timeline->indexOfSend('AUTH', $reauthEncrypt);
         $retriedCommand = $timeline->indexOfSend('ANIME aid=1', $reauthAuth);
 
         $this->assertTrue(
-            $timeline->hasWaitBetween($firstCommand, $reauthAuth),
-            'the re-auth AUTH left back-to-back behind the command that expired the session',
+            $timeline->hasWaitBetween($firstCommand, $reauthEncrypt),
+            'the re-auth ENCRYPT left back-to-back behind the command that expired the session',
+        );
+        $this->assertTrue(
+            $timeline->hasWaitBetween($reauthEncrypt, $reauthAuth),
+            'the re-auth AUTH left back-to-back behind its own ENCRYPT rung',
         );
         $this->assertTrue(
             $timeline->hasWaitBetween($reauthAuth, $retriedCommand),
             'the retried command left back-to-back behind its AUTH',
         );
+        // Exactly three paced legs: command→ENCRYPT, ENCRYPT→AUTH,
+        // AUTH→retried command; the first command itself left clean.
+        $this->assertSame([self::floodInterval(), self::floodInterval(), self::floodInterval()], $waiter->durations);
     }
 
     /**
-     * Boot characterization (passes before and after the cure): the first
-     * AUTH of a fresh client has no previous send to space behind and must
-     * leave immediately; the first command pays the full interval behind it.
+     * Boot characterization (phlix-anidb-030 crown): the first datagram of a
+     * fresh client — the ladder's ENCRYPT rung — has no previous send to
+     * space behind and must leave immediately; the AUTH then pays the full
+     * interval behind the ENCRYPT, and the first command pays again behind
+     * the AUTH. The whole ENCRYPT→AUTH ladder runs through the real pacing
+     * gate.
      */
     public function test_boot_auth_leaves_immediately_and_the_first_command_pays_behind_it(): void
     {
         $timeline = new PacketTimeline();
         $waiter = null;
+        $clock = null;
         $client = $this->makeClientWithResponses(
             $timeline,
-            ['200 K1 LOGIN ACCEPTED', '230 ANIME ok'],
+            ['209 S1 ENCRYPTION ENABLED', '200 K1 LOGIN ACCEPTED', '230 ANIME ok'],
             $waiter,
+            $clock,
         );
 
         $result = $client->sendCommand('ANIME aid=1');
@@ -162,37 +183,49 @@ final class AnidbFloodIntervalTest extends TestCase
         $firstEvent = $timeline->events[0] ?? null;
         $this->assertIsArray($firstEvent);
         $this->assertSame('send', $firstEvent['kind']);
-        $this->assertStringStartsWith('AUTH ', $firstEvent['detail']);
+        $this->assertStringStartsWith('ENCRYPT ', $firstEvent['detail']);
 
+        $authIndex = $timeline->indexOfSend('AUTH ');
         $commandIndex = $timeline->indexOfSend('ANIME aid=1');
-        $this->assertTrue($timeline->hasWaitBetween(0, $commandIndex));
+        $this->assertTrue(
+            $timeline->hasWaitBetween(0, $authIndex),
+            'the AUTH left back-to-back behind its own ENCRYPT rung — the gate must pace the ladder',
+        );
+        $this->assertTrue($timeline->hasWaitBetween($authIndex, $commandIndex));
         $this->assertNotNull($waiter);
-        $this->assertCount(1, $waiter->durations);
-        $this->assertEqualsWithDelta(self::floodInterval(), $waiter->durations[0], 0.5);
+        $this->assertSame([self::floodInterval(), self::floodInterval()], $waiter->durations);
     }
 
     /**
      * Wire a client to the timeline fakes with an ordered response queue on
      * the transport; explicit validOriginHosts keeps origin validation
-     * deterministic without DNS. The recording waiter is surfaced by
-     * reference for interval-size assertions.
+     * deterministic without DNS. The recording waiter and the pacing clock
+     * are surfaced by reference for interval-size assertions and honest
+     * time-aging (phlix-anidb-033).
      *
-     * @param list<string|null>   $responses
-     * @param TimelineWaiter|null $waiterOut
+     * @param list<string|null>    $responses
+     * @param TimelineWaiter|null  $waiterOut
+     * @param FakePacingClock|null $clockOut
      */
     private function makeClientWithResponses(
         PacketTimeline $timeline,
         array $responses,
         ?TimelineWaiter &$waiterOut,
+        ?FakePacingClock &$clockOut = null,
     ): UdpClient {
         $waiter = new TimelineWaiter($timeline);
         $waiterOut = $waiter;
+        $clock = new FakePacingClock(100_000.0);
+        $clockOut = $clock;
 
         return new UdpClient(
             ['username' => 'testuser', 'api_key' => 'testkey'],
             new TimelineUdpClient($timeline, $responses),
             $waiter,
             ['api.anidb.net'],
+            null,
+            null,
+            $clock->read(...),
         );
     }
 
@@ -221,12 +254,14 @@ final class AnidbFloodIntervalTest extends TestCase
     {
         $clock = new FakePacingClock(100_000.0);
         $waiter = new FakePacingWaiter($clock); // cap 5.0: mirrors both production waiters
-        $coordinator = new QueueDepthCoordinator([4.0, 8.0]); // AUTH slot, then a depth-2 burst
+        // ENCRYPT leaves clean (a 0 s reservation), AUTH pays its own 4 s,
+        // then the command's queue-depth-2 burst reservation of 8 s arrives.
+        $coordinator = new QueueDepthCoordinator([0.0, 4.0, 8.0]);
         $timeline = new PacketTimeline();
 
         $client = new UdpClient(
             settings: ['username' => 'testuser', 'api_key' => 'testkey'],
-            transport: new TimelineUdpClient($timeline, ['200 K1 LOGIN ACCEPTED', '230 ANIME ok']),
+            transport: new TimelineUdpClient($timeline, ['209 S1 ENCRYPTION ENABLED', '200 K1 LOGIN ACCEPTED', '230 ANIME ok']),
             waiter: $waiter,
             validOriginHosts: ['api.anidb.net'],
             coordinator: $coordinator,
@@ -235,9 +270,9 @@ final class AnidbFloodIntervalTest extends TestCase
 
         $this->assertSame('230 ANIME ok', $client->sendCommand('ANIME aid=1'));
 
-        // AUTH paid its own 4 s; the command's 8 s reservation arrived as two
-        // 4 s chunks — every request is at most one flood interval, so no
-        // waiter cap can ever truncate pacing again.
+        // The AUTH rung paid its own 4 s; the command's 8 s reservation
+        // arrived as two 4 s chunks — every request is at most one flood
+        // interval, so no waiter cap can ever truncate pacing again.
         $this->assertSame([4.0, 4.0, 4.0], $waiter->requests);
         $this->assertLessThanOrEqual(self::floodInterval(), max($waiter->requests));
 
@@ -246,7 +281,7 @@ final class AnidbFloodIntervalTest extends TestCase
         // have stamped 100009.0 (five seconds into the reservation).
         $this->assertSame(100_012.0, $clock->now);
         $this->assertSame(100_012.0, $this->privateFloat($client, 'lastSendTimestamp'));
-        $this->assertSame(2, $coordinator->calls);
+        $this->assertSame(3, $coordinator->calls);
     }
 
     /**
@@ -263,12 +298,12 @@ final class AnidbFloodIntervalTest extends TestCase
     {
         $clock = new FakePacingClock(100_000.0);
         $waiter = new FakePacingWaiter($clock, cap: PHP_FLOAT_MAX, oversleepFactor: 1.5);
-        $coordinator = new QueueDepthCoordinator([4.0, 8.0]);
+        $coordinator = new QueueDepthCoordinator([0.0, 4.0, 8.0]);
         $timeline = new PacketTimeline();
 
         $client = new UdpClient(
             settings: ['username' => 'testuser', 'api_key' => 'testkey'],
-            transport: new TimelineUdpClient($timeline, ['200 K1 LOGIN ACCEPTED', '230 ANIME ok']),
+            transport: new TimelineUdpClient($timeline, ['209 S1 ENCRYPTION ENABLED', '200 K1 LOGIN ACCEPTED', '230 ANIME ok']),
             waiter: $waiter,
             validOriginHosts: ['api.anidb.net'],
             coordinator: $coordinator,
@@ -277,10 +312,11 @@ final class AnidbFloodIntervalTest extends TestCase
 
         $this->assertSame('230 ANIME ok', $client->sendCommand('ANIME aid=1'));
 
-        // AUTH gate: one 4 s request (overslept to 6 s, slot reached, stamped
-        // honestly at the late clock). Command gate: slot = stamp + 8 s; the
-        // first 4 s chunk oversleeps 6 s, and the re-check shrinks the last
-        // request to the 2 s the slot still lacks — NOT another 4 s.
+        // ENCRYPT leaves clean (0 s reservation); the AUTH gate takes one 4 s
+        // request (overslept to 6 s, slot reached, stamped honestly at the
+        // late clock). Command gate: slot = stamp + 8 s; the first 4 s chunk
+        // oversleeps 6 s, and the re-check shrinks the last request to the 2 s
+        // the slot still lacks — NOT another 4 s.
         $this->assertSame([4.0, 4.0, 2.0], $waiter->requests);
         $this->assertSame(100_015.0, $clock->now);
         $this->assertSame(100_015.0, $this->privateFloat($client, 'lastSendTimestamp'));
@@ -330,7 +366,7 @@ PHP);
         $waiter = new TimelineWaiter($timeline);
         $client = new UdpClient(
             settings: ['username' => 'testuser', 'api_key' => 'testkey'],
-            transport: new TimelineUdpClient($timeline, ['200 K1 LOGIN ACCEPTED', '230 ANIME ok']),
+            transport: new TimelineUdpClient($timeline, ['209 S1 ENCRYPTION ENABLED', '200 K1 LOGIN ACCEPTED', '230 ANIME ok']),
             waiter: $waiter,
             validOriginHosts: ['api.anidb.net'],
             coordinator: new FileUdpCoordinator($dir),
@@ -352,14 +388,21 @@ PHP);
             @rmdir($dir);
         }
 
-        // AUTH: local requirement is deeply negative at boot, the declined
-        // reservation's 4.0 dominates it; command: its local gate has barely
-        // elapsed (fakes do not sleep), 4.0 dominates again. Every packet
-        // pays exactly one whole interval even though no slot was shared.
-        $this->assertSame([4.0, 4.0], $waiter->durations);
+        // ENCRYPT: local requirement is deeply negative at boot, the declined
+        // reservation's 4.0 dominates it; AUTH and command: their local gates
+        // have barely elapsed (fakes do not sleep), 4.0 dominates again.
+        // Every packet pays exactly one whole interval even though no slot
+        // was shared — the ladder included (phlix-anidb-030).
+        $this->assertSame([4.0, 4.0, 4.0], $waiter->durations);
+        $encryptIndex = $timeline->indexOfSend('ENCRYPT ');
+        $authIndex = $timeline->indexOfSend('AUTH ');
         $commandIndex = $timeline->indexOfSend('ANIME aid=1');
         $this->assertTrue(
-            $timeline->hasWaitBetween($timeline->indexOfSend('AUTH '), $commandIndex),
+            $timeline->hasWaitBetween($encryptIndex, $authIndex),
+            'the AUTH left back-to-back behind its ENCRYPT rung — a decline must never skip the interval',
+        );
+        $this->assertTrue(
+            $timeline->hasWaitBetween($authIndex, $commandIndex),
             'the command left back-to-back behind its AUTH — a decline must never skip the interval',
         );
         $this->assertLessThan(2.0, $elapsed, 'the LOCK_NB decline must bound the send gate, not park it');
@@ -423,21 +466,42 @@ final class PacketTimeline
 }
 
 /**
- * {@see UdpClientInterface} fake that records every payload on the shared
- * timeline and pops canned replies in order. Always reports the legitimate
- * reply origin so origin validation never masks the behavior under test.
+ * {@see UdpClientInterface} + {@see EncryptableTransportInterface} fake that
+ * records every payload on the shared timeline and pops canned replies in
+ * order. Always reports the legitimate reply origin so origin validation
+ * never masks the behavior under test.
+ *
+ * phlix-anidb-030: implementing the encryptable seam means the real client
+ * drives its ENCRYPT rung through {@see UdpClient::udpSend()} — the same
+ * paced path as every other datagram — so the flood suite pins the complete
+ * ENCRYPT→AUTH ladder, not just its order. The key it accepts is recorded
+ * for handshake assertions; payload "encryption" itself is intentionally a
+ * no-op (the framing tests exercise the real cipher elsewhere).
  *
  * @internal Test fixture only.
  */
-final class TimelineUdpClient implements UdpClientInterface
+final class TimelineUdpClient implements UdpClientInterface, EncryptableTransportInterface
 {
     /** @var list<string|null> */
     private array $responses;
+
+    /** The key the client last installed through the cipher seam. */
+    public ?string $installedKey = null;
 
     /** @param list<string|null> $responses */
     public function __construct(private PacketTimeline $timeline, array $responses = [])
     {
         $this->responses = $responses;
+    }
+
+    public function setCipherKey(?string $rawKey): void
+    {
+        $this->installedKey = $rawKey;
+    }
+
+    public function hasCipherKey(): bool
+    {
+        return $this->installedKey !== null;
     }
 
     public function open(): void

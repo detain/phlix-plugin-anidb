@@ -129,18 +129,32 @@ final class TitleDumpManager
     private ?int $loadedIndexMtime = null;
 
     /**
-     * time() of the last freshness pass — the throttle behind ensureFresh().
-     * 0 means "never", so the first search after load always checks.
+     * Clock-seam reading of the last freshness pass — the throttle behind
+     * ensureFresh(). 0 means "never", so the first search after load always
+     * checks.
      *
-     * phlix-anidb-040 posture: wall-clock time() is kept by design. This is a
-     * benign in-process throttle whose failure mode under a clock jump is at
-     * worst one extra (or one skipped) stat-compare round — the comparisons it
-     * paces run against FILE mtimes, host-wide wall-clock artifacts the
-     * indexer's TTL arms document (TitleDumpIndexer::markerIsLive() /
-     * indexMtimeIsFresh()). The monotonic-hrtime law governs the UdpClient
-     * flood gate, where an early opening un-paces packets toward AniDB bans.
+     * phlix-anidb-040 posture: the wall clock is kept by DESIGN (the default
+     * below is time()). This is a benign in-process throttle whose failure
+     * mode under a clock jump is at worst one extra (or one skipped)
+     * stat-compare round — the comparisons it paces run against FILE mtimes,
+     * host-wide wall-clock artifacts the indexer's TTL arms document
+     * (TitleDumpIndexer::markerIsLive() / indexMtimeIsFresh()). The
+     * monotonic-hrtime law governs the UdpClient flood gate, where an early
+     * opening un-paces packets toward AniDB bans.
+     *
+     * phlix-anidb-033 adds the INJECTION seam on top of that posture: tests
+     * advance a fake clock to cross the throttle window instead of mutating
+     * this private through a ReflectionClass.
      */
-    private int $lastFreshnessCheck = 0;
+    private float $lastFreshnessCheck = 0.0;
+
+    /**
+     * Clock seam feeding {@see self::$lastFreshnessCheck}
+     * (phlix-anidb-033). Production default is the wall clock.
+     *
+     * @var callable(): float
+     */
+    private $clock;
 
     /**
      * @param string                           $cacheDir     Directory for cached index file.
@@ -149,14 +163,19 @@ final class TitleDumpManager
      * @param (callable(string,callable):void)|null $httpClient Transport seam for the indexer (tests).
      * @param int $maxIndexFileBytes Cap on the cached index read; an oversize file falls back to
      *     an empty index (ANI-21). Defaults to {@see MAX_INDEX_FILE_BYTES}.
+     * @param callable|null $clock Seam for tests: drives the freshness throttle
+     *     (phlix-anidb-033). Defaults to the wall clock — advance a fake to
+     *     cross the window instead of poking the private stamp.
      */
     public function __construct(
         string $cacheDir,
         string $titleDumpUrl,
         ?callable $httpClient = null,
         int $maxIndexFileBytes = self::MAX_INDEX_FILE_BYTES,
+        ?callable $clock = null,
     ) {
         $this->maxIndexFileBytes = max(1, $maxIndexFileBytes);
+        $this->clock = $clock ?? static fn (): float => (float) time();
         $this->cacheDir = $cacheDir;
         $this->titleDumpUrl = $titleDumpUrl;
         $this->httpClient = $httpClient;
@@ -374,7 +393,7 @@ final class TitleDumpManager
             return;
         }
 
-        $now = time();
+        $now = ($this->clock)();
         if (($now - $this->lastFreshnessCheck) < self::FRESHNESS_CHECK_INTERVAL_SECONDS) {
             return;
         }

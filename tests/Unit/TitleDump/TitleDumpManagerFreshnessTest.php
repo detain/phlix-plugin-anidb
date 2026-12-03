@@ -10,6 +10,7 @@ declare(strict_types=1);
 
 namespace Phlix\Anidb\Tests\Unit\TitleDump;
 
+use Phlix\Anidb\Tests\Unit\FakePacingClock;
 use Phlix\Anidb\TitleDump\TitleDumpIndexer;
 use Phlix\Anidb\TitleDump\TitleDumpManager;
 use PHPUnit\Framework\TestCase;
@@ -28,6 +29,12 @@ use PHPUnit\Framework\TestCase;
  *
  * Every case drives the real disk path through the public search() entry
  * point — hermetic temp dirs + fake HTTP seams, no network.
+ *
+ * phlix-anidb-033: the 60 s freshness throttle now ages by advancing an
+ * injected clock seam surfaced by the manager() helper — the old
+ * resetFreshnessThrottle reflection write (setValue on a private stamp) is
+ * gone; a throttle that only a poke can release is a throttle no test can
+ * honestly prove still ticks.
  */
 final class TitleDumpManagerFreshnessTest extends TestCase
 {
@@ -118,7 +125,7 @@ final class TitleDumpManagerFreshnessTest extends TestCase
         // Our own download fails (no body) — no file, empty memo.
         $manager = $this->manager(static function (string $url, callable $onResult): void {
             $onResult(null);
-        });
+        }, $clock);
 
         $this->assertNull($manager->search('Late Arrival'));
 
@@ -126,7 +133,8 @@ final class TitleDumpManagerFreshnessTest extends TestCase
         $this->writeIndexJson([
             ['aid' => 5, 'titles' => [['title' => 'Late Arrival', 'type' => 'main', 'lang' => 'en']]],
         ]);
-        $this->resetFreshnessThrottle($manager);
+        // phlix-anidb-033: release the freshness throttle on the seam.
+        $clock->advance(self::freshnessInterval() + 1.0);
 
         $this->assertSame(
             5,
@@ -156,7 +164,7 @@ final class TitleDumpManagerFreshnessTest extends TestCase
         $manager = $this->manager(function (): void {
             // Never invoked: the file starts fresh, so no download is expected.
             $this->fail('no fetch expected for a fresh file');
-        });
+        }, $clock);
 
         $this->assertSame(1, $manager->search('First Content'));
 
@@ -166,7 +174,9 @@ final class TitleDumpManagerFreshnessTest extends TestCase
             ['aid' => 7, 'titles' => [['title' => 'Async Arrival', 'type' => 'main', 'lang' => 'en']]],
         ], $indexFile);
         touch($indexFile, time() - 10);
-        $this->resetFreshnessThrottle($manager);
+        // phlix-anidb-033: release the freshness throttle on the seam so the
+        // next search runs a real freshness pass.
+        $clock->advance(self::freshnessInterval() + 1.0);
 
         $this->assertSame(7, $manager->search('Async Arrival'));
         $this->assertNull($manager->search('First Content'));
@@ -212,9 +222,31 @@ final class TitleDumpManagerFreshnessTest extends TestCase
     /**
      * @param callable(string,callable):void $httpClient
      */
-    private function manager(callable $httpClient): TitleDumpManager
+    private function manager(callable $httpClient, ?FakePacingClock &$clockOut = null): TitleDumpManager
     {
-        return new TitleDumpManager($this->tmpDir, 'https://anidb.invalid/api/anime-titles.dat.gz', $httpClient);
+        $clock = new FakePacingClock(100_000.0);
+        $clockOut = $clock;
+
+        return new TitleDumpManager(
+            $this->tmpDir,
+            'https://anidb.invalid/api/anime-titles.dat.gz',
+            $httpClient,
+            clock: [$clock, 'read'],
+        );
+    }
+
+    /**
+     * The real throttle window, read from the class's own private constant —
+     * a seam advance must out-age the law itself, never a literal that can
+     * drift out of sync with it.
+     */
+    private static function freshnessInterval(): float
+    {
+        $value = (new \ReflectionClass(TitleDumpManager::class))
+            ->getConstant('FRESHNESS_CHECK_INTERVAL_SECONDS');
+        self::assertIsInt($value);
+
+        return (float) $value;
     }
 
     /**
@@ -258,15 +290,5 @@ final class TitleDumpManagerFreshnessTest extends TestCase
         file_put_contents($file, json_encode($entries, JSON_PRETTY_PRINT));
 
         return $file;
-    }
-
-    /**
-     * Jump the throttle so the next search() performs a freshness pass
-     * without the suite waiting 60 real seconds.
-     */
-    private function resetFreshnessThrottle(TitleDumpManager $manager): void
-    {
-        $prop = new \ReflectionProperty(TitleDumpManager::class, 'lastFreshnessCheck');
-        $prop->setValue($manager, 0);
     }
 }

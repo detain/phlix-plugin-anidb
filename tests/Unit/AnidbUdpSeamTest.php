@@ -31,8 +31,12 @@ final class AnidbUdpSeamTest extends TestCase
 
     /**
      * Build a UdpClient wired to the supplied fake transport and waiter.
+     *
+     * phlix-anidb-033: an optional clock seam is forwarded so pacing tests
+     * age the client by advancing the fake clock instead of writing private
+     * stamps through a ReflectionClass.
      */
-    private function makeUdpClient(UdpClientInterface $udp, WaiterInterface $waiter): UdpClient
+    private function makeUdpClient(UdpClientInterface $udp, WaiterInterface $waiter, ?callable $clock = null): UdpClient
     {
         return new UdpClient(
             [
@@ -41,6 +45,10 @@ final class AnidbUdpSeamTest extends TestCase
             ],
             $udp,
             $waiter,
+            null,
+            null,
+            null,
+            $clock,
         );
     }
 
@@ -198,21 +206,23 @@ final class AnidbUdpSeamTest extends TestCase
             "230 ANIME\n1|data",              // First ANIME response
             "230 ANIME\n2|data",              // Second ANIME response
         ]);
-        $waiter = new NoOpWaiter();
+        // phlix-anidb-033: the gate runs on the injected clock seam, so aging
+        // the session is a fake-clock advance — no ReflectionClass write of
+        // lastSendTimestamp. The fake waiter advances the same clock on every
+        // wait (phlix-anidb-040: monotonic scale, boot-offset irrelevant
+        // because every stamp shares the seam).
+        $clock = new FakePacingClock(100_000.0);
+        $waiter = new FakePacingWaiter($clock);
 
-        $client = $this->makeUdpClient($udp, $waiter);
+        $client = $this->makeUdpClient($udp, $waiter, [$clock, 'read']);
 
-        // First command: establishes baseline and triggers first wait.
+        // First command: AUTH leaves clean (fresh seam vs zero stamp is a
+        // huge elapsed), ANIME pays the interval behind it.
         $client->sendCommand('ANIME aid=1');
 
-        // Simulate elapsed time since last send by directly setting
-        // lastSendTimestamp — in the client's own clock scale
-        // (phlix-anidb-040: the pacing clock is monotonic hrtime).
-        $reflection = new \ReflectionClass($client);
-        $lastSendProp = $reflection->getProperty('lastSendTimestamp');
-        $clock = $reflection->getProperty('clock')->getValue($client);
-        $this->assertIsCallable($clock);
-        $lastSendProp->setValue($client, $clock() - $elapsedSinceLastSend);
+        // Age the session by the dataset's elapsed since that send — on the
+        // seam, deterministically.
+        $clock->advance($elapsedSinceLastSend);
 
         // Second command triggers enforceFloodProtection() before sending.
         $client->sendCommand('ANIME aid=2');
@@ -221,11 +231,11 @@ final class AnidbUdpSeamTest extends TestCase
         // Second command's wait depends on elapsed time.
         if ($expectedWaitTime === null) {
             // Only the first command's wait should be recorded.
-            $this->assertCount(1, $waiter->waits);
+            $this->assertCount(1, $waiter->requests);
         } else {
             // Two waits: first command + second command's flood protection.
-            $this->assertCount(2, $waiter->waits);
-            $this->assertEqualsWithDelta($expectedWaitTime, $waiter->waits[1], 0.001);
+            $this->assertCount(2, $waiter->requests);
+            $this->assertEqualsWithDelta($expectedWaitTime, $waiter->requests[1], 0.001);
         }
     }
 
@@ -453,22 +463,21 @@ final class AnidbUdpSeamTest extends TestCase
             '200 SESSIONKEY LOGIN ACCEPTED',
             '200 LOGOUT ACCEPTED',
         ]);
+        // phlix-anidb-033: the gate ages on the injected seam.
+        $clock = new FakePacingClock(100_000.0);
         $waiter = new NoOpWaiter();
 
-        $client = $this->makeUdpClient($udp, $waiter);
+        $client = $this->makeUdpClient($udp, $waiter, [$clock, 'read']);
 
         // Authenticate
         $client->authenticate();
         $udp->sent = []; // Clear AUTH
 
-        // Age the send stamp in the client's own clock scale so the
-        // phlix-anidb-050 logout budget sees an open gate (in production
-        // AUTH and close share a second, and the LOGOUT is then declined —
-        // the decline arm is pinned by AnidbUdpRetryAndOriginTest).
-        $reflection = new \ReflectionClass($client);
-        $clock = $reflection->getProperty('clock')->getValue($client);
-        $this->assertIsCallable($clock);
-        $reflection->getProperty('lastSendTimestamp')->setValue($client, $clock() - 10.0);
+        // Age the send stamp on the seam so the phlix-anidb-050 logout
+        // budget sees an open gate (in production AUTH and close share a
+        // second, and the LOGOUT is then declined — the decline arm is
+        // pinned by AnidbUdpRetryAndOriginTest).
+        $clock->advance(10.0);
 
         // Close should send LOGOUT
         $client->close();
@@ -650,6 +659,37 @@ final class AnidbUdpSeamTest extends TestCase
 
         $this->assertSame($label, $client->parseAuthFailure($code)->getMessage());
         $this->assertSame($label, $client->parseAuthFailure($code . "  \n ")->getMessage());
+    }
+
+    /**
+     * phlix-anidb-033 guard (closing the S-15 remaining arm): the session key
+     * must never gain a public surface. Not as a public property, not through
+     * an accessor naming it. The AUTH-failure paths scrub the key from every
+     * message they can produce; a public getter or a promoted public property
+     * would hand the bearer credential to anything holding the client object
+     * and silently void that whole redaction law — so the shape itself is
+     * pinned here, permanently.
+     */
+    public function test_session_key_never_gains_a_public_surface(): void
+    {
+        $property = new \ReflectionProperty(UdpClient::class, 'sessionKey');
+        $this->assertTrue($property->isPrivate(), 'sessionKey must stay private (phlix-anidb-033)');
+        $this->assertFalse($property->isPublic());
+        $this->assertFalse($property->isProtected());
+
+        foreach ((new \ReflectionClass(UdpClient::class))->getProperties(\ReflectionProperty::IS_PUBLIC) as $candidate) {
+            $this->assertFalse(
+                (bool) preg_match('/session/i', $candidate->getName()),
+                'a public property must not carry the session key: ' . $candidate->getName()
+            );
+        }
+
+        foreach ((new \ReflectionClass(UdpClient::class))->getMethods(\ReflectionMethod::IS_PUBLIC) as $method) {
+            $this->assertFalse(
+                (bool) preg_match('/session|key/i', $method->getName()),
+                'no public method may name the session key: ' . $method->getName()
+            );
+        }
     }
 }
 

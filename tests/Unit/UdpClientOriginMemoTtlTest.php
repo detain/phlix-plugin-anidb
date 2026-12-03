@@ -13,8 +13,10 @@
  * origin per window so a rotation is visible in the shared log.
  *
  * All legs are deterministic: no sleeps, no live DNS (the resolver is an
- * injected seam), throttle release and TTL expiry are poked through the
- * properties the repo's ReflectionClass convention already sanctions.
+ * injected seam). phlix-anidb-033: the throttle window and the memo TTL now
+ * run on the constructor clock seam, so the tests age them by advancing a
+ * fake clock — no more stamp pokes; the one remaining reflection read is a
+ * pure inspection of the expired-memo state.
  *
  * @copyright 2026 Joe Huss <detain@interserver.net>
  * @license   MIT
@@ -59,18 +61,27 @@ final class UdpClientOriginMemoTtlTest extends TestCase
      * Build a UdpClient with an explicit allow-list so NO resolution runs —
      * the origin under test is rejected purely by list membership.
      *
+     * phlix-anidb-033: the client runs on an injected fake clock surfaced
+     * through $clockOut — the reject-log throttle and memo TTL age honestly
+     * by advancing it, never by mutating a private stamp.
+     *
      * @param list<string> $allowedHosts
      */
-    private function clientWithAllowList(UdpClientInterface $transport, array $allowedHosts): UdpClient
+    private function clientWithAllowList(UdpClientInterface $transport, array $allowedHosts, ?FakePacingClock &$clockOut = null): UdpClient
     {
         // PHPUnit 12 redirects error_log() to its own capture file after
         // setUp(), so the per-test sink must be (re)pointed inside the test.
         ini_set('error_log', $this->logFile);
+        $clock = new FakePacingClock(100_000.0);
+        $clockOut = $clock;
         return new UdpClient(
             ['username' => 'testuser', 'api_key' => 'testkey'],
             $transport,
             new NoOpWaiter(),
             $allowedHosts,
+            null,
+            null,
+            [$clock, 'read'],
         );
     }
 
@@ -85,15 +96,6 @@ final class UdpClientOriginMemoTtlTest extends TestCase
         $hosts = $method->invoke($client);
 
         return $hosts;
-    }
-
-    /**
-     * @param int<0,max> $seconds
-     */
-    private function pokeProperty(UdpClient $client, string $property, int $seconds): void
-    {
-        $ref = new \ReflectionProperty($client, $property);
-        $ref->setValue($client, $seconds);
     }
 
     /**
@@ -148,9 +150,9 @@ final class UdpClientOriginMemoTtlTest extends TestCase
     }
 
     /**
-     * Throttle release: once the window has passed (poked via the stamp
-     * property — no sleeps), the next rejection logs again. A permanent
-     * single line would hide a second, independent rotation.
+     * Throttle release: once the window has passed (the injected clock seam
+     * advances past it — no sleeps, no stamp pokes), the next rejection logs
+     * again. A permanent single line would hide a second, independent rotation.
      */
     public function test_rejected_origin_log_resumes_after_the_throttle_window(): void
     {
@@ -159,15 +161,16 @@ final class UdpClientOriginMemoTtlTest extends TestCase
             ['9.9.9.9', '9.9.9.9'],
             [9000, 9000],
         );
-        $client = $this->clientWithAllowList($transport, ['1.1.1.1']);
+        $client = $this->clientWithAllowList($transport, ['1.1.1.1'], $clock);
 
         try {
             $client->authenticate();
         } catch (RuntimeException) {
         }
 
-        // Expire the throttle stamp deterministically.
-        $this->pokeProperty($client, 'lastOriginRejectLogAt', time() - 3600);
+        // Expire the throttle deterministically on the seam: past the
+        // ORIGIN_REJECT_LOG_INTERVAL_SEC window.
+        $clock->advance(301.0);
 
         try {
             $client->authenticate();
@@ -191,12 +194,15 @@ final class UdpClientOriginMemoTtlTest extends TestCase
 
             return ['1.1.1.1'];
         };
+        $clock = new FakePacingClock(100_000.0);
         $client = new UdpClient(
             ['username' => 'testuser', 'api_key' => 'testkey'],
             new FakeUdpClientWithOrigin([], [], []),
             new NoOpWaiter(),
             null,
             $resolver,
+            null,
+            [$clock, 'read'],
         );
 
         $first = $this->resolveLazily($client);
@@ -221,19 +227,23 @@ final class UdpClientOriginMemoTtlTest extends TestCase
 
             return $calls === 1 ? ['1.1.1.1'] : ['2.2.2.2'];
         };
+        $clock = new FakePacingClock(100_000.0);
         $client = new UdpClient(
             ['username' => 'testuser', 'api_key' => 'testkey'],
             new FakeUdpClientWithOrigin([], [], []),
             new NoOpWaiter(),
             null,
             $resolver,
+            null,
+            [$clock, 'read'],
         );
 
         $first = $this->resolveLazily($client);
         $this->assertContains('1.1.1.1', $first);
 
-        // Expire the memo deterministically via its resolve stamp.
-        $this->pokeProperty($client, 'originHostsResolvedAt', time() - 7200);
+        // Expire the memo deterministically on the seam: past the
+        // ORIGIN_HOSTS_TTL_SEC window, with no reflection write.
+        $clock->advance(3601.0);
 
         $second = $this->resolveLazily($client);
 
@@ -256,16 +266,21 @@ final class UdpClientOriginMemoTtlTest extends TestCase
 
             return ['9.9.9.9'];
         };
+        $clock = new FakePacingClock(100_000.0);
         $client = new UdpClient(
             ['username' => 'testuser', 'api_key' => 'testkey'],
             new FakeUdpClientWithOrigin([], [], []),
             new NoOpWaiter(),
             ['5.5.5.5'],
             $resolver,
+            null,
+            [$clock, 'read'],
         );
 
         $this->resolveLazily($client);
-        $this->pokeProperty($client, 'originHostsResolvedAt', time() - 7200);
+        // Age the clock far past the TTL window: an injected list must not
+        // care — no expiry, no resolver, no re-resolution.
+        $clock->advance(7201.0);
         $hosts = $this->resolveLazily($client);
 
         $this->assertSame(0, $calls, 'an injected allowlist must never hit the resolver');
@@ -313,7 +328,7 @@ final class UdpClientOriginMemoTtlTest extends TestCase
 
         $this->assertSame(1, $calls, 'the rejection itself must not re-resolve inline');
         $this->assertSame(
-            0,
+            0.0,
             (new \ReflectionProperty($client, 'originHostsResolvedAt'))->getValue($client),
             'a rejected memo must be expired on the spot (phlix-anidb-035)',
         );

@@ -187,9 +187,13 @@ final class UdpClient
     private float $lastSendTimestamp = 0.0;
 
     /**
-     * Timestamp of last session activity.
+     * Clock-seam reading of last session activity (phlix-anidb-033).
+     *
+     * Taken from {@see self::$clock} — the same seam the keep-alive check
+     * compares against — so tests age the session by advancing the injected
+     * clock instead of poking this private through a ReflectionClass.
      */
-    private ?int $lastActivityTime = null;
+    private ?float $lastActivityTime = null;
 
     /**
      * Clock reading at which the AUTH-refusal cooldown expires (phlix-anidb-009).
@@ -259,18 +263,21 @@ final class UdpClient
     private bool $originHostsFromMemo = false;
 
     /**
-     * time() at which the lazy origin memo was last resolved. Zero means
+     * Clock-seam reading at which the lazy origin memo was last resolved
+     * (phlix-anidb-033: the TTL comparison now runs on {@see self::$clock},
+     * so memo expiry is testable by advancing the seam). Zero means
      * "expired" — the refresh-on-reject arm (phlix-anidb-035) writes it, and
      * the next validation re-resolves.
      */
-    private int $originHostsResolvedAt = 0;
+    private float $originHostsResolvedAt = 0.0;
 
     /**
-     * time() at which a rejected reply origin was last named in the log.
+     * Clock-seam reading at which a rejected reply origin was last named in
+     * the log (phlix-anidb-033: throttle runs on the injected seam).
      *
      * Zero at boot so the first rejection logs immediately.
      */
-    private int $lastOriginRejectLogAt = 0;
+    private float $lastOriginRejectLogAt = 0.0;
 
     /**
      * Name-resolution seam: hostname → its A-record list.
@@ -280,8 +287,8 @@ final class UdpClient
     private $originHostsResolver;
 
     /**
-     * Monotonic clock seam for the flood gate and the AUTH-refusal cooldown
-     * (phlix-anidb-004, phlix-anidb-009, phlix-anidb-040).
+     * Monotonic clock seam for every process-local time computation
+     * (phlix-anidb-004, phlix-anidb-009, phlix-anidb-040, phlix-anidb-033).
      *
      * Every pacing computation, slot re-check and pacing stamp in
      * {@see self::enforceFloodProtection()} reads this — never a raw clock
@@ -290,6 +297,16 @@ final class UdpClient
      * fake waiter. The cooldown windows
      * ({@see self::inAuthCooldown()}, {@see self::armAuthCooldown()}) read the
      * same seam, so backoff horizons are probeable without sleeping.
+     *
+     * phlix-anidb-033 widened the seam to every remaining process-local
+     * timer on this class: the keep-alive age check
+     * ({@see self::needsKeepAlive()} and the activity stamps feeding it), the
+     * lazy origin memo TTL ({@see self::resolveValidOriginHosts()}) and the
+     * rejected-origin log throttle ({@see self::logRejectedOrigin()}). Each of
+     * those used `time()` while being compared against a stamp taken in this
+     * process, and could only be aged from tests by mutating the private
+     * stamp through a ReflectionClass — a drift-prone poke that hid pacing
+     * and TTL regressions. Advancing the seam now ages them honestly.
      *
      * phlix-anidb-040: the production default is `hrtime(true)/1e9`
      * (system-uptime seconds), NOT `microtime(true)`. A forward NTP step or
@@ -472,7 +489,7 @@ final class UdpClient
         $result = $this->udpSend($fullCommand);
 
         if ($result !== null) {
-            $this->lastActivityTime = time();
+            $this->lastActivityTime = ($this->clock)();
 
             // phlix-anidb-009: a ban-class reply mid-session (the ladder
             // worked once, the server now answers 504/555 to commands) is the
@@ -575,7 +592,7 @@ final class UdpClient
         }
 
         $this->sessionKey = $matches[2];
-        $this->lastActivityTime = time();
+        $this->lastActivityTime = ($this->clock)();
         // phlix-anidb-009: a successful login clears the backoff ledger — the
         // next refusal starts the ladder again from the base window.
         $this->authFailureStreak = 0;
@@ -713,7 +730,7 @@ final class UdpClient
         // state. (A session-bearing "PING s=<key>" was not capturable
         // without a password; the bare form is what was observed.)
         $this->udpSend('PING s=' . $this->sessionKey);
-        $this->lastActivityTime = time();
+        $this->lastActivityTime = ($this->clock)();
     }
 
     /**
@@ -727,7 +744,7 @@ final class UdpClient
             return false;
         }
 
-        return (time() - $this->lastActivityTime) >= self::PING_INTERVAL_SEC;
+        return (($this->clock)() - $this->lastActivityTime) >= self::PING_INTERVAL_SEC;
     }
 
     /**
@@ -938,7 +955,7 @@ final class UdpClient
                 // is not a DNS memo — it is never expired (and has no
                 // resolver to expire into).
                 if ($this->originHostsFromMemo) {
-                    $this->originHostsResolvedAt = 0;
+                    $this->originHostsResolvedAt = 0.0;
                 }
 
                 return null; // Spoofed or misrouted reply
@@ -988,7 +1005,7 @@ final class UdpClient
                 return $this->validOriginHosts;
             }
 
-            if (time() - $this->originHostsResolvedAt < self::ORIGIN_HOSTS_TTL_SEC) {
+            if ((($this->clock)() - $this->originHostsResolvedAt) < self::ORIGIN_HOSTS_TTL_SEC) {
                 return $this->validOriginHosts;
             }
         }
@@ -1001,7 +1018,7 @@ final class UdpClient
 
         $this->validOriginHosts = array_values(array_unique($hosts));
         $this->originHostsFromMemo = true;
-        $this->originHostsResolvedAt = time();
+        $this->originHostsResolvedAt = ($this->clock)();
 
         return $this->validOriginHosts;
     }
@@ -1029,7 +1046,7 @@ final class UdpClient
      */
     private function logRejectedOrigin(?string $replyHost, ?int $replyPort): void
     {
-        $now = time();
+        $now = ($this->clock)();
         if ($now - $this->lastOriginRejectLogAt < self::ORIGIN_REJECT_LOG_INTERVAL_SEC) {
             return;
         }

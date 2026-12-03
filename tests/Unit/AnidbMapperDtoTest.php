@@ -25,8 +25,12 @@ final class AnidbMapperDtoTest extends TestCase
 {
     /**
      * Recording in-memory transport: pops canned replies, remembers commands.
+     *
+     * phlix-anidb-033: an optional fake clock is forwarded to BOTH the UDP
+     * session and the provider's memo TTL seam, so a test can age the memo
+     * by advancing the seam instead of writing into the private memo array.
      */
-    private function makeProvider(): array
+    private function makeProvider(?FakePacingClock $clock = null): array
     {
         $transport = new class implements UdpClientInterface {
             /** @var list<string|null> */
@@ -62,6 +66,7 @@ final class AnidbMapperDtoTest extends TestCase
             ['username' => 'testuser', 'api_key' => 'testkey'],
             $transport,
             $waiter,
+            clock: $clock === null ? null : [$clock, 'read'],
         );
 
         $provider = new AnidbMetadataProvider(
@@ -78,6 +83,7 @@ final class AnidbMapperDtoTest extends TestCase
             null,
             null,
             $udpSession,
+            clock: $clock === null ? null : [$clock, 'read'],
         );
 
         return [$provider, $transport];
@@ -268,10 +274,16 @@ final class AnidbMapperDtoTest extends TestCase
 
     /**
      * ANI-7: once the TTL lapses the memo entry is ignored and refetched.
+     *
+     * phlix-anidb-033: the lapse is produced by advancing the provider's
+     * injected clock seam one second past the memo TTL constant — no
+     * ReflectionProperty write into the private memo shape (a poke that
+     * quietly passes even when the TTL comparison itself rots).
      */
     public function test_fetch_anime_metadata_memo_expiry_refetches(): void
     {
-        [$provider, $transport] = $this->makeProvider();
+        $clock = new FakePacingClock(100_000.0);
+        [$provider, $transport] = $this->makeProvider($clock);
         $transport->responses = [
             '200 SESSIONKEY LOGIN ACCEPTED',
             self::animeResponse(),
@@ -283,10 +295,10 @@ final class AnidbMapperDtoTest extends TestCase
         $provider->fetchAnimeMetadata(42);
         $sent = count($transport->commands);
 
-        $ref = new \ReflectionProperty($provider, 'metadataMemo');
-        $memo = $ref->getValue($provider);
-        $memo[42]['expires'] = time() - 1;
-        $ref->setValue($provider, $memo);
+        $ttl = (int) (new \ReflectionClass(AnidbMetadataProvider::class))
+            ->getConstant('METADATA_MEMO_TTL_SECONDS');
+        $this->assertIsInt($ttl);
+        $clock->advance((float) $ttl + 1.0);
 
         $again = $provider->fetchAnimeMetadata(42);
 

@@ -370,6 +370,36 @@ final class UdpClient
             self::API_HOST,
             self::API_PORT,
         );
+
+        // phlix-anidb-041: hand the production transport the SAME origin law
+        // udpSend() applies to returned frames, so a foreign datagram that
+        // arrives mid-wait ends the exchange on arrival instead of being
+        // skipped against the reply budget (the flood-starvation shape:
+        // frames that classify as overhead — or fail to decrypt — burned
+        // the whole 10 s before anyone looked at their origin). The origin
+        // TRUTH (trusted list, DNS memo, TTL, heal arm) stays here; the
+        // transport only asks per packet. Fakes that do not expose the seam
+        // are untouched — the instanceof is the law. Because the wiring
+        // lives in this constructor it also covers transports the provider
+        // constructs and injects, so no provider-side change is needed.
+        //
+        // The predicate crosses the owner→transport boundary through a
+        // WeakReference, never a $this-capturing closure: a strong edge
+        // back would form a UdpClient⇄transport reference cycle, and this
+        // repo pins cycle-free teardown (ProviderCycleTeardownTest). With
+        // the owner gone the transport has no udpSend() caller left anyway,
+        // so the predicate defers to the pre-041 capture-only stance.
+        if ($this->transport instanceof SocketUdpClient) {
+            /** @var \WeakReference<self> $owner */
+            $owner = \WeakReference::create($this);
+            $this->transport->setReplyOriginValidator(
+                static function (string $host, int $port) use ($owner): bool {
+                    $client = $owner->get();
+
+                    return $client === null ? true : $client->isValidReplyOrigin($host, $port);
+                }
+            );
+        }
         $this->waiter = $waiter ?? new CooperativeWaiter();
         $this->validOriginHosts = $validOriginHosts;
         $this->originHostsResolver = $originHostsResolver ?? self::resolveAnidbHosts(...);

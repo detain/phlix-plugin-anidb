@@ -26,18 +26,30 @@ use Socket;
  *   event loop between polls ({@see CooperativeWaiter}), so the worker is NOT
  *   occupied. Without a reachable event loop it degrades to one blocking
  *   select (the old occupation window, now only a CLI/dedicated-worker case);
- * - {@see send()} sendto's the datagram then waits on `socket_select()` within
- *   ONE shared 10 s budget, skipping protocol framing frames (001 ACK / 002
- *   fragment / 005 RELEASE) and returning the first result-code payload (or
- *   null on timeout). Multi-packet 002 payload REASSEMBLY is not implemented —
- *   a fragment-split result ends as a bounded timeout failure, never a
- *   half-read reply (disclosed residual, see send());
+ * - {@see send()} sendto's the datagram, requires the kernel to have taken
+ *   the FULL wire (a false/short sendto return fails fast — phlix-anidb-036),
+ *   then waits on `socket_select()` within ONE shared 10 s budget, skipping
+ *   protocol framing frames (001 ACK / 002 fragment / 005 RELEASE) and
+ *   returning the first result-code payload (or null on timeout). Reads carry
+ *   MSG_TRUNC so an oversize datagram is DETECTED and explicitly refused
+ *   rather than silently clipped into a bogus short reply (phlix-anidb-036).
+ *   Multi-packet 002 payload REASSEMBLY is not implemented — a fragment-split
+ *   result ends as a bounded timeout failure, never a half-read reply
+ *   (disclosed residual, see send());
  * - {@see close()} closes the socket if open and clears the bound port.
  *
  * The reply's source host/port are captured by {@see send()} for the caller —
  * {@see UdpClient} validates them against the expected AniDB endpoint
- * (UdpClient::isValidReplyOrigin()); this transport itself performs no flood
- * protection or origin validation.
+ * (UdpClient::isValidReplyOrigin()). Flood protection and origin TRUTH stay
+ * the owner's knowledge, but when the owner installs a per-datagram predicate
+ * via {@see setReplyOriginValidator()} (UdpClient's constructor wires it for
+ * this transport), {@see send()} consults it BEFORE any skip arm runs: a
+ * foreign-origin datagram then ends the exchange in microseconds and is
+ * surfaced to the owner — whose existing rejection path drops it, logs, and
+ * expires the origin memo — instead of being silently consumed against the
+ * reply budget (phlix-anidb-041: the old capture-only shape let anyone who
+ * could send UDP to the wildcard bound port starve every command behind a
+ * stream of skip frames).
  *
  * @package Phlix\Anidb\Udp
  * @since 0.3.0
@@ -162,6 +174,15 @@ final class SocketUdpClient implements UdpClientInterface, EncryptableTransportI
     private int $maxDatagramBytes;
 
     /**
+     * Per-datagram reply-origin predicate installed by the owner — see
+     * {@see setReplyOriginValidator()}. Null keeps the capture-only stance
+     * (transports only capture, they do not learn origin truth).
+     *
+     * @var (callable(string, int): bool)|null
+     */
+    private $replyOriginValidator = null;
+
+    /**
      * @param string $host      AniDB UDP API hostname (default api.anidb.net).
      * @param int    $port      AniDB UDP API port (default 9000).
      * @param int    $localPort Preferred local port to bind above 1024 (default 9001);
@@ -192,6 +213,28 @@ final class SocketUdpClient implements UdpClientInterface, EncryptableTransportI
         $this->localPort = $localPort;
         $this->responseBudgetSeconds = $responseBudgetSeconds ?? (float) self::RESPONSE_BUDGET_SECONDS;
         $this->maxDatagramBytes = $maxDatagramBytes ?? self::MAX_DATAGRAM_BYTES;
+    }
+
+    /**
+     * Install (null removes) the owner's reply-origin law that {@see send()}
+     * consults for every datagram it reads, BEFORE the framing/stale skip
+     * arms can spend the response budget on it (phlix-anidb-041).
+     *
+     * The transport learns no origin truth of its own — it only asks the
+     * predicate it was handed. A rejected datagram is surfaced to the caller
+     * immediately so {@see UdpClient}'s existing path owns the consequence:
+     * drop, throttled rejection log, origin-memo expiry (the phlix-anidb-035
+     * heal arm). Validation of RETURNED frames is unchanged and stays the
+     * enforcement point; this seam only moves WHEN a foreign datagram ends
+     * the wait — from "after the budget burned on skips" to "on arrival".
+     *
+     * @param (callable(string, int): bool)|null $validator Receives the
+     *                recvfrom-reported source host and port of a freshly read
+     *                datagram; false means "not a reply — end the exchange".
+     */
+    public function setReplyOriginValidator(?callable $validator): void
+    {
+        $this->replyOriginValidator = $validator;
     }
 
     /**
@@ -230,13 +273,20 @@ final class SocketUdpClient implements UdpClientInterface, EncryptableTransportI
         // recorded there as hygiene with the compensation verified): the
         // wildcard announces this UDP port on every interface, so on a
         // multi-homed box external hosts can send datagrams at it — but they
-        // can never be ACCEPTED as replies. Every read captures its origin
-        // only after a successful <=1400-byte socket_recvfrom (send(), below),
-        // and UdpClient::udpSend() drops any response that fails
-        // isValidReplyOrigin() (not a resolved IP of the configured API host
-        // and port). Pinning a route-specific source address instead would
-        // require a connect-probe dance against api.anidb.net at open() time —
-        // the exposure is a listening port, never attacker-controlled input.
+        // can never be ACCEPTED as replies. UdpClient::udpSend() drops any
+        // response that fails isValidReplyOrigin() (not a resolved IP of the
+        // configured API host and port), and since phlix-anidb-041 the same
+        // law is consulted PER DATAGRAM inside send() through the validator
+        // UdpClient wires in (setReplyOriginValidator): a foreign-origin
+        // datagram ends the exchange on arrival — surfaced to the owner's
+        // rejection path, which logs it and expires the origin memo —
+        // instead of being skipped against the reply budget, so flood
+        // traffic cannot starve commands. Reads are additionally
+        // MSG_TRUNC-checked against the ceiling (phlix-anidb-036): an
+        // oversize datagram is refused, never half-read. Pinning a
+        // route-specific source address instead would require a connect-probe
+        // dance against api.anidb.net at open() time — the exposure is a
+        // listening port, never attacker-controlled input.
         $bound = false;
         $lastError = '';
         for ($attempt = 0; $attempt < self::BIND_PORT_WINDOW; $attempt++) {
@@ -282,6 +332,16 @@ final class SocketUdpClient implements UdpClientInterface, EncryptableTransportI
      * occupies the resident worker. Only when no event loop is reachable
      * (CLI, a dedicated blocking worker) does it fall back to one blocking
      * select for the remaining budget.
+     *
+     * Wire-integrity laws (phlix-anidb-036): the sendto() return must equal
+     * the full wire length — false or short fails fast, because a command
+     * that did not fully leave the socket can never be answered — and reads
+     * pass MSG_TRUNC so an oversize datagram is refused explicitly instead of
+     * clipped into a bogus short reply. phlix-anidb-041: when the owner wired
+     * a reply-origin validator, every datagram is origin-checked before the
+     * skip arms run, so foreign flood traffic on the wildcard port ends the
+     * exchange on arrival instead of starving the command behind a stream of
+     * consumed skip frames.
      */
     public function send(string $data): ?string
     {
@@ -294,16 +354,24 @@ final class SocketUdpClient implements UdpClientInterface, EncryptableTransportI
         $expected = self::expectedResultCodes($data);
         $wire = $this->cipherKey !== null ? AnidbCipher::encrypt($data, $this->cipherKey) : $data;
 
+        $wireLength = strlen($wire);
         $bytesSent = @socket_sendto(
             $this->socket,
             $wire,
-            strlen($wire),
+            $wireLength,
             0,
             $this->host,
             $this->port
         );
 
-        if ($bytesSent === false) {
+        // phlix-anidb-036: the kernel took the datagram only when sendto()
+        // returned the FULL wire length. false covers would-block past
+        // SO_SNDTIMEO, a pending ICMP refusal surfacing on this write, and
+        // EMSGSIZE; a short return is a partial write. Either shape means no
+        // reply can arrive for a command that did not fully leave the socket
+        // — fail fast instead of paying the whole response budget waiting on
+        // silence.
+        if ($bytesSent === false || $bytesSent < $wireLength) {
             return null;
         }
 
@@ -319,6 +387,16 @@ final class SocketUdpClient implements UdpClientInterface, EncryptableTransportI
         // loop fixes both shapes without a pre-send drain: any stale framing
         // frame is consumed by the same loop that then waits for the result.
         $deadline = microtime(true) + $this->responseBudgetSeconds;
+
+        // phlix-anidb-036: MSG_TRUNC (exposed by the sockets extension on
+        // Linux/macOS) makes the DATAGRAM's true wire length the recvfrom
+        // return value even when the kernel clipped the payload to our
+        // buffer — the only way to DETECT truncation instead of mistaking a
+        // clipped prefix for a whole reply. Where the flag is unavailable,
+        // 0 keeps the old read contract and the oversize refusal below is
+        // inert (a clipped read can no longer be told apart — documented
+        // degradation; the estate runs Linux).
+        $truncationFlag = \defined('MSG_TRUNC') ? MSG_TRUNC : 0;
 
         while (true) {
             $remaining = $deadline - microtime(true);
@@ -336,9 +414,37 @@ final class SocketUdpClient implements UdpClientInterface, EncryptableTransportI
             $recvFrom = '';
             $port = 0;
 
-            $recvResult = @socket_recvfrom($this->socket, $recvBuf, $this->maxDatagramBytes, 0, $recvFrom, $port);
+            $recvResult = @socket_recvfrom($this->socket, $recvBuf, $this->maxDatagramBytes, $truncationFlag, $recvFrom, $port);
 
             if ($recvResult === false) {
+                return null;
+            }
+
+            // phlix-anidb-041: origin BEFORE any skip arm. A datagram the
+            // owner's law rejects ends the exchange now — it must never be
+            // decrypted, classified, or absorbed as protocol overhead,
+            // because an off-path sender that can reach the wildcard port
+            // would otherwise starve every command by keeping this loop
+            // skipping until the full budget burns. Capture the origin and
+            // hand the frame up: UdpClient::udpSend() drops it, logs the
+            // rejection, and expires the origin memo exactly as it already
+            // does for a rejected frame that looks like a result.
+            if ($this->replyOriginValidator !== null && !($this->replyOriginValidator)($recvFrom, $port)) {
+                $this->lastReplyHost = $recvFrom !== '' ? $recvFrom : null;
+                $this->lastReplyPort = $port !== 0 ? $port : null;
+
+                return trim($recvBuf);
+            }
+
+            // phlix-anidb-036: an oversize datagram is protocol-anomalous —
+            // the MTU contract caps every documented reply at the read
+            // ceiling — so refuse it explicitly (origin captured for
+            // diagnostics) rather than act on a truncated body. Inert where
+            // MSG_TRUNC is unavailable (see $truncationFlag).
+            if ($recvResult > $this->maxDatagramBytes) {
+                $this->lastReplyHost = $recvFrom !== '' ? $recvFrom : null;
+                $this->lastReplyPort = $port !== 0 ? $port : null;
+
                 return null;
             }
 

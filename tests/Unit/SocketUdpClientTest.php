@@ -11,6 +11,7 @@ declare(strict_types=1);
 namespace Phlix\Anidb\Tests\Unit;
 
 use Phlix\Anidb\Udp\SocketUdpClient;
+use Phlix\Anidb\Udp\UdpClient;
 use PHPUnit\Framework\TestCase;
 
 /**
@@ -361,20 +362,230 @@ final class SocketUdpClientTest extends TestCase
         $this->assertFalse(SocketUdpClient::isFramingFrame('001NO-SPACE-RESULT'));
     }
 
+    // -----------------------------------------------------------------
+    // Wire integrity (phlix-anidb-036 / phlix-anidb-041) — offline proof on
+    // local UDP socket pairs; the live-analog (real 002 multi-packet
+    // reassembly, true partial-send injection) needs a credentialed AniDB
+    // endpoint and stays the disclosed residual.
+    // -----------------------------------------------------------------
+
+    /**
+     * @requires extension sockets
+     */
+    public function test_send_refuses_an_oversized_datagram_instead_of_returning_it_truncated(): void
+    {
+        // Seam the MTU contract down to 16 bytes; the fake endpoint delivers
+        // one larger datagram. Without MSG_TRUNC detection the transport
+        // would hand back the first 16 bytes ("230 ANIME\n1|0|2") as if it
+        // were the whole reply — a bogus short body. With detection the
+        // exchange is refused explicitly: null, origin still captured.
+        [$server, $client] = $this->loopbackPair(19521, 19451, 5.0, 16);
+
+        try {
+            $this->queueFromServer($server, $client, ["230 ANIME\n1|0|2020|TV Series padded past the seam"]);
+
+            $reply = $client->send('ANIME aid=1&amask=00f0f0f0000000');
+
+            $this->assertNull($reply, 'an oversize datagram must be refused, not returned truncated');
+            $this->assertSame('127.0.0.1', $client->lastReplyHost());
+            $this->assertSame(19521, $client->lastReplyPort());
+        } finally {
+            $this->closePair($server, $client);
+        }
+    }
+
+    /**
+     * @requires extension sockets
+     */
+    public function test_datagram_at_the_exact_ceiling_is_not_refused(): void
+    {
+        // Teeth on the strict > comparison: a datagram exactly at the read
+        // ceiling is NOT oversize and flows to the normal result path.
+        $frame = str_pad('300 PONG', 16, '.'); // exactly 16 bytes
+        $this->assertSame(16, strlen($frame));
+
+        [$server, $client] = $this->loopbackPair(19522, 19452, 5.0, 16);
+
+        try {
+            $this->queueFromServer($server, $client, [$frame]);
+
+            $reply = $client->send('PING s=K');
+
+            $this->assertSame($frame, $reply);
+            $this->assertSame(19522, $client->lastReplyPort());
+        } finally {
+            $this->closePair($server, $client);
+        }
+    }
+
+    /**
+     * @requires extension sockets
+     */
+    public function test_default_ceiling_refuses_one_byte_over_the_mtu_contract(): void
+    {
+        // Same law at the production seam default (1400): 1401 bytes refuse,
+        // 1400 bytes pass — the contract boundary, not a test-only size.
+        $atCeiling = '230 ANIME ' . str_repeat('x', 1390); // 10 + 1390 = 1400
+        $overCeiling = '230 ANIME ' . str_repeat('x', 1391); // 1401
+        $this->assertSame(1400, strlen($atCeiling));
+        $this->assertSame(1401, strlen($overCeiling));
+
+        [$server, $client] = $this->loopbackPair(19523, 19453, 2.0);
+
+        try {
+            $this->queueFromServer($server, $client, [$overCeiling]);
+            $this->assertNull($client->send('ANIME aid=1&amask=00f0f0f0000000'), '1401 bytes must be refused');
+
+            $this->queueFromServer($server, $client, [$atCeiling]);
+            $this->assertSame($atCeiling, $client->send('ANIME aid=1&amask=00f0f0f0000000'), '1400 bytes must pass');
+        } finally {
+            $this->closePair($server, $client);
+        }
+    }
+
+    /**
+     * @requires extension sockets
+     */
+    public function test_send_fails_fast_when_the_datagram_cannot_leave_the_socket(): void
+    {
+        // sendto() return law (phlix-anidb-036): EMSGSIZE — no UDP datagram
+        // can exceed the 65507-byte wire — makes sendto() return false. The
+        // return check must abort BEFORE the reply loop, proven by bounding
+        // a 30 s response budget: an unguarded fall-through would wait (and
+        // this test would take half a minute and still fail the assertion).
+        $client = new SocketUdpClient('api.anidb.net', 9000, 19461, null, 30.0);
+        $client->open();
+
+        try {
+            $start = microtime(true);
+            $reply = $client->send(str_repeat('A', 70000));
+            $elapsed = microtime(true) - $start;
+
+            $this->assertNull($reply);
+            $this->assertLessThan(5.0, $elapsed, 'a refused send must not enter the reply wait');
+            $this->assertNull($client->lastReplyHost(), 'no datagram was received — nothing to capture');
+        } finally {
+            $client->close();
+        }
+    }
+
+    /**
+     * @requires extension sockets
+     */
+    public function test_foreign_origin_datagram_ends_the_wait_before_the_skip_arms_run(): void
+    {
+        // phlix-anidb-041 offline proof. A stranger socket (different source
+        // port than the endpoint the transport dials) fires a 001 framing
+        // frame — the flood shape that under the old capture-only design was
+        // silently SKIPPED, consuming the whole budget until the genuine
+        // reply timed out or arrived behind more junk. With the owner's
+        // validator wired, the foreign frame ends the exchange on arrival
+        // and is surfaced (the owner's udpSend path owns drop + memo heal);
+        // the genuine reply behind it is left unconsumed for the next
+        // exchange.
+        [$server, $client] = $this->loopbackPair(19531, 19471);
+        $stranger = @socket_create(AF_INET, SOCK_DGRAM, SOL_UDP);
+        $this->assertNotFalse($stranger, 'socket_create for stranger failed');
+        $this->assertTrue(@socket_bind($stranger, '127.0.0.1', 19481), 'stranger bind failed');
+
+        $serverPort = 19531;
+        // Owner-side law (what UdpClient wires in production): only frames
+        // from the dialed endpoint are replies.
+        $client->setReplyOriginValidator(
+            static fn (string $host, int $port): bool => $host === '127.0.0.1' && $port === $serverPort
+        );
+
+        try {
+            $this->queueFromStranger($stranger, $client, ['001 FOREIGN-ACK junk']);
+            $this->queueFromServer($server, $client, ['300 PONG']);
+
+            $reply = $client->send('PING s=K');
+
+            $this->assertSame('001 FOREIGN-ACK junk', $reply, 'foreign frame must surface to the owner immediately');
+            $this->assertSame('127.0.0.1', $client->lastReplyHost());
+            $this->assertSame(19481, $client->lastReplyPort());
+
+            // The genuine PONG survived the abort — next exchange gets it.
+            $this->assertSame('300 PONG', $client->send('PING s=K'));
+            $this->assertSame(19531, $client->lastReplyPort());
+        } finally {
+            $this->closePair($server, $client);
+            @socket_close($stranger);
+        }
+    }
+
+    /**
+     * @requires extension sockets
+     */
+    public function test_frames_from_a_trusted_origin_flow_through_the_validator_unchanged(): void
+    {
+        // Byte-identity control: with a validator that ACCEPTS the fake
+        // endpoint, the framing-skip / stale-drain / return sequence is the
+        // pre-041 one — the seam never eats legitimate traffic.
+        [$server, $client] = $this->loopbackPair(19532, 19472);
+        $serverPort = 19532;
+        $client->setReplyOriginValidator(
+            static fn (string $host, int $port): bool => $host === '127.0.0.1' && $port === $serverPort
+        );
+
+        try {
+            $this->queueFromServer($server, $client, ['001 PING 1 300', '300 PONG']);
+
+            $this->assertSame('300 PONG', $client->send('PING s=K'));
+            $this->assertSame(19532, $client->lastReplyPort());
+        } finally {
+            $this->closePair($server, $client);
+        }
+    }
+
+    public function test_udpclient_wires_the_origin_law_into_a_socket_transport(): void
+    {
+        // The wiring law (phlix-anidb-041): UdpClient's constructor hands
+        // its own isValidReplyOrigin() to any SocketUdpClient transport —
+        // including transports the provider constructs and injects — so the
+        // transport consults the owner's truth per datagram without ever
+        // learning origins itself. Reflection reads the seam because a
+        // behavior proof would need the full socket dance; the callable's
+        // own verdicts pin the truth table. The client is HELD (the seam
+        // crosses through a WeakReference by design — see the deferral
+        // assertion below).
+        $settings = ['username' => 'tester', 'api_key' => 'key'];
+        $transport = new SocketUdpClient('api.anidb.net', 9000, 19491);
+        $client = new UdpClient($settings, $transport, null, ['203.0.113.7', 'api.anidb.net']);
+
+        $property = (new \ReflectionClass($transport))->getProperty('replyOriginValidator');
+        $validator = $property->getValue($transport);
+
+        $this->assertIsCallable($validator, 'UdpClient must wire the origin law into the production transport');
+        $this->assertTrue($validator('203.0.113.7', 9000));
+        $this->assertTrue($validator('api.anidb.net', 9000));
+        $this->assertFalse($validator('198.51.100.9', 9000), 'foreign host must be rejected by the wired law');
+        $this->assertFalse($validator('203.0.113.7', 9001), 'foreign port must be rejected by the wired law');
+
+        // Cycle-free law: the seam must hold no strong edge back to the
+        // owner. Dropping the client reaps it immediately and the predicate
+        // defers (true = pre-041 capture-only stance), proving the
+        // WeakReference crossing.
+        unset($client);
+        $this->assertTrue($validator('198.51.100.9', 9000), 'a reaped owner must leave the transport deferring, not blocking');
+    }
+
     /**
      * Build a fake AniDB server socket + a client transport bound nearby on
      * loopback. Ports are fixed (matching the established precedent of this
-     * file) and far from the 9000/9001 production pair.
+     * file) and far from the 9000/9001 production pair. The budget and
+     * datagram-ceiling seams pass through for wire-integrity tests
+     * (phlix-anidb-033 precedent: inject, never reflect, the framing shape).
      *
      * @return array{0: \Socket, 1: SocketUdpClient}
      */
-    private function loopbackPair(int $serverPort, int $clientLocalPort): array
+    private function loopbackPair(int $serverPort, int $clientLocalPort, ?float $budget = null, ?int $maxDatagramBytes = null): array
     {
         $server = @socket_create(AF_INET, SOCK_DGRAM, SOL_UDP);
         $this->assertNotFalse($server, 'socket_create for fake server failed');
         $this->assertTrue(@socket_bind($server, '127.0.0.1', $serverPort), "server bind {$serverPort} failed");
 
-        $client = new SocketUdpClient('127.0.0.1', $serverPort, $clientLocalPort);
+        $client = new SocketUdpClient('127.0.0.1', $serverPort, $clientLocalPort, null, $budget, $maxDatagramBytes);
         $client->open();
 
         return [$server, $client];
@@ -400,6 +611,21 @@ final class SocketUdpClientTest extends TestCase
     {
         $client->close();
         @socket_close($server);
+    }
+
+    /**
+     * Deliver datagrams to the client's bound port from a DIFFERENT source
+     * endpoint than the one the transport dials — the off-path "reply" shape
+     * an on-path attacker fires at the wildcard port (phlix-anidb-041).
+     */
+    private function queueFromStranger(\Socket $stranger, SocketUdpClient $client, array $frames): void
+    {
+        $boundPort = $client->boundPort();
+        $this->assertNotNull($boundPort);
+        foreach ($frames as $frame) {
+            $sent = @socket_sendto($stranger, $frame, strlen($frame), 0, '127.0.0.1', $boundPort);
+            $this->assertNotFalse($sent, 'queueing a foreign frame to the client failed');
+        }
     }
 
     /**

@@ -431,31 +431,15 @@ final class AnidbUdpSeamTest extends TestCase
         $this->assertFalse($result);
     }
 
-    public function test_resolve_valid_origin_hosts_memoizes_result(): void
-    {
-        $udp = new FakeUdpClient(['200 SESSIONKEY LOGIN ACCEPTED']);
-        $waiter = new NoOpWaiter();
-
-        // Provide explicit validOriginHosts to avoid DNS lookup
-        $client = new UdpClient(
-            ['username' => 'testuser', 'api_key' => 'testkey'],
-            $udp,
-            $waiter,
-            ['api.anidb.net', '1.2.3.4'] // explicit hosts
-        );
-
-        $reflection = new \ReflectionClass($client);
-        $method = $reflection->getMethod('resolveValidOriginHosts');
-
-        // First call
-        $result1 = $method->invoke($client);
-        $this->assertContains('api.anidb.net', $result1);
-        $this->assertContains('1.2.3.4', $result1);
-
-        // Second call should return same memoized result
-        $result2 = $method->invoke($client);
-        $this->assertSame($result1, $result2); // Same array instance = memoized
-    }
+    // S-anidb-15 (TEST R-013 family / finding phlix-anidb-060): the former
+    // test_resolve_valid_origin_hosts_memoizes_result lived here and proved
+    // nothing — PHP arrays are value-semantics, so assertSame on two
+    // getMethod('resolveValidOriginHosts') results was plain equality, not a
+    // caching proof. The real proofs live in UdpClientOriginMemoTtlTest:
+    // the lazy memo is reused within its TTL (resolver call-count pinned to 1),
+    // re-resolves after the TTL expires, and an explicitly injected origin list
+    // is never resolved at all (test_injected_origin_list_is_never_resolved).
+    // Folded rather than renamed to avoid a second weak twin of those.
 
     public function test_close_sends_logout_when_authenticated(): void
     {

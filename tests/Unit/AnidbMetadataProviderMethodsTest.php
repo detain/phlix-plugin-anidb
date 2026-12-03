@@ -335,7 +335,14 @@ final class AnidbMetadataProviderMethodsTest extends TestCase
         $this->assertSame([], $transport->sentWhileClosed, 'no packet may be sent into a closed transport');
     }
 
-    public function test_search_returns_array_with_id_and_title(): void
+    /**
+     * S-anidb-15 name-vs-body fix (TEST R-011 cohort): this body only ever
+     * queued an AUTH accept, so no AID could resolve and the honest result
+     * is [] — the test was NAMED for the opposite. Renamed to what it
+     * actually pins; the real id+title proof now lives in the dedicated
+     * wire-faithful test right after it.
+     */
+    public function test_search_returns_empty_array_when_no_aid_is_available(): void
     {
         // Create a provider with mocked adapter behavior
         $transport = new class implements UdpClientInterface {
@@ -374,13 +381,23 @@ final class AnidbMetadataProviderMethodsTest extends TestCase
         $this->assertSame([], $result);
     }
 
-    public function test_get_images_returns_empty_for_no_poster(): void
+    public function test_search_returns_array_with_id_and_title(): void
     {
-        // Create a provider that returns no poster
+        // S-anidb-15: the POSITIVE leg the old name promised, on real wire
+        // bytes — double-quoted "\n" so findAidByTitle's
+        // /^230\s+ANIME\s*\n(\d+)\|/ actually matches (single-quoted \n
+        // fixtures never could), the full 28-field amask frame behind it
+        // (aid 1, english title Hellsing, picname + rating + votes set),
+        // and an honest 503 for the description leg.
         $transport = new class implements UdpClientInterface {
             public bool $opened = false;
             /** @var list<string|null> */
-            public array $responses = ['200 SESSIONKEY LOGIN ACCEPTED', '230 ANIME\n1|0|2020|TV Series|||||No picname|||||||||'];
+            public array $responses = [
+                '200 SESSIONKEY LOGIN ACCEPTED',
+                "230 ANIME\n1|0",
+                "230 ANIME\n1||2020|2|||Hellsing||Hellsing||HL||13||||||hellsing.jpg|825|12345||||||0|",
+                '503 ANIMEDESC FAILED',
+            ];
             public function open(): void { $this->opened = true; }
             public function send(string $data): ?string { return array_shift($this->responses); }
             public function close(): void {}
@@ -407,9 +424,99 @@ final class AnidbMetadataProviderMethodsTest extends TestCase
             $udpSession,
         );
 
-        // Even if there's an AID, if there's no poster, getImages returns empty
+        $result = $provider->search('Hellsing');
+        $this->assertSame([[
+            'id' => '1',
+            'title' => 'Hellsing',
+            'poster_path' => 'https://cdn-eu.anidb.net/images/main/hellsing.jpg',
+        ]], $result);
+    }
+
+    public function test_get_images_returns_empty_for_no_poster(): void
+    {
+        // S-anidb-15 wire fidelity (TEST R-010): the old fixture was a
+        // single-quoted '\n' literal with a short frame — the parser never
+        // even saw it as a frame, so the emptiness was vacuous, and the
+        // closer only proved PHP has an array type. Now: real newline, a
+        // full 28-field amask frame whose picname slot (field 18) is empty,
+        // an honest 503 description refusal, and a real closer.
+        $transport = new class implements UdpClientInterface {
+            public bool $opened = false;
+            /** @var list<string|null> */
+            public array $responses = ['200 SESSIONKEY LOGIN ACCEPTED', "230 ANIME\n1||2020|2|||Hellsing||Hellsing||HL||13||||||||825|12345||||||0|", '503 ANIMEDESC FAILED'];
+            public function open(): void { $this->opened = true; }
+            public function send(string $data): ?string { return array_shift($this->responses); }
+            public function close(): void {}
+            public function lastReplyHost(): ?string { return 'api.anidb.net'; }
+            public function lastReplyPort(): ?int { return 9000; }
+        };
+        $waiter = new class implements WaiterInterface {
+            public function wait(float $seconds): void {}
+        };
+        $udpSession = new UdpClient(
+            ['username' => 'testuser', 'api_key' => 'testkey'],
+            $transport,
+            $waiter,
+        );
+
+        $provider = new AnidbMetadataProvider(
+            ['username' => 'testuser', 'api_key' => 'testkey', 'use_title_dump' => false, 'title_dump_url' => 'http://example.com/anime-titles.dat.gz'],
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            $udpSession,
+        );
+
+        // AID resolved, frame parsed, picname empty -> no poster -> [].
         $result = $provider->getImages('1');
-        $this->assertIsArray($result);
+        $this->assertSame([], $result);
+    }
+
+    public function test_get_images_returns_the_cdn_url_when_a_poster_exists(): void
+    {
+        // S-anidb-15: the positive leg the empty case only implied — the
+        // ONLY difference from the test above is the picname field, and it
+        // must surface the CDN URL under 'poster'. Distinguishing the two
+        // fixtures is the whole point: the old pair could not tell a parsed
+        // frame from a rejected one.
+        $transport = new class implements UdpClientInterface {
+            public bool $opened = false;
+            /** @var list<string|null> */
+            public array $responses = ['200 SESSIONKEY LOGIN ACCEPTED', "230 ANIME\n1||2020|2|||Hellsing||Hellsing||HL||13||||||hellsing.jpg|825|12345||||||0|", '503 ANIMEDESC FAILED'];
+            public function open(): void { $this->opened = true; }
+            public function send(string $data): ?string { return array_shift($this->responses); }
+            public function close(): void {}
+            public function lastReplyHost(): ?string { return 'api.anidb.net'; }
+            public function lastReplyPort(): ?int { return 9000; }
+        };
+        $waiter = new class implements WaiterInterface {
+            public function wait(float $seconds): void {}
+        };
+        $udpSession = new UdpClient(
+            ['username' => 'testuser', 'api_key' => 'testkey'],
+            $transport,
+            $waiter,
+        );
+
+        $provider = new AnidbMetadataProvider(
+            ['username' => 'testuser', 'api_key' => 'testkey', 'use_title_dump' => false, 'title_dump_url' => 'http://example.com/anime-titles.dat.gz'],
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            $udpSession,
+        );
+
+        $result = $provider->getImages('1');
+        $this->assertSame(
+            ['poster' => [['url' => 'https://cdn-eu.anidb.net/images/main/hellsing.jpg']]],
+            $result
+        );
     }
 
     public function test_find_aid_by_title_uses_title_dump_when_enabled(): void
@@ -748,11 +855,22 @@ final class AnidbMetadataProviderMethodsTest extends TestCase
     {
         // AnimeResponseParser is final, so we test it indirectly through
         // the provider by checking that a well-formed ANIME response
-        // produces expected metadata structure
+        // produces expected metadata structure.
+        // S-anidb-15 (TEST R-010 cohort): the old fixture "230 ANIME\n1|data"
+        // has a real newline but only two fields — the parser rejects it
+        // (fewer than 27), the provider returned [], and assertIsArray made
+        // that look like a pass. The queue below is honest wire: a full
+        // 28-field amask frame plus 503s for the description leg, and the
+        // closers pin the parsed VALUES.
         $transport = new class implements UdpClientInterface {
             public bool $opened = false;
             /** @var list<string|null> */
-            public array $responses = ['200 SESSIONKEY LOGIN ACCEPTED', "230 ANIME\n1|data"];
+            public array $responses = [
+                '200 SESSIONKEY LOGIN ACCEPTED',
+                "230 ANIME\n1||2020|2|||Hellsing||Hellsing||HL||13||||||hellsing.jpg|825|12345||||||0|",
+                '503 ANIMEDESC FAILED',
+                '503 ANIMEDESC FAILED',
+            ];
             public function open(): void { $this->opened = true; }
             public function send(string $data): ?string { return array_shift($this->responses); }
             public function close(): void {}
@@ -770,15 +888,25 @@ final class AnidbMetadataProviderMethodsTest extends TestCase
 
         $provider = new AnidbMetadataProvider(
             ['username' => 'testuser', 'api_key' => 'testkey', 'use_title_dump' => false, 'title_dump_url' => 'http://example.com/anime-titles.dat.gz'],
-            $transport,
-            $waiter,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            $udpSession,
         );
 
         // Call fetchAnimeMetadata which should trigger parseAnimeResponse
         $result = $provider->fetchAnimeMetadata(1);
 
-        // Verify the result is a non-empty array with expected structure
-        $this->assertIsArray($result);
+        // Verify the PARSED VALUES, not just that PHP can name an array.
+        $this->assertSame('Hellsing', $result['title']);
+        $this->assertSame(2020, $result['year']);
+        $this->assertSame(8.25, $result['rating']);
+        $this->assertSame(12345, $result['vote_count']);
+        $this->assertSame(13, $result['episodes']);
+        $this->assertSame('https://cdn-eu.anidb.net/images/main/hellsing.jpg', $result['poster_url']);
     }
 
     // -------------------------------------------------------------------------

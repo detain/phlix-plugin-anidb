@@ -894,6 +894,101 @@ DAT;
         }
     }
 
+    public function test_writeIndex_unlinks_the_temp_and_logs_when_rename_fails(): void
+    {
+        // S-anidb-15 (TEST R-013a): the rename-failure arm of writeIndex —
+        // the last un-driven line of the atomic-write protocol — must
+        // unlink the temp, log a REFUSING-write line, and return false.
+        // A non-empty DIRECTORY planted at the index path makes rename()
+        // fail deterministically (ENOTEMPTY/EISDIR) while mkdir/temp-write
+        // still succeed, without any permission trickery.
+        $tmpDir = sys_get_temp_dir() . '/title_dump_test_' . uniqid();
+        mkdir($tmpDir, 0755, true);
+        $indexFile = $tmpDir . '/title_index.json';
+        mkdir($indexFile, 0755, true);
+        file_put_contents($indexFile . '/planted', 'blocker');
+        $logFile = $tmpDir . '/sink.log';
+
+        $restore = null;
+        try {
+            $indexer = new TitleDumpIndexer($tmpDir, 'https://example.test/anime-titles.dat.gz', static function (): void {
+            });
+            $restore = $this->sinkErrorLog($logFile);
+
+            $method = new \ReflectionMethod(TitleDumpIndexer::class, 'writeIndex');
+            $this->assertFalse($method->invoke($indexer, [['aid' => 1, 'titles' => []]]));
+
+            $log = (string) file_get_contents($logFile);
+            $this->assertStringContainsString('could not be renamed into place', $log);
+
+            // The temp must be unlinked — no litter surviving the refusal.
+            $strays = array_values(array_filter(
+                scandir($tmpDir),
+                static fn (string $f): bool => str_ends_with($f, '.tmp')
+            ));
+            $this->assertSame([], $strays, 'a refused rename must unlink its temp file');
+        } finally {
+            if ($restore !== null) {
+                $restore();
+            }
+            $this->recursiveDelete($tmpDir);
+        }
+    }
+
+    public function test_downloadAndIndex_resets_the_in_flight_flag_when_the_fetch_throws(): void
+    {
+        // S-anidb-15 (TEST R-013c): the finally in runDeferredDownload that
+        // resets $downloadInFlight was never driven for a THROWING client
+        // (only a null body). Without that reset, one unexpected exception
+        // inside the fetch permanently disables downloads for the worker's
+        // life — downloadAndIndex() would short-circuit on the stuck flag.
+        $tmpDir = sys_get_temp_dir() . '/title_dump_test_' . uniqid();
+        mkdir($tmpDir, 0755, true);
+        $logFile = $tmpDir . '/sink.log';
+        $calls = 0;
+
+        $restore = null;
+        try {
+            $client = function (string $url, callable $onResult) use (&$calls): void {
+                $calls++;
+                if ($calls === 1) {
+                    throw new \RuntimeException('injected fetch explosion');
+                }
+                $onResult(gzencode("5|main|en|Hellsing\n"));
+            };
+            $indexer = new TitleDumpIndexer($tmpDir, 'https://example.test/anime-titles.dat.gz', $client);
+            $restore = $this->sinkErrorLog($logFile);
+
+            // Call 1: the client throws → treated as a failed attempt, logged,
+            // and — the law under test — the flag must NOT stay stuck true.
+            $this->assertFalse($indexer->downloadAndIndex());
+            $log = (string) file_get_contents($logFile);
+            $this->assertStringContainsString('deferred download attempt threw RuntimeException', $log);
+            $flag = new \ReflectionProperty(TitleDumpIndexer::class, 'downloadInFlight');
+            $this->assertFalse($flag->getValue($indexer), 'a throwing fetch must reset the in-flight flag');
+
+            // The failure arm keeps the marker as a retry floor; age it past
+            // the TTL so a new claim is legal (the reclaim path itself is
+            // pinned elsewhere — here it is only plumbing for call 2).
+            $marker = $tmpDir . '/title_index.download.lock';
+            $this->assertFileExists($marker);
+            touch($marker, time() - 200);
+
+            // Call 2: the same indexer can download again — proof the stuck
+            // flag (and only the flag) was what separated dead from alive.
+            $this->assertTrue($indexer->downloadAndIndex());
+            $this->assertSame(2, $calls);
+            $index = (string) file_get_contents($tmpDir . '/title_index.json');
+            $this->assertStringContainsString('Hellsing', $index);
+            $this->assertFalse($flag->getValue($indexer));
+        } finally {
+            if ($restore !== null) {
+                $restore();
+            }
+            $this->recursiveDelete($tmpDir);
+        }
+    }
+
     private function sinkErrorLog(string $file): \Closure
     {
         $previous = ini_get('error_log');

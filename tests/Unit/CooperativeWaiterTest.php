@@ -42,6 +42,34 @@ final class CooperativeWaiterTest extends TestCase
         $this->assertLessThan(0.5, $elapsed, 'a 2 s wait must be delegated to the loop, not slept');
     }
 
+    public function test_wait_above_the_max_is_clamped_to_max_wait_seconds(): void
+    {
+        // S-anidb-15 (TEST R-012): the MAX_WAIT_SECONDS clamp in wait() was
+        // never exercised — every other test stays under 5 s, so deleting the
+        // min() would have shipped silently, breaking the caller law that a
+        // single wait never parks the worker past one loop budget.
+        $maxWaitSeconds = (new \ReflectionClass(CooperativeWaiter::class))
+            ->getConstant('MAX_WAIT_SECONDS');
+        $this->assertIsFloat($maxWaitSeconds); // 5.0 — read, not re-typed, so the pin tracks the constant
+
+        $calls = [];
+        $waiter = new CooperativeWaiter(function (float $s) use (&$calls): void {
+            $calls[] = $s;
+        });
+
+        $fiber = new \Fiber(function () use ($waiter, $maxWaitSeconds): void {
+            $waiter->wait(99.0);            // far beyond the clamp — must arrive clamped
+            $waiter->wait($maxWaitSeconds); // exact boundary — must pass through unchanged
+        });
+        $fiber->start();
+
+        $this->assertSame(
+            [$maxWaitSeconds, $maxWaitSeconds],
+            $calls,
+            'oversized waits must be clamped to MAX_WAIT_SECONDS, and the boundary value must be untouched'
+        );
+    }
+
     public function test_outside_a_fiber_it_reports_blocking_and_falls_back_to_bounded_sleep(): void
     {
         $called = false;

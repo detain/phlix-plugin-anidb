@@ -96,7 +96,11 @@ final class SocketUdpClientTest extends TestCase
 
         // Should not throw
         $client->close();
-        $this->assertTrue(true); // If we get here, no exception was thrown
+
+        // S-anidb-15: the real closer — closing a never-opened client is a
+        // true no-op: it neither invents a socket handle nor leaves one behind.
+        $socketProp = (new \ReflectionClass($client))->getProperty('socket');
+        $this->assertNull($socketProp->getValue($client));
     }
 
     public function test_close_twice_is_safe(): void
@@ -107,7 +111,11 @@ final class SocketUdpClientTest extends TestCase
 
         // Should not throw
         $client->close();
-        $this->assertTrue(true);
+
+        // S-anidb-15: the real closer — the second close finds the socket
+        // already torn down and keeps it null (no double-free handle state).
+        $socketProp = (new \ReflectionClass($client))->getProperty('socket');
+        $this->assertNull($socketProp->getValue($client));
     }
 
     /**
@@ -139,11 +147,20 @@ final class SocketUdpClientTest extends TestCase
     public function test_open_and_close_cycle(): void
     {
         $client = new SocketUdpClient('api.anidb.net', 9000, 19002);
+        $socketProp = (new \ReflectionClass($client))->getProperty('socket');
 
         try {
             $client->open();
+            $this->assertNotNull($socketProp->getValue($client));
+
             $client->close();
-            $this->assertTrue(true);
+            $this->assertNull($socketProp->getValue($client));
+
+            // S-anidb-15: the cycle's teeth — open() must work AGAIN after a
+            // full close (test_open_and_close_clears_socket only pins the
+            // null-after-close half; nothing proved a re-open could happen).
+            $client->open();
+            $this->assertNotNull($socketProp->getValue($client));
         } finally {
             $client->close();
         }
@@ -173,17 +190,13 @@ final class SocketUdpClientTest extends TestCase
         }
     }
 
-    public function test_socket_create_failure_throws_runtime_exception(): void
-    {
-        // This test verifies that socket_create failure is handled
-        // We can't easily force socket_create to fail, but we verify the error handling path exists
-        // by checking that a RuntimeException is thrown with the correct message format
-        $client = new SocketUdpClient();
-
-        // Attempting to send without opening should throw
-        $this->expectException(\RuntimeException::class);
-        $client->send('TEST');
-    }
+    // S-anidb-15 (TEST R-011): this slot held a name-vs-body lie — the test was
+    // named for a socket_create() FAILURE ARM, but its body only drove
+    // send-without-open, which test_send_throws_when_socket_not_open() already
+    // pins honestly (including the message). socket_create() cannot be forced
+    // to fail without injecting a seam into SocketUdpClient::open(); that arm
+    // stays a documented honest gap (repo style), and the lying duplicate is
+    // folded away rather than renamed into a tautology of the honest test.
 
     // ------------------------------------------------------------------
     // M-ANIDB-33 (review anidb srphp #15): a single hard-coded bind port
@@ -335,11 +348,15 @@ final class SocketUdpClientTest extends TestCase
         [$server, $client] = $this->loopbackPair(19503, 19421);
 
         try {
-            $this->queueFromServer($server, $client, ['230 ANIME\n1|0|2020|TV Series']);
+            // S-anidb-15: wire fidelity (TEST R-010) — double-quoted so the
+            // frame carries a REAL newline, exactly what AniDB puts on the
+            // wire; the old single-quoted '\n' tested the fixture's typo, not
+            // the transport's multi-line behavior. Verbatim-return law holds.
+            $this->queueFromServer($server, $client, ["230 ANIME\n1|0|2020|TV Series"]);
 
             $reply = $client->send('ANIME aid=1&amask=00f0f0f0000000');
 
-            $this->assertSame('230 ANIME\n1|0|2020|TV Series', $reply);
+            $this->assertSame("230 ANIME\n1|0|2020|TV Series", $reply);
         } finally {
             $this->closePair($server, $client);
         }
@@ -354,7 +371,7 @@ final class SocketUdpClientTest extends TestCase
         // Every AniDB result code family must classify as a RESULT — including
         // lookalike numeric lines, which must NOT be skipped.
         $this->assertFalse(SocketUdpClient::isFramingFrame('200 K9 LOGIN ACCEPTED'));
-        $this->assertFalse(SocketUdpClient::isFramingFrame('230 ANIME\n1|0'));
+        $this->assertFalse(SocketUdpClient::isFramingFrame("230 ANIME\n1|0"));
         $this->assertFalse(SocketUdpClient::isFramingFrame('300 PONG'));
         $this->assertFalse(SocketUdpClient::isFramingFrame('250 2 123 456'));
         $this->assertFalse(SocketUdpClient::isFramingFrame('506 SESSION EXPIRED'));

@@ -109,15 +109,12 @@ final class TitleDumpHttpClientConfigTest extends TestCase
         TitleDumpIndexer::httpClientConfig('https://anidb.net/api/anime-titles.dat.gz');
     }
 
-    public function test_defaultHttpClientActuallyConsumesTheStrictConfig(): void
-    {
-        // Wiring pin: a correct, never-used config method is security theater.
-        $source = (string) file_get_contents(dirname(__DIR__, 3) . '/src/TitleDump/TitleDumpIndexer.php');
-
-        $this->assertStringContainsString(
-            'new Client(self::httpClientConfig($url))',
-            $source,
-            'M-ANIDB-08: defaultHttpClient must construct the Workerman client WITH the strict context'
-        );
-    }
+    // M-ANIDB-08 retirement note (S-anidb-11): the fossil source-grep pin
+    // 'new Client(self::httpClientConfig($url))' was retired here — once the
+    // strict config reached the client through an injectable factory, grepping
+    // the literal construction line proved nothing. The behavioral equivalent
+    // (the factory receives EXACTLY httpClientConfig($url), strict TLS
+    // included, and the config is what the real client would be built with) is
+    // pinned by
+    // TitleDumpAsyncFetchTest::test_the_factory_receives_the_strict_http_client_config.
 }

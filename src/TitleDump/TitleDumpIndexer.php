@@ -11,7 +11,10 @@ declare(strict_types=1);
 namespace Phlix\Anidb\TitleDump;
 
 use Phlix\Anidb\AnimeResponseParser;
+use Phlix\Anidb\Udp\CooperativeWaiter;
 use Phlix\Anidb\Udp\UdpClient;
+use Phlix\Anidb\Udp\WaiterInterface;
+use Psr\Http\Message\ResponseInterface;
 use RuntimeException;
 use Workerman\Http\Client;
 
@@ -99,6 +102,19 @@ final class TitleDumpIndexer
      * Wall-clock budget handed to the dump HTTP client, in seconds.
      */
     public const HTTP_TIMEOUT_SECONDS = 60;
+
+    /**
+     * One cooperative wait chunk inside {@see defaultHttpClient()}, seconds.
+     *
+     * phlix-anidb-032 chunk law: the full {@see HTTP_TIMEOUT_SECONDS} budget
+     * is paid by ITERATING the wait, never by a single wait() call — a chunk
+     * above {@see \Phlix\Anidb\Udp\CooperativeWaiter::MAX_WAIT_SECONDS} would
+     * be silently truncated by the waiter's cap and the budget check would
+     * become a no-op loop (the phlix-anidb-004 clamp hole). 1 ms matches the
+     * fossil cadence without its wall-clock lie; TitleDumpAsyncFetchTest
+     * pins chunk < cap.
+     */
+    public const FETCH_POLL_WAIT_SECONDS = 0.001;
 
     /**
      * Optional env naming a CA bundle to pin the dump download's trust root.
@@ -250,9 +266,10 @@ final class TitleDumpIndexer
      * How long an in-flight marker is honoured before it is treated as stale
      * and reclaimed, in seconds.
      *
-     * MUST exceed the 60 s cooperative-wait budget in
-     * {@see defaultHttpClient()}, otherwise a legitimately slow download would
-     * be treated as abandoned and a second downloader would start alongside it.
+     * MUST exceed the wait budget ({@see HTTP_TIMEOUT_SECONDS}) paid by
+     * {@see defaultHttpClient()}, otherwise a legitimately slow download
+     * would be treated as abandoned and a second downloader would start
+     * alongside it.
      *
      * The TTL has two jobs:
      *   1. a worker killed mid-download must not wedge the index permanently;
@@ -380,14 +397,57 @@ final class TitleDumpIndexer
     private $httpClient;
 
     /**
+     * Cooperative wait seam used by {@see defaultHttpClient()} (phlix-anidb-032).
+     *
+     * The same WaiterInterface the UDP flood protection pays its reserve
+     * with (S-anidb-01): under a pumping event loop the wait suspends and
+     * the worker proceeds; in plain CLI it degrades to bounded micro-sleeps.
+     */
+    private WaiterInterface $waiter;
+
+    /**
+     * Monotonic seconds clock bounding the default client's wait.
+     *
+     * hrtime-based by default — the fossil loop added 0.001 per iteration
+     * and called that elapsed time, which drifted from wall clock the moment
+     * anything held the CPU (phlix-anidb-032 / finding 002).
+     *
+     * @var callable(): float
+     */
+    private $monotonicClock;
+
+    /**
+     * Builds the async HTTP client the default path consumes, from
+     * {@see httpClientConfig()}. Injectable so tests exercise the real
+     * async state machine without opening a socket; production uses the
+     * host-provided {@see Client}.
+     *
+     * @var callable(array<string, mixed>): Client
+     */
+    private $httpClientFactory;
+
+    /**
      * @param string      $cacheDir     Directory to store the index file.
      * @param string      $titleDumpUrl http(s) URL to anime-titles.dat.gz. An
      *     http URL constructs (the scheme guard below admits it) but every
      *     download attempt is REFUSED unless {@see ALLOW_HTTP_DUMP_MIRROR_ENV}
      *     is exactly `1` (ANI-S9).
-     * @param callable|null $httpClient Injectable HTTP client. Defaults to a
-     *     non-blocking Workerman\Http\Client wrapper. The callable receives (url, callback)
-     *     where callback is invoked with raw gzipped bytes or null on failure.
+     * @param callable|null $httpClient Injectable HTTP client. Defaults to the
+     *     async Workerman\Http\Client wrapper in {@see defaultHttpClient()}
+     *     (its wait runs through the $waiter seam below). The callable receives
+     *     (url, callback) where callback is invoked with raw gzipped bytes or
+     *     null on failure.
+     * @param WaiterInterface|null $waiter Cooperative-wait seam for the
+     *     DEFAULT client only (phlix-anidb-032); defaults to
+     *     {@see CooperativeWaiter}. An injected $httpClient owns its own
+     *     waiting, so the seam is unused when one is injected.
+     * @param callable|null $monotonicClock `callable(): float` clock bounding
+     *     the default client's wait; defaults to hrtime. Injectable so tests
+     *     prove the budget is paid and refused against MEASURED time.
+     * @param callable|null $httpClientFactory `callable(array): Client` —
+     *     builds the async client from {@see httpClientConfig()} (the
+     *     M-ANIDB-08 strict TLS config). Injectable without a socket; the
+     *     fake receives exactly the config the real client would.
      *
      * @throws RuntimeException If $titleDumpUrl does not use the http or https scheme.
      */
@@ -395,6 +455,9 @@ final class TitleDumpIndexer
         string $cacheDir,
         string $titleDumpUrl,
         ?callable $httpClient = null,
+        ?WaiterInterface $waiter = null,
+        ?callable $monotonicClock = null,
+        ?callable $httpClientFactory = null,
     ) {
         // Scheme policy (review M-ANIDB-28): this URL is fetched with no
         // authentication and its body is written into the plugin cache, so it
@@ -413,7 +476,12 @@ final class TitleDumpIndexer
 
         $this->cacheDir = $cacheDir;
         $this->titleDumpUrl = $titleDumpUrl;
-        $this->httpClient = $httpClient ?? self::defaultHttpClient(...);
+        $this->waiter = $waiter ?? new CooperativeWaiter();
+        $this->monotonicClock = $monotonicClock
+            ?? static fn (): float => hrtime(true) / 1_000_000_000;
+        $this->httpClientFactory = $httpClientFactory
+            ?? static fn (array $config): Client => new Client($config);
+        $this->httpClient = $httpClient ?? $this->defaultHttpClient(...);
     }
 
     /**
@@ -502,7 +570,12 @@ final class TitleDumpIndexer
         $this->downloadInFlight = true;
 
         // B5: Use Timer to defer the HTTP call to the next event loop tick.
-        // This prevents blocking the Workerman event loop during the request.
+        //
+        // phlix-anidb-032 honesty: deferral alone never made the REQUEST
+        // non-blocking — the attempt's wait inside the deferred body did. The
+        // fetch now pays its wait through the WaiterInterface seam (see
+        // defaultHttpClient()), so under a pumping loop the worker is yielded
+        // for the duration, not occupied.
         //
         // phlix-anidb-053: this gate used to be a bare class_exists(Timer),
         // which is also TRUE in a loopless CLI — bin/console loads the
@@ -1915,32 +1988,66 @@ final class TitleDumpIndexer
     }
 
     /**
-     * Default non-blocking HTTP client using {@see \Workerman\Http\Client}.
+     * Default HTTP client: async {@see \Workerman\Http\Client} fetch with a
+     * cooperative, wall-clock-bounded wait (phlix-anidb-002 / phlix-anidb-032).
      *
-     * Uses the canonical cooperative-wait pattern from phlix-server/CLAUDE.md:
-     * fire the async request, then poll `usleep(1000)` until the success/error
-     * callback flips a done flag (or the 60 s max wait elapses). The socket
-     * read itself always happens inside Workerman's event loop, so this method
-     * never performs a synchronous socket read — but be honest about the rest:
-     * the busy-poll OCCUPIES the calling worker task for up to the full 60 s
-     * wait (wall-clock; `usleep` yields the CPU, not the worker). A fully
-     * non-blocking client is the open M-ANIDB-16 architecture question.
+     * The fossil shape busy-polled `usleep(1000)` while accumulating
+     * `$waited += 0.001`, which (a) OCCUPIED the calling worker task for up to
+     * the full 60 s wait even though the loop could run — `usleep` yields the
+     * CPU, not the worker — and (b) tracked "elapsed" by counting iterations,
+     * not by measuring the clock, so the budget lied under any real load.
      *
-     * When the Workerman runtime is unavailable (unit tests / CLI), we return
-     * null immediately rather than falling back to a blocking
-     * `file_get_contents` — that fallback was the 60s boot-hang landmine
-     * (item-5c3, the 2026-07-18 prod revert). The download only ever runs on
-     * the lazy/deferred connect path, never at boot.
+     * The wait now runs through the same {@see WaiterInterface} seam the UDP
+     * flood protection pays its reserve with (S-anidb-01): under a pumping
+     * Workerman loop the waiter suspends the fiber and the event loop
+     * proceeds with the rest of the worker's business while the async request
+     * settles; the total budget is enforced against a monotonic hrtime clock.
+     * Honest scope: outside a fiber context (plain CLI, unit tests)
+     * {@see CooperativeWaiter} degrades to bounded micro-sleeps — the
+     * accounting law still holds there, but nothing is "yielded" because no
+     * loop is running (the phlix-anidb-053 gate above never ARMS a deferred
+     * attempt in that shape anyway; it takes the synchronous fallback).
      *
-     * @param string               $url      URL to fetch.
-     * @param callable(?string): void $onResult Callback with raw bytes or null.
+     * Single settle: the success/error callbacks only flip state; $onResult
+     * fires exactly once, after the wait loop. A late callback (response
+     * arriving after the budget expired) mutates dead state — it can neither
+     * re-deliver the result nor resurrect the abandoned attempt.
+     *
+     * When the Workerman runtime is unavailable (unit tests / CLI without the
+     * dev dependencies), we return null immediately rather than falling back
+     * to a blocking `file_get_contents` — that fallback was the 60 s boot-hang
+     * landmine (item-5c3, the 2026-07-18 prod revert). The download only ever
+     * runs on the lazy/deferred connect path, never at boot. The settle gate
+     * below extends that law to the other half of the same landmine: with the
+     * classes present but NOTHING able to deliver a settle (no pumping loop,
+     * no coroutine), firing a real request would only buy a guaranteed 60 s
+     * timeout wait, so it is refused the same fast way.
+     *
+     * @param string                  $url        URL to fetch.
+     * @param callable(?string): void $onResult   Callback with raw bytes or null.
      */
-    private static function defaultHttpClient(string $url, callable $onResult): void
+    private function defaultHttpClient(string $url, callable $onResult): void
     {
         // No blocking fallback: Workerman\Http\Client is the ONLY acceptable
         // transport. Without the runtime, skip the download (offline index
         // simply stays empty and the UDP path serves as fallback).
         if (!class_exists(Client::class)) {
+            $onResult(null);
+
+            return;
+        }
+
+        // Settle gate (phlix-anidb-002): an async fetch can only finish if
+        // something can run its callbacks — the phlix-anidb-053 pumping
+        // signal, or a live coroutine/fiber for the waiter seam to suspend
+        // and resume. Fire the request in neither shape and the wait below
+        // is a 60 s certainty, not a chance to cooperate: refuse fast,
+        // honestly logged, and let the UDP path serve.
+        if (!self::workermanIsPumping() && \Fiber::getCurrent() === null) {
+            error_log(
+                'TitleDumpIndexer: no pumping event loop and no coroutine context — '
+                . 'skipping the async dump fetch rather than wait on a response nothing could deliver',
+            );
             $onResult(null);
 
             return;
@@ -1953,10 +2060,17 @@ final class TitleDumpIndexer
         // the pool's base context accepts any certificate unless the caller
         // overlays context.ssl, and the overlay replaces the whole ssl
         // sub-array (peer_name included). One source of truth: the config.
-        $client = new Client(self::httpClientConfig($url));
+        // TitleDumpHttpClientConfigTest pins that what reaches the client is
+        // EXACTLY httpClientConfig($url), behaviorally, not by source grep.
+        $client = ($this->httpClientFactory)(self::httpClientConfig($url));
         $client->request($url, self::dumpRequestOptions() + [
             'success' => static function ($response) use (&$state): void {
-                $body = (string) $response->getBody();
+                // Typed boundary parse (level 9): the client hands a PSR-7
+                // response; anything else is a corrupt settle, recorded as an
+                // empty body (→ null → failed attempt), never read blindly.
+                $body = $response instanceof ResponseInterface
+                    ? (string) $response->getBody()
+                    : '';
                 $state['body'] = $body !== '' ? $body : null;
                 $state['done'] = true;
             },
@@ -1975,12 +2089,19 @@ final class TitleDumpIndexer
             },
         ]);
 
-        // Cooperative wait — yields to the event loop so other tasks proceed.
-        $waited  = 0.0;
-        $maxWait = 60.0;
-        while (!$state['done'] && $waited < $maxWait) {
-            usleep(1000); // 1ms
-            $waited += 0.001;
+        // Cooperative wait through the seam — chunked, and bounded by MEASURED
+        // monotonic time (phlix-anidb-032; the FETCH_POLL_WAIT_SECONDS chunk
+        // law keeps every single wait far under the waiter's truncation cap).
+        $deadline = ($this->monotonicClock)() + self::HTTP_TIMEOUT_SECONDS;
+        while (!$state['done'] && ($this->monotonicClock)() < $deadline) {
+            $this->waiter->wait(self::FETCH_POLL_WAIT_SECONDS);
+        }
+
+        if (!$state['done']) {
+            error_log(sprintf(
+                'TitleDumpIndexer: dump fetch did not settle within the %d s wait budget — abandoning the attempt',
+                self::HTTP_TIMEOUT_SECONDS,
+            ));
         }
 
         $onResult($state['body']);

@@ -519,8 +519,13 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
      *
      * Opens the UDP transport (AUTH itself stays deferred inside
      * {@see UdpClient::sendCommand()}) and triggers the title-dump download +
-     * offline index load. The download is non-blocking (cooperative-wait
-     * {@see \Workerman\Http\Client}, scheduled off the event loop). The offline
+     * offline index load. The download runs on the async Workerman HTTP client
+     * scheduled off the caller's tick; its wait is cooperative through the
+     * WaiterInterface seam — suspending the fiber so the event loop proceeds
+     * while a loop is pumping, degrading to bounded micro-sleeps otherwise,
+     * always under the measured 60 s budget ({@see
+     * \Phlix\Anidb\TitleDump\TitleDumpIndexer::HTTP_TIMEOUT_SECONDS},
+     * phlix-anidb-002/032). The offline
      * title dump is the PRIMARY matching path; the rate-limited UDP API is the
      * fallback, guarded by the 4s flood-protection interval.
      *

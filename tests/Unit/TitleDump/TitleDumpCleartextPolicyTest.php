@@ -64,16 +64,13 @@ final class TitleDumpCleartextPolicyTest extends TestCase
         );
     }
 
-    public function test_defaultHttpClientActuallyUsesTheOptionSet(): void
-    {
-        $source = (string) file_get_contents(dirname(__DIR__, 3) . '/src/TitleDump/TitleDumpIndexer.php');
-
-        $this->assertStringContainsString(
-            '$client->request($url, self::dumpRequestOptions() + [',
-            $source,
-            'M-ANIDB-10: the redirect cap is theater unless defaultHttpClient hands it to the client'
-        );
-    }
+    // M-ANIDB-10 retirement note (S-anidb-11): the fossil source-grep pin
+    // '$client->request($url, self::dumpRequestOptions() + [' was retired here —
+    // grepping the file could neither catch the option set being bypassed at
+    // runtime nor survive the busy-poll's replacement. The behavioral
+    // equivalent (the real request call receives EXACTLY dumpRequestOptions()
+    // merged with the settle callbacks) is pinned by
+    // TitleDumpAsyncFetchTest::test_the_async_client_receives_the_pinned_dump_request_options.
 
     /**
      * Run one download attempt through the private seam and report whether the

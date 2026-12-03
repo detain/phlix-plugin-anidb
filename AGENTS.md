@@ -5,7 +5,7 @@ AniDB metadata-provider plugin for [Phlix](https://github.com/detain/phlix-serve
 ## Commands
 
 ```bash
-composer install               # install deps (phpunit ^12.5, phpstan ^2.2, detain/phlix-shared ^0.52.0)
+composer install               # install deps (phpunit ^12.5, phpstan ^2.2, detain/phlix-shared ^0.52.0, workerman/http-client ^3.1 + workerman/workerman ~5.1 dev-only, mirroring the host runtime; the plugin ships with no Workerman require)
 vendor/bin/phpunit             # run the Unit suite (config in phpunit.xml)
 vendor/bin/phpunit --testdox   # verbose output
 vendor/bin/phpstan analyse --no-progress   # static analysis, level 9 over ALL of src/ — zero ignoreErrors, zero excludes (phpstan.neon)
@@ -20,7 +20,7 @@ CI mirrors this via `.github/workflows/test.yml` (`phpunit` job on PHP 8.3 + 8.4
 - **Host adapter**: `src/AnidbMetadataProviderAdapter.php` implements the server-side `Phlix\Media\Metadata\MetadataProviderInterface` (`search()`/`getDetails()`/`getImages()`); the adapter is reached through the provider's `MetadataSourceInterface` triad, and the host registers the provider into its SourceRegistry via `PluginLoader::enable()` — never with the container `MetadataManager`.
 - **Seams** (constructor-injected, all default-constructed): `src/Udp/UdpClient.php` over `src/Udp/UdpClientInterface.php` (`src/Udp/SocketUdpClient.php`), `src/Udp/WaiterInterface.php` (`src/Udp/ProductionWaiter.php`), `src/AnimeResponseParser.php`, `src/Parser/FilenameTitleExtractor.php`, `src/Parser/EpisodeExtractor.php`, `src/TitleDump/TitleDumpManager.php`. (`src/Dto/AnimeDto.php` is the typed parser→mapper boundary: `mapToMetadataReturn()` builds one via `fromParsedArray()` and reads only DTO properties; it is not constructor-injected.)
 - **Flow**: `lookup()` → `FilenameTitleExtractor::extract()` → `ensureConnected()` (lazy, never at boot) → `EpisodeExtractor::extract()` → `TitleDumpManager::search()` → fallback `ANIME aname=` UDP → `AnimeResponseParser::parseAnimeResponse()` → `mapToMetadataReturn()`/`mapAnimeStatus()`.
-- **Title dump**: `src/TitleDump/TitleDumpIndexer.php` (download + index off the event loop), `src/TitleDump/TitleDumpUrlMigration.php` (stored `http://` URL → https).
+- **Title dump**: `src/TitleDump/TitleDumpIndexer.php` (download scheduled off the caller's tick; the fetch wait is cooperative through `Udp/WaiterInterface` — suspends under a pumping event loop, bounded micro-sleeps otherwise, 60 s measured budget), `src/TitleDump/TitleDumpUrlMigration.php` (stored `http://` URL → https).
 - **Settings** (`plugin.json`): `username`, `api_key` (secret), `use_title_dump`, `title_dump_url`, `cache_dir`.
 - **Security gate**: `scripts/security-audit-check.php` audits the whole `composer.lock` (`require` + `require-dev`) and is pinned by `tests/Unit/SecurityAuditCheckTest.php`.
 - **Protocol/design**: `PLAN.md` (UDP flood limits, amask bits, session lifecycle, DTO); `docs/HOST_INTEGRATION.md` (host wiring).

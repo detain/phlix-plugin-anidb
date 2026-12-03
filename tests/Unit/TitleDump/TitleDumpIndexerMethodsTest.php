@@ -124,9 +124,15 @@ final class TitleDumpIndexerMethodsTest extends TestCase
         $this->assertSame($dir . '/title_index.json', $result);
     }
 
-    public function test_default_http_client_returns_null_when_workerman_unavailable(): void
+    public function test_default_http_client_settles_null_without_a_deliverable_context(): void
     {
-        // When Workerman\Client is not available, defaultHttpClient should invoke callback with null
+        // Observable contract, re-pinned for S-anidb-11: defaultHttpClient
+        // settles null FAST whenever no context can deliver a settle — either
+        // the Workerman runtime is absent (a consumer install without the
+        // dev deps) or, with the classes present, the phlix-anidb-053 settle
+        // gate refuses a request nothing could complete (no pumping loop, no
+        // fiber — this method runs here outside either). Neither shape may
+        // fall back to a blocking read (the item-5c3 boot-hang landmine).
         $dir = $this->makeTmpDir();
         $indexer = new TitleDumpIndexer($dir, 'http://example.com/test.gz');
 
@@ -138,11 +144,10 @@ final class TitleDumpIndexerMethodsTest extends TestCase
             $receivedResult = $result;
         };
 
-        // Call the private static method directly
-        $method->invoke(null, 'http://example.com/test.gz', $callback);
+        // Instance method since S-anidb-11: the wait seams live on the object.
+        $method->invoke($indexer, 'http://example.com/test.gz', $callback);
 
-        // When Client class doesn't exist, callback is invoked with null
-        $this->assertNull($receivedResult);
+        $this->assertNull($receivedResult, 'no deliverable context must settle null, never block');
     }
 
     public function test_fetch_invokes_http_client_with_url_and_callback(): void
@@ -176,8 +181,10 @@ final class TitleDumpIndexerMethodsTest extends TestCase
     /**
      * The seam can never be null (review anidb__srphp item 9 cure): passing
      * null at construction coalesces to the default transport, which — with
-     * Workerman\Http\Client absent from this test runtime — reports failure
-     * as `null` to the callback. Same observable contract as before the dead
+     * no pumping loop and no fiber in this test runtime — reports failure as
+     * `null` through the S-anidb-11 settle gate (phlix-anidb-002/053), the
+     * same observable contract as when the Workerman classes are absent
+     * entirely. Same observable contract as before the dead
      * "httpClient === null" branch was removed; the name now tells the truth.
      */
     public function test_fetch_without_injection_yields_null_via_default_transport_without_workerman(): void

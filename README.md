@@ -233,7 +233,7 @@ resident Workerman worker.
 
 When the download runs, what it costs, and what lands on disk — the contract an
 operator should plan around (all of it is pinned by the constants in
-`src/TitleDump/TitleDumpIndexer.php`):
+`src/TitleDump/TitleDumpIndexer.php` and `src/TitleDump/TitleDumpManager.php`):
 
 - **First download fires on the first lookup, never on enable.** The enable
   pass is network-free by design (a blocking fetch in it once stalled every
@@ -290,10 +290,11 @@ operator should plan around (all of it is pinned by the constants in
   `phlix-plugin-myanimelist` and `phlix-plugin-anilist` register for the same
   `series`/`movie` path, so for an anime title all consulted providers compete
   on that one lane and the host's SourceRegistry consultation order governs
-  whose data lands first. There is no anime-specific priority lane to configure:
-  a `provider_priority` entry naming `anime` is dead configuration (the media
-  type does not exist in the schema, and library "anime" is normalized away
-  host-side). This plugin ships no precedence knob and does not read the other
+  whose data lands first. A `provider_priority` entry naming `anime` changes
+  nothing on this path: it is never consulted by anything (no `anime` media
+  type exists in the schema, library creation refuses it, and although the
+  admin editor may still render an inert Anime row from the shipped defaults,
+  it has no effect on consultation). This plugin ships no precedence knob and does not read the other
   plugins' data.
 - **The 4-second floor is shared through the cache directory — same directory
   only.** Every AniDB-family client on Earth is subject to the same per-IP+port
@@ -450,7 +451,10 @@ Everything the plugin ever wrote lives inside the resolved cache directory
 - `title_index.json.<hex16>.tmp` — a staged index write, present only if a
   write crashed mid-rename
 
-All are `0600` control/index files and **inert once the plugin is gone** — no
+The three control files (`anidb-udp-owner.lock`, `anidb-udp-ledger`,
+`title_index.download.lock`) are `0600`; the index — and any staged temp — is
+`0644`: the content is public dump data, served world-**readable** by design,
+while never being world-mutable. All are **inert once the plugin is gone** — no
 running code reads them again. Deleting the whole directory is safe (and is the
 right move when clearing a leftover after uninstall); a fresh install
 re-seeds everything on its first lookup, re-downloading the dump as needed. On

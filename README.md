@@ -62,6 +62,32 @@ The plugin is unsigned by design. Install via the Phlix admin UI:
    invalid "AniDB Username" or "AniDB UDP API Key" …`.
 6. Enable the plugin.
 
+### First enable without credentials
+
+Enabling before the credentials exist is **accepted, not rejected** — by design.
+Nothing validates the pair at enable time: a missing (or explicitly empty)
+`username` / `api_key` normalizes silently to unset with no log line, and a
+present-but-wrong-type value is collapsed to unset with a one-line notice naming
+the key and its type (never the secret). `onEnable()` is wiring only — it opens
+no socket, sends no datagram, touches no disk — so the admin UI shows a clean
+enable either way.
+
+The refusal surfaces at **use time** instead: the first metadata lookup that
+needs a live session is answered with
+`AniDB: the "AniDB Username" and "AniDB UDP API Key" settings are required
+(missing or empty: …)` before any datagram leaves the host, naming each
+unusable field by its form label. Fill both settings and the refusal goes away
+(the provider reads its settings at construction; if a long-lived worker keeps
+refusing after a save, re-enable the plugin so it re-reads).
+
+Meanwhile the **title dump does not wait for credentials**. The dump is a plain
+HTTPS download that needs no session, so a credential-free enable still fires
+the first download and builds the offline title→AID index on the first lookup
+(see "Title-dump timing and disk expectations"). Under the standing UDP ban in
+"Upstream status" that index is currently the whole working surface anyway:
+enabling with no credentials gives you exactly offline title resolution — and,
+once credentials exist, everything the moment the UDP path opens again.
+
 ## Testing credentials — the admin Test button
 
 Before (or without) enabling, the plugin-admin **Test** button lets you check
@@ -164,6 +190,19 @@ The title-dump index is written to a writable cache directory outside the plugin
 > profile (not your website login password). Set the API Key under
 > [your AniDB profile](https://anidb.net/) → Settings → Account → API.
 
+## Environment variables
+
+These are process-environment variables for the Phlix server (set them in
+`/etc/phlix/env`, the systemd unit, or wherever the server process gets its
+environment) — **not** settings-form fields.
+
+| Variable | Effect |
+|----------|--------|
+| `PHLIX_ANIDB_CACHE_DIR` | Cache-directory fallback when the `cache_dir` setting is unset. Same rules as the setting: absolute path, writable, not world-writable. Resolution order: constructor argument → `cache_dir` setting → this variable → `sys_get_temp_dir()/phlix-plugin-anidb`. |
+| `PHLIX_ANIDB_ALLOW_HTTP_DUMP_MIRROR` | Opt-in escape hatch for a genuinely HTTPS-less dump mirror. Only the exact value `1` counts as opt-in (`0`, `true`, `yes`, padded values do not). With it set, a cleartext `title_dump_url` fetches anyway and logs a cleartext warning on every attempt; the default posture is to refuse it (see "Protocol & credential posture"). |
+| `PHLIX_ANIDB_CA_BUNDLE` | Path to a CA bundle pinning the trust root for the title-dump HTTPS download. AniDB serves normal public-CA-issued certificates, so **most operators never need this** — it exists for egress paths that deliberately terminate TLS in the middle and where the operator wants to pin that chain. Strict certificate verification is ALWAYS on regardless (peer name checked, self-signed never accepted); this knob only selects the trust store. A set-but-unreadable (or non-file) value fails LOUD — the attempt is refused with `PHLIX_ANIDB_CA_BUNDLE is set but does not name a readable file: <path>` rather than silently falling back, because a misconfigured pin is a mistake, not a preference. |
+| `PHLIX_ANIDB_DEBUG` | Any value other than empty or `0` makes the title-dump indexer's operator log lines carry **full absolute paths** where they would otherwise show basenames only (log paths are basename-only by default so shared logs do not disclose the install layout). The one line that must be actionable regardless — the `STALLED` blocker path — is always printed in full. |
+
 ## How It Works
 
 The plugin is consumed through the host **SourceRegistry**: the server's
@@ -189,6 +228,87 @@ Internal flow (when `lookup()` or `getDetails()` is called):
 Registration (`onEnable()`) does wiring only — the socket, title-dump download and
 index load are deferred to the first real lookup so plugin boot never blocks the
 resident Workerman worker.
+
+### Title-dump timing and disk expectations
+
+When the download runs, what it costs, and what lands on disk — the contract an
+operator should plan around (all of it is pinned by the constants in
+`src/TitleDump/TitleDumpIndexer.php`):
+
+- **First download fires on the first lookup, never on enable.** The enable
+  pass is network-free by design (a blocking fetch in it once stalled every
+  Workerman worker for the full HTTP budget and had to be reverted). The first
+  lookup reads a cached index if one exists and otherwise arms the download as
+  a real off-loop async fetch on the pumping event loop (since S-anidb-11 there
+  is no busy-wait at all): the worker keeps serving while the response or its
+  deadline settles inside the loop.
+- **24-hour cadence.** `title_index.json` counts as stale when its file
+  mtime is older than 24 hours. Inside a resident process the freshness check
+  rides the lookup path but is itself throttled to at most once per 60-second
+  window (one stat between windows), and when it finds the index stale — or
+  finds the file on disk newer than what the process memoized (a sibling
+  rewrote it) — it (re-)starts the download and reloads the memo when the file
+  moved. So: roughly one download per day per shared cache directory, not per
+  lookup, not per worker.
+- **A 120-second in-flight marker is the concurrency limit and the retry floor.**
+  Each attempt claims `title_index.download.lock`; the claim expires after 120
+  seconds (deliberately larger than the 60-second HTTP timeout, so a slow but
+  legitimate fetch can never be double-started). Two consequences: a worker
+  killed mid-download cannot wedge the index for more than two minutes, and a
+  **failed** attempt keeps its marker, so 120 seconds is also the minimum gap
+  between retries — a fast-failing fetch (dead DNS name, instant-5xx mirror)
+  cannot turn into a download storm, because AniDB bans on request floods. A
+  future-dated marker (clock skew, backup restore) is treated as expired and
+  safely reclaimed.
+- **Wire and memory volumes are small with hard caps around them.** The real
+  `anime-titles.dat.gz` is roughly **1.5 MB** on the wire. Per attempt the
+  indexer refuses anything beyond: 16 MiB compressed, 64 MiB decompressed
+  (gzip-bomb guard — reaching the cap aborts fail-closed instead of parsing),
+  4096 bytes per dump line, 1,000,000 records (a legitimate dump carries a few
+  hundred thousand title rows). A cap breach refuses the **whole** dump loudly
+  and writes nothing, because a silently truncated index would poison every
+  lookup under the dropped AIDs. The raw `.gz` is never persisted — it is
+  decompressed and parsed in memory.
+- **What persists on disk is only the index.** `title_index.json` (entries
+  shaped `{aid, titles:[{title, type, lang}…]}`) is written pretty-printed for
+  humans — so it is a multi-megabyte plain file even though the wire dump is
+  ~1.5 MB — staged to a `title_index.json.<hex16>.tmp` sibling and renamed
+  into place (a symlink planted at the index name is refused, never followed).
+  On the read side an index file over 128 MiB is treated as corrupt and the
+  process falls back to an empty index rather than slurping it.
+
+## Media types, provider family, and pacing
+
+- **This plugin registers for `series` and `movie`** —
+  `supportedMediaTypes()` returns exactly `['series', 'movie']`. There is no
+  `anime` type in the host schema (and no `anime` media-type claim here): anime
+  is treated as ordinary series/movie and matched **by title** through the
+  existing enrichment path. The manifest carries no `deps` / `conflicts` keys —
+  the relationship between providers is entirely at the type level, not declared
+  in the manifest.
+- **Alongside myanimelist and anilist, precedence is host-side.**
+  `phlix-plugin-myanimelist` and `phlix-plugin-anilist` register for the same
+  `series`/`movie` path, so for an anime title all consulted providers compete
+  on that one lane and the host's SourceRegistry consultation order governs
+  whose data lands first. There is no anime-specific priority lane to configure:
+  a `provider_priority` entry naming `anime` is dead configuration (the media
+  type does not exist in the schema, and library "anime" is normalized away
+  host-side). This plugin ships no precedence knob and does not read the other
+  plugins' data.
+- **The 4-second floor is shared through the cache directory — same directory
+  only.** Every AniDB-family client on Earth is subject to the same per-IP+port
+  rate limits, and AniDB's `555` reply exists precisely to punish burst
+  traffic. Inside Phlix the floor is enforced by a file pacing ledger
+  (`anidb-udp-ledger`) plus a single-socket-owner election
+  (`anidb-udp-owner.lock`) in the validated cache directory: every server
+  process pointed at the **same** `cache_dir` shares one 4-second floor and one
+  source port (both control files are tightened to `0600` on every open, and
+  the directory must not be world-writable, or a local peer could forge pacing
+  slots). What the ledger cannot see: another Phlix install with a **different**
+  cache directory, or any non-Phlix AniDB client on the same egress IP. If such
+  a client exists, leave the AniDB rate budget room for it — running two
+  uncoordinated AniDB clients from one IP is exactly the multi-connection
+  pattern that earns bans.
 
 ## AniDB Protocol Notes
 
@@ -288,6 +408,54 @@ See the [AniDB UDP API docs](https://wiki.anidb.net/UDP_API_Definition) for full
     'episode_number' => 1,                       // Parsed from the filename; key is ABSENT (not null) when the filename yields none
 ]
 ```
+
+## Troubleshooting — the refusal vocabulary
+
+Every refusal this plugin emits, what it means, and what (if anything) to do.
+The cache-directory `REFUSING` family and `STALLED` log **once per process** —
+silence after the first line is not recovery; the condition stands until fixed.
+
+| Log / reply line | Meaning | What to do |
+|------------------|---------|------------|
+| `AniDB: the "AniDB Username" and "AniDB UDP API Key" settings are required (missing or empty: …)` | No usable credentials — refused before any datagram is sent. | Fill both settings (see "First enable without credentials"). The title dump keeps working meanwhile. |
+| `AniDB AUTH failed: this client version is banned (your account is not)` (the standing `504 CLIENT BANNED`) | Upstream policy: the shipped `client=phlix` identity is not registered with AniDB yet. Your account and key are irrelevant to this answer. | Nothing operator-side — see "Upstream status". Title-dump matching continues. |
+| `AniDB AUTH failed: temporarily banned` (`555 BANNED`) | AniDB burst-punishment aimed at your IP+port: something recently sent AniDB too much traffic too fast. | The plugin already silences itself — further sends are suppressed for a cooldown that doubles `60 → 120 → 240 → 480 → 900 s` (held), so it never spends more than one ladder per quarter-hour. Check that no other AniDB client shares the egress IP, and don't churn restarts to "make it retry" sooner. |
+| `AUTH suppressed: … do not retry within cooldown` | A retry landed inside the cooldown above — informational, no datagram was sent. | Wait it out; the escalation already protects the ban. |
+| `AniDB AUTH failed: invalid "AniDB Username" or "AniDB UDP API Key"` (`500 LOGIN FAILED`) | The pair itself was refused. | Recheck the username and that `api_key` is the **API password** from profile → Settings → Account → API, not the login password. (Under the standing 504 ban a credential error cannot even be reached — 504 answers first.) |
+| `503 CLIENT VERSION OUTDATED` | AniDB rejects this client version string itself. | Update the plugin; if current, it is an upstream-side version gate. |
+| `TitleDumpIndexer: REFUSING to download the AniDB title dump — the cache directory "…" will not accept the in-flight marker …` | The cache directory cannot hold a marker file: ownership/permissions, out of space, or the systemd sandbox does not list it under `ReadWritePaths`. | Fix the directory (the line names the levers, including `PHLIX_ANIDB_CACHE_DIR`). Until it works, the dump never refreshes; any cached index keeps serving. |
+| `TitleDumpIndexer: REFUSING download — title_dump_url uses cleartext HTTP (…)` | Default-deny on an unencrypted dump fetch (a forged dump poisons every worker's index). | Set the URL back to HTTPS, or opt into cleartext deliberately with `PHLIX_ANIDB_ALLOW_HTTP_DUMP_MIRROR=1` (exactly `1`). |
+| REFUSING lines naming the response size, `not valid gzip`, decompressed-cap reached, zero valid entries, record/line/aid ceilings | The fetched body was not a sane title dump — broken mirror, error page served as the payload, or a hostile one. Every ceiling refuses the **whole** body and writes nothing. | Point `title_dump_url` at a working mirror. The previously cached index (if any) keeps serving. |
+| `STALLED …` (the marker path is not a regular file) | `title_index.download.lock` exists but is a **directory or symlink** — nothing in Phlix creates that shape; it is an operator artifact (a restore, a hand-made directory, a planted symlink). The dump will never update again while the blocker stands. | The line prints the blocker's full path. Delete exactly that path (recursively if it is a directory); nothing else in the cache dir needs touching. |
+| `AnidbMetadataProvider: UDP open() failed (…); provider degrades to title-dump matching for this pass` | Could not open/bind the UDP socket this pass (port busy, egress blocked). | Check firewall/egress for UDP :9000 and that no other process squats the port. Offline title matching continues; the next lookup retries the open. |
+| `AniDB: server refused ENCRYPT (…)` | The server would not enable packet encryption; this session falls back to cleartext `pass=` AUTH. | See "Protocol & credential posture" — a dedicated account and unique API password are the mitigations. |
+| `PHLIX_ANIDB_CA_BUNDLE is set but does not name a readable file: <path>` | The pinned trust store is misconfigured; the attempt is refused fail-loud rather than silently skipped. | Fix the path (or unset the variable to use the system trust root). |
+
+## Uninstall and the files it leaves behind
+
+Disabling or uninstalling **deletes no files** — by design, so a reinstall
+finds its cache intact. `onDisable()` cancels any deferred download (deleting
+the timer and releasing un-started claims), closes the UDP session and any
+credential-test ladder session, and drops its references; there is no uninstall
+hook and no cleanup anywhere else.
+
+Everything the plugin ever wrote lives inside the resolved cache directory
+(default `sys_get_temp_dir()/phlix-plugin-anidb` when neither the setting nor
+`PHLIX_ANIDB_CACHE_DIR` names one):
+
+- `anidb-udp-owner.lock` — the single-socket-owner election lock
+- `anidb-udp-ledger` — the shared 4-second pacing ledger
+- `title_index.download.lock` — the in-flight download marker / retry floor
+- `title_index.json` — the offline title→AID index
+- `title_index.json.<hex16>.tmp` — a staged index write, present only if a
+  write crashed mid-rename
+
+All are `0600` control/index files and **inert once the plugin is gone** — no
+running code reads them again. Deleting the whole directory is safe (and is the
+right move when clearing a leftover after uninstall); a fresh install
+re-seeds everything on its first lookup, re-downloading the dump as needed. On
+hosts with a tmp-cleaner, the default location may be swept periodically with no
+consequence beyond one re-download.
 
 ## Fork as a Starter
 

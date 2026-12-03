@@ -11,7 +11,7 @@
             "required": true,
             "tier": "standard",
             "label": "AniDB Username",
-            "description": "Your AniDB account username (NOT the API password). Registration is free. Enrichment additionally needs a Phlix server built AFTER the 1.2.3 tag: hosts 1.2.0-1.2.3 enable this plugin but consume nothing from it (no resolver consult or enricher exists on those builds); the declared 1.2.0 floor covers install/enable mechanics only, because an honest capability floor is unexpressible while host builds self-report 1.2.3.",
+            "description": "Your AniDB account username (NOT the API password). Registration is free. Missing at enable time is accepted silently — the use-time refusal only surfaces on the first live lookup, naming each empty field. Enrichment additionally needs a Phlix server built AFTER the 1.2.3 tag: hosts 1.2.0-1.2.3 enable this plugin but consume nothing from it (no resolver consult or enricher exists on those builds); the declared 1.2.0 floor covers install/enable mechanics only, because an honest capability floor is unexpressible while host builds self-report 1.2.3.",
             "link": "https://anidb.net/",
             "link_text": "Create an AniDB account"
         },
@@ -21,7 +21,7 @@
             "secret": true,
             "tier": "standard",
             "label": "AniDB UDP API Key",
-            "description": "The UDP \"API Key\" (a.k.a. API password) you set in your AniDB profile under Settings → Account → API. This is SEPARATE from your website login password. UPSTREAM STATUS: UDP live lookup is currently BANNED by AniDB (AUTH answers 504 CLIENT BANNED) pending registration of this plugin's client identity — until that registration lands, API-backed lookups return no data (the offline title dump is unaffected). See README \"Upstream status\".",
+            "description": "The UDP \"API Key\" (a.k.a. API password) you set in your AniDB profile under Settings → Account → API. This is SEPARATE from your website login password. Missing at enable time is accepted silently — the use-time refusal only surfaces on the first live lookup. UPSTREAM STATUS: UDP live lookup is currently BANNED by AniDB (AUTH answers 504 CLIENT BANNED) pending registration of this plugin's client identity — until that registration lands, API-backed lookups return no data (the offline title dump is unaffected). See README \"Upstream status\" and the refusal index in README \"Troubleshooting\".",
             "link": "https://anidb.net/software/api",
             "link_text": "AniDB API docs"
         },
@@ -31,7 +31,7 @@
             "default": true,
             "tier": "advanced",
             "label": "Use AniDB Title Dump",
-            "description": "Download the daily anime title dump for fast, offline search. Recommended — it greatly reduces rate-limited API calls."
+            "description": "Download the daily anime title dump for fast, offline search. Recommended — it greatly reduces rate-limited API calls. Timing contract: the first download fires on the first lookup (never at enable), re-runs at most once per 24-hour staleness window, and a failed attempt waits the 120-second marker TTL before retrying; the raw dump (~1.5 MB gzipped) is parsed in memory and only title_index.json persists. See README \"Title-dump timing and disk expectations\"."
         },
         "title_dump_url": {
             "type": "string",
@@ -39,14 +39,14 @@
             "default": "https://anidb.net/api/anime-titles.dat.gz",
             "tier": "advanced",
             "label": "Title Dump URL",
-            "description": "Source URL for the anime-titles.dat.gz file. Optional; change only if using a mirror. Must be HTTPS. AniDB sits behind Cloudflare, which answers plain-HTTP requests with a 403, so a plain-HTTP mirror is refused (no download) unless the server environment sets PHLIX_ANIDB_ALLOW_HTTP_DUMP_MIRROR=1."
+            "description": "Source URL for the anime-titles.dat.gz file. Optional; change only if using a mirror. Must be HTTPS. AniDB sits behind Cloudflare, which answers plain-HTTP requests with a 403, so a plain-HTTP mirror is refused (no download) unless the server environment sets PHLIX_ANIDB_ALLOW_HTTP_DUMP_MIRROR=1. Redirects are never followed, and per-attempt ceilings (compressed, decompressed, line, record) refuse a broken or hostile mirror fail-closed without writing anything. See README \"Title-dump timing and disk expectations\" and the refusal index under \"Troubleshooting\"."
         },
         "cache_dir": {
             "type": "string",
             "required": false,
             "tier": "advanced",
             "label": "Title Dump Cache Directory",
-            "description": "Absolute path of the writable directory holding the title-dump index. It MUST live outside the read-only plugin tree. It MUST NOT be world-writable, because the index is served from it. A relative path, a non-string value, or an existing world-writable directory is refused at plugin construction. Leave unset to fall back to the PHLIX_ANIDB_CACHE_DIR environment variable, then sys_get_temp_dir()/phlix-plugin-anidb."
+            "description": "Absolute path of the writable directory holding the title-dump index. It MUST live outside the read-only plugin tree. It MUST NOT be world-writable, because the index is served from it. A relative path, a non-string value, or an existing world-writable directory is refused at plugin construction. Leave unset to fall back to the PHLIX_ANIDB_CACHE_DIR environment variable, then sys_get_temp_dir()/phlix-plugin-anidb. Disabling or uninstalling deletes nothing: the lock, ledger, marker and index files here are inert once the plugin is gone and the directory is safe to delete; see README \"Uninstall and the files it leaves behind\"."
         }
     },
     "signature": null

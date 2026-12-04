@@ -157,11 +157,42 @@ final class Client
     /**
      * Drive the LAST recorded request's success arm with a real-shaped
      * response (the production arm does (string) $response->getBody()).
+     * The status mirrors the vendor's STRING start-line value; the '200'
+     * default keeps every pre-S-anidb-13 caller honest.
      */
-    public static function succeedLast(string $body): void
+    public static function succeedLast(string $body, string $status = '200'): void
     {
         $index = count(self::$requests) - 1;
-        (self::$requests[$index]['options']['success'])(new Response($body));
+        (self::$requests[$index]['options']['success'])(new Response($body, $status));
+    }
+
+    /**
+     * Drive the LAST recorded request's header-complete 'response' arm (the
+     * real library fires it BEFORE any body byte; see S-anidb-13). A request
+     * wired without the arm is a law breach — the test surfaces it as the
+     * Notice, not a silent skip.
+     *
+     * @param array<string, string> $headers
+     */
+    public static function driveResponseLast(string $status, array $headers = []): void
+    {
+        $index = count(self::$requests) - 1;
+        $options = self::$requests[$index]['options'];
+        self::assertHasArm($options, 'response');
+        ($options['response'])(new Response('', $status, $headers));
+    }
+
+    /**
+     * Drive the LAST recorded request's 'progress' arm with one streamed body
+     * chunk (the real library emits it per receive-buffer, before appending to
+     * its own response stream).
+     */
+    public static function progressLast(string $chunk): void
+    {
+        $index = count(self::$requests) - 1;
+        $options = self::$requests[$index]['options'];
+        self::assertHasArm($options, 'progress');
+        ($options['progress'])($chunk);
     }
 
     /**
@@ -172,17 +203,60 @@ final class Client
         $index = count(self::$requests) - 1;
         (self::$requests[$index]['options']['error'])($exception);
     }
+
+    /**
+     * @param array $options
+     */
+    private static function assertHasArm(array $options, string $name): void
+    {
+        if (!isset($options[$name]) || !is_callable($options[$name])) {
+            throw new \RuntimeException("defaultHttpClient did not wire a callable '{$name}' arm — S-anidb-13 law breach");
+        }
+    }
 }
 
 final class Response
 {
-    public function __construct(private string $body)
-    {
+    /** Counts getBody() calls so tests can pin "refused bodies are never materialised". */
+    public static int $bodyReads = 0;
+
+    /** @param array<string, string> $headers */
+    public function __construct(
+        private string $body,
+        private string $status = '200',
+        private array $headers = [],
+    ) {
     }
 
     public function getBody(): Stream
     {
+        self::$bodyReads++;
+
         return new Stream($this->body);
+    }
+
+    /**
+     * Mirrors the real vendor accessor: the status arrives as a STRING
+     * (e.g. '404'), not an int.
+     */
+    public function getStatusCode(): string
+    {
+        return $this->status;
+    }
+
+    /**
+     * Mirrors the vendor's case-insensitive header lookup; absent header
+     * renders as ''.
+     */
+    public function getHeaderLine(string $name): string
+    {
+        foreach ($this->headers as $key => $value) {
+            if (strcasecmp($key, $name) === 0) {
+                return $value;
+            }
+        }
+
+        return '';
     }
 }
 

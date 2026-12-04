@@ -21,6 +21,12 @@
  *     each deliver a single callback;
  *   - off-loop refusal: without a pumping loop the fetch is refused NOW and
  *     the callback receives null immediately;
+ *   - S-anidb-13: a non-2xx status is refused BY STATUS at header-complete
+ *     (an upstream error page never reaches the gzip/parse path to be
+ *     misattributed to dump corruption), and the 16 MiB compressed cap binds
+ *     PROGRESSIVELY on the accumulating stream — including a header-time
+ *     Content-Length arm — with a settled gate that never materialises the
+ *     body after a refusal;
  *   - the full download state machine (schedule → deferred body → async
  *     request → settle → marker/flag lifecycle) runs end-to-end with the
  *     fake async client injected by the environment, not by constructor.
@@ -113,7 +119,9 @@ DAT;
         );
 
         // Behavioral replacement for the retired option-set pin: the request
-        // actually carried dumpRequestOptions() plus the two settle arms.
+        // actually carried dumpRequestOptions() plus every callback arm —
+        // success and error (S-anidb-11), and the response/progress gates
+        // (S-anidb-13).
         $this->assertCount(1, \Workerman\Http\Client::$requests);
         $options = \Workerman\Http\Client::$requests[0]['options'];
         $this->assertSame($url, \Workerman\Http\Client::$requests[0]['url']);
@@ -123,6 +131,8 @@ DAT;
         $this->assertStringStartsWith('phlix-anidb-plugin/', $options['headers']['User-Agent']);
         $this->assertIsCallable($options['success']);
         $this->assertIsCallable($options['error']);
+        $this->assertIsCallable($options['response'], 'S-anidb-13: the header-complete status gate must be wired');
+        $this->assertIsCallable($options['progress'], 'S-anidb-13: the mid-stream cap arm must be wired');
 
         // One-shot wall-clock deadline armed at the fetch budget.
         $this->assertSame(
@@ -243,6 +253,148 @@ DAT;
     }
 
     // -------------------------------------------------------------------------
+    // S-anidb-13: header-complete status gate + progressive compressed cap
+    // -------------------------------------------------------------------------
+
+    #[RunInSeparateProcess]
+    #[PreserveGlobalState(false)]
+    public function test_non_2xx_response_is_refused_by_status_before_any_body_read(): void
+    {
+        $log = $this->loadDoubles();
+        \Workerman\Worker::$globalEvent = new \stdClass();
+
+        $drive = $this->driveDefaultHttpClient('https://mirror.example.invalid/anime-titles.dat.gz');
+        ($drive['call'])();
+        $deadlineId = array_key_first(\Workerman\Timer::$registrations);
+
+        \Workerman\Http\Client::driveResponseLast('503');
+
+        $this->assertSame(1, $drive['state']['calls'], 'a 5xx settles the attempt at header-complete');
+        $this->assertNull($drive['state']['body'], 'the error page arrives as a failed attempt, never as a body');
+        $this->assertContains($deadlineId, \Workerman\Timer::$deleted, 'the refusal retires the armed deadline');
+
+        // A late success delivery (the error page finally arriving) is inert,
+        // and the body is never materialised:
+        \Workerman\Http\Client::succeedLast('<h1>503 Service Unavailable</h1>', '503');
+        $this->assertSame(1, $drive['state']['calls'], 'the settle gate stays exactly-once after a status refusal');
+        $this->assertSame(0, \Workerman\Http\Response::$bodyReads, 'a refused status never reads the body');
+
+        $contents = (string) file_get_contents($log);
+        $this->assertStringContainsString('HTTP 503', $contents, 'the refusal is named by STATUS (phlix-anidb-010)');
+        $this->assertStringContainsString('mirror.example.invalid', $contents, 'the refusal names the host');
+        $this->assertStringNotContainsString('not valid gzip', $contents, 'no corruption misattribution is possible');
+    }
+
+    #[RunInSeparateProcess]
+    #[PreserveGlobalState(false)]
+    public function test_3xx_final_response_is_refused_by_status_not_as_corrupt_gzip(): void
+    {
+        $log = $this->loadDoubles();
+        \Workerman\Worker::$globalEvent = new \stdClass();
+
+        $drive = $this->driveDefaultHttpClient('https://mirror.example.invalid/anime-titles.dat.gz');
+        ($drive['call'])();
+
+        \Workerman\Http\Client::driveResponseLast('301', ['Location' => 'http://evil.example.invalid/big.bin']);
+
+        $this->assertSame(
+            1,
+            $drive['state']['calls'],
+            'allow_redirects.max=0 makes the 3xx the final response — and the status gate refuses it unread',
+        );
+        $this->assertNull($drive['state']['body']);
+
+        $contents = (string) file_get_contents($log);
+        $this->assertStringContainsString('HTTP 301', $contents);
+        $this->assertStringNotContainsString('not valid gzip', $contents, 'the redirect cannot masquerade as a corrupt dump');
+    }
+
+    #[RunInSeparateProcess]
+    #[PreserveGlobalState(false)]
+    public function test_declared_content_length_beyond_the_cap_refuses_before_a_single_body_byte(): void
+    {
+        $log = $this->loadDoubles();
+        \Workerman\Worker::$globalEvent = new \stdClass();
+
+        $drive = $this->driveDefaultHttpClient('https://mirror.example.invalid/anime-titles.dat.gz');
+        ($drive['call'])();
+
+        \Workerman\Http\Client::driveResponseLast('200', [
+            'Content-Length' => (string) (TitleDumpIndexer::MAX_DOWNLOAD_BYTES + 1),
+        ]);
+
+        $this->assertSame(1, $drive['state']['calls'], 'a declared size beyond the ceiling is refused at header time');
+        $this->assertNull($drive['state']['body']);
+
+        // Later stream chunks are inert — nothing re-settles, and the body is
+        // never read:
+        \Workerman\Http\Client::progressLast(str_repeat('a', 1024));
+        $this->assertSame(1, $drive['state']['calls']);
+        $this->assertSame(0, \Workerman\Http\Response::$bodyReads);
+
+        $contents = (string) file_get_contents($log);
+        $this->assertStringContainsString('Content-Length of 16.0 MiB (16777217 bytes)', $contents);
+        $this->assertStringContainsString('refused unread', $contents);
+    }
+
+    #[RunInSeparateProcess]
+    #[PreserveGlobalState(false)]
+    public function test_progressive_cap_refuses_mid_stream_and_never_materialises_the_body(): void
+    {
+        $log = $this->loadDoubles();
+        \Workerman\Worker::$globalEvent = new \stdClass();
+
+        $drive = $this->driveDefaultHttpClient('https://mirror.example.invalid/anime-titles.dat.gz');
+        ($drive['call'])();
+        $deadlineId = array_key_first(\Workerman\Timer::$registrations);
+
+        $half = intdiv(TitleDumpIndexer::MAX_DOWNLOAD_BYTES, 2);
+
+        \Workerman\Http\Client::progressLast(str_repeat('a', $half));
+        $this->assertSame(0, $drive['state']['calls'], 'half the ceiling is a legal download in progress');
+
+        \Workerman\Http\Client::progressLast(str_repeat('b', $half + 1));
+
+        $this->assertSame(1, $drive['state']['calls'], 'crossing the cap settles the attempt as failed mid-stream');
+        $this->assertNull($drive['state']['body']);
+        $this->assertContains($deadlineId, \Workerman\Timer::$deleted, 'the cap refusal retires the armed deadline');
+
+        // The rest of the transfer keeps arriving — further chunks and the
+        // final success event must both be inert, and the buffered body must
+        // never be materialised into a PHP string (the peak-memory law):
+        \Workerman\Http\Client::progressLast(str_repeat('c', 4096));
+        \Workerman\Http\Client::succeedLast(str_repeat('d', 1024));
+        $this->assertSame(1, $drive['state']['calls']);
+        $this->assertSame(0, \Workerman\Http\Response::$bodyReads, 'post-cap refusal never reads the body');
+
+        $contents = (string) file_get_contents($log);
+        $this->assertStringContainsString(
+            'passed the 16 MiB (16777216-byte) compressed cap while accumulating',
+            $contents,
+            'the mid-stream refusal is a DISTINCT line (phlix-anidb-011)',
+        );
+        $this->assertStringNotContainsString('not valid gzip', $contents);
+    }
+
+    #[RunInSeparateProcess]
+    #[PreserveGlobalState(false)]
+    public function test_1xx_response_event_waits_and_the_real_final_success_still_lands(): void
+    {
+        $this->loadDoubles();
+        \Workerman\Worker::$globalEvent = new \stdClass();
+
+        $drive = $this->driveDefaultHttpClient('https://mirror.example.invalid/anime-titles.dat.gz');
+        ($drive['call'])();
+
+        \Workerman\Http\Client::driveResponseLast('100');
+        $this->assertSame(0, $drive['state']['calls'], 'an interim response must not settle the attempt');
+
+        \Workerman\Http\Client::succeedLast(self::FIXTURE_DAT, '200');
+        $this->assertSame(1, $drive['state']['calls']);
+        $this->assertSame(self::FIXTURE_DAT, $drive['state']['body'], 'the real 2xx still lands after the 1xx event');
+    }
+
+    // -------------------------------------------------------------------------
     // State machine: schedule → deferred body → async request → settle
     // -------------------------------------------------------------------------
 
@@ -276,6 +428,34 @@ DAT;
         $contents = (string) file_get_contents($log);
         $this->assertStringContainsString('hit its 60 s wall-clock deadline', $contents);
         $this->assertStringContainsString('received no response body', $contents, 'the state machine logs WHICH stage refused');
+    }
+
+    #[RunInSeparateProcess]
+    #[PreserveGlobalState(false)]
+    public function test_full_state_machine_404_path_logs_the_status_and_never_the_gzip_misattribution(): void
+    {
+        $log = $this->loadDoubles();
+        \Workerman\Worker::$globalEvent = new \stdClass();
+
+        $indexer = $this->makeRealTransportIndexer();
+        $marker = $this->inFlightMarkerPath($indexer);
+
+        $this->assertTrue($indexer->downloadAndIndex());
+        $this->assertSame(0.0, \Workerman\Timer::$registrations[1]['interval'], 'DEFER one-shot armed');
+        \Workerman\Timer::fire(1); // the real async request goes out
+
+        $this->assertCount(1, \Workerman\Http\Client::$requests);
+        \Workerman\Http\Client::driveResponseLast('404');
+
+        $this->assertFalse($this->readInFlight($indexer), 'the 404 settle cleared the in-flight flag');
+        $this->assertFileExists($marker, 'a refused status keeps the marker as the TTL retry floor');
+        $this->assertFileDoesNotExist($this->indexFile($indexer), 'an error page indexes nothing');
+
+        $contents = (string) file_get_contents($log);
+        $this->assertStringContainsString('HTTP 404', $contents, 'the outage is named as a status failure (phlix-anidb-010)');
+        $this->assertStringContainsString('received no response body', $contents, 'the stage-correlation line still lands');
+        $this->assertStringNotContainsString('not valid gzip', $contents, 'an error page can no longer be misread as dump corruption');
+        $this->assertSame(0, \Workerman\Http\Response::$bodyReads, 'the 404 body was never materialised');
     }
 
     #[RunInSeparateProcess]

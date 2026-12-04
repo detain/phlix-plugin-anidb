@@ -69,6 +69,14 @@ final class TitleDumpIndexer
      * magnitude of legit headroom while refusing an off-domain response
      * (a misconfigured redirect to a large file must not exhaust worker
      * memory — review M-ANIDB-28).
+     *
+     * S-anidb-13 (phlix-anidb-011) made this a PROGRESSIVE ceiling, not just
+     * a post-buffer check: the async transport refuses mid-stream once the
+     * accumulating chunks pass it, with a header-complete Content-Length arm
+     * where the transfer declares its size. A multi-gigabyte response is thus
+     * bounded by peak memory before it finishes buffering; the final-body
+     * strlen check in processFetchedDump() remains the belt for every other
+     * transport shape.
      */
     public const MAX_DOWNLOAD_BYTES = 16 * 1024 * 1024;
 
@@ -219,9 +227,10 @@ final class TitleDumpIndexer
      * silently downgrades the dump fetch to a leg where the strict
      * M-ANIDB-08 ssl context protects nothing (no certificate is involved on
      * http). Pinning `allow_redirects.max` to 0 means a 3xx arrives as the
-     * final response; it is not valid gzip, and the existing REFUSING
-     * fail-closed arm turns the redirect into a visible failed attempt instead
-     * of a quiet cleartext success.
+     * final response; since S-anidb-13 the HTTP-status gate refuses it before
+     * its body is ever read — the redirect is still turned into a visible
+     * failed attempt instead of a quiet cleartext success, now named as the
+     * status failure it is rather than as corrupt gzip.
      *
      * @return array{
      *     method: 'GET',
@@ -1609,7 +1618,12 @@ final class TitleDumpIndexer
 
         // Size caps (review M-ANIDB-28): refuse an oversize payload before it is
         // parsed — the legit dump is orders of magnitude smaller, so any breach
-        // means a wrong/malicious endpoint, never a truncated good file.
+        // means a wrong/malicious endpoint, never a truncated good file. On the
+        // async path this is the FINAL belt: defaultHttpClient already refuses
+        // mid-stream at the same ceiling (S-anidb-13, phlix-anidb-011), so an
+        // oversize response never finishes buffering there; this arm keeps
+        // ownership of every injected/sync transport shape that hands a whole
+        // body straight to the pipeline.
         $bodyBytes = strlen($fetchResult);
         if ($bodyBytes > self::MAX_DOWNLOAD_BYTES) {
             $this->logNotice(sprintf(
@@ -2227,13 +2241,16 @@ final class TitleDumpIndexer
         }
 
         /**
-         * Exactly-once settle gate, shared by the response arms and the
-         * deadline: whichever lands first wins; Timer::del best-effort
-         * retires the deadline once a real response settles.
+         * Exactly-once settle gate, shared by the response arms, the mid-stream
+         * cap and the deadline: whichever lands first wins; Timer::del
+         * best-effort retires the deadline once any arm settles. `received`
+         * counts streamed body bytes so the compressed cap binds PROGRESSIVELY
+         * while chunks accumulate (S-anidb-13) instead of only against the
+         * fully-buffered final body.
          *
-         * @var array{settled: bool, deadline: int} $gate
+         * @var array{settled: bool, deadline: int, received: int} $gate
          */
-        $gate = ['settled' => false, 'deadline' => 0];
+        $gate = ['settled' => false, 'deadline' => 0, 'received' => 0];
         $startNs = hrtime(true);
 
         $settle = static function (?string $body) use (&$gate, $onResult): void {
@@ -2282,7 +2299,109 @@ final class TitleDumpIndexer
 
         try {
             $client->request($url, self::dumpRequestOptions() + [
-                'success' => static function ($response) use ($settle): void {
+                // S-anidb-13 (phlix-anidb-010): header-complete fires BEFORE any
+                // body byte is consumed — the library's own wiring point for
+                // early status/Content-Length checks. A 404/503/3xx error page
+                // is refused as the upstream status failure it is and never
+                // flows into the gzip/parse path, so an outage can no longer be
+                // misattributed to dump corruption.
+                'response' => static function ($response) use (&$gate, $url, $settle, $logger): void {
+                    if ($gate['settled']) {
+                        return;
+                    }
+
+                    $status = (int) (string) $response->getStatusCode();
+
+                    if ($status < 200) {
+                        // 1xx interim responses (continue, early hints) precede
+                        // the real final response on the same request: wait.
+                        return;
+                    }
+
+                    if ($status >= 300) {
+                        self::notice(self::statusRefusalLine($status, $url), $logger);
+                        $settle(null);
+
+                        return;
+                    }
+
+                    // The honest early cap: a transfer that DECLARES a size
+                    // beyond the ceiling is refused before a single body byte is
+                    // received, not after the whole thing has buffered.
+                    $declared = (int) $response->getHeaderLine('Content-Length');
+
+                    if ($declared > self::MAX_DOWNLOAD_BYTES) {
+                        self::notice(sprintf(
+                            'TitleDumpIndexer: REFUSING download — %s declares a Content-Length of %s (%d bytes) '
+                            . 'before a single body byte, over the %s (%d-byte) compressed-download cap; the '
+                            . 'response is refused unread (S-anidb-13).',
+                            self::hostForLog($url),
+                            self::mebibytes($declared),
+                            $declared,
+                            self::mebibytes(self::MAX_DOWNLOAD_BYTES),
+                            self::MAX_DOWNLOAD_BYTES,
+                        ), $logger);
+                        $settle(null);
+                    }
+                },
+                // S-anidb-13 (phlix-anidb-011): the compressed cap binds
+                // PROGRESSIVELY on the accumulating chunks instead of only
+                // against the fully-buffered final body. Once the ceiling is
+                // passed the attempt settles as failed, so the success arm
+                // never materialises the body and a multi-gigabyte off-domain
+                // response is bounded by peak memory. (The rest of the transfer
+                // is left to the library's own connection lifecycle; this
+                // process refuses and discards without ever reading it.)
+                'progress' => static function ($chunk) use (&$gate, $url, $settle, $logger): void {
+                    if ($gate['settled']) {
+                        return;
+                    }
+
+                    $gate['received'] += strlen((string) $chunk);
+
+                    if ($gate['received'] <= self::MAX_DOWNLOAD_BYTES) {
+                        return;
+                    }
+
+                    self::notice(sprintf(
+                        'TitleDumpIndexer: REFUSING download — the response stream from %s passed the %s '
+                        . '(%d-byte) compressed cap while accumulating (%s received so far); refused '
+                        . 'mid-stream before the body finished buffering, never decompressed or parsed '
+                        . '(S-anidb-13).',
+                        self::hostForLog($url),
+                        self::mebibytes(self::MAX_DOWNLOAD_BYTES),
+                        self::MAX_DOWNLOAD_BYTES,
+                        self::mebibytes($gate['received']),
+                    ), $logger);
+
+                    $settle(null);
+                },
+                'success' => static function ($response) use (&$gate, $url, $settle, $logger): void {
+                    if ($gate['settled']) {
+                        // Already resolved by a refusal (status or cap) or the
+                        // deadline: do NOT materialise the body to throw it away.
+                        return;
+                    }
+
+                    $status = (int) (string) $response->getStatusCode();
+
+                    if ($status < 200) {
+                        // The library emits a completion event for 1xx interim
+                        // responses; that is not the dump — wait for the real
+                        // final response instead of settling an empty failure.
+                        return;
+                    }
+
+                    if ($status >= 300) {
+                        // Belt: the same refusal line as the header-complete
+                        // arm, for any final response reaching success without
+                        // one (or on transports that only emit success).
+                        self::notice(self::statusRefusalLine($status, $url), $logger);
+                        $settle(null);
+
+                        return;
+                    }
+
                     $body = (string) $response->getBody();
                     $settle($body !== '' ? $body : null);
                 },
@@ -2310,5 +2429,22 @@ final class TitleDumpIndexer
 
             throw $failure;
         }
+    }
+
+    /**
+     * The refusal line for a non-successful dump-fetch HTTP status (S-anidb-13,
+     * phlix-anidb-010): one sentence shared by the header-complete response arm
+     * and the success-arm belt, so every non-2xx outcome is named as an upstream
+     * status failure and never reaches the "not valid gzip" misattribution.
+     */
+    private static function statusRefusalLine(int $status, string $url): string
+    {
+        return sprintf(
+            'TitleDumpIndexer: dump fetch refused — HTTP %d from %s is not a successful response; the body is '
+            . 'discarded unexamined (S-anidb-13: an upstream error page must never reach the gzip/parse path, '
+            . 'so an outage cannot be misattributed to dump corruption).',
+            $status,
+            self::hostForLog($url),
+        );
     }
 }

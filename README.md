@@ -265,10 +265,18 @@ operator should plan around (all of it is pinned by the constants in
   indexer refuses anything beyond: 16 MiB compressed, 64 MiB decompressed
   (gzip-bomb guard — reaching the cap aborts fail-closed instead of parsing),
   4096 bytes per dump line, 1,000,000 records (a legitimate dump carries a few
-  hundred thousand title rows). A cap breach refuses the **whole** dump loudly
-  and writes nothing, because a silently truncated index would poison every
-  lookup under the dropped AIDs. The raw `.gz` is never persisted — it is
-  decompressed and parsed in memory.
+  hundred thousand title rows). The 16 MiB compressed cap binds
+  **progressively**: the async fetch refuses mid-stream once the accumulating
+  received chunks pass it — or outright at header time when `Content-Length`
+  already declares more — so an oversize response is bounded by peak memory
+  before it finishes buffering, with the final whole-body check kept as the
+  belt for any other transport shape. A cap breach refuses the **whole** dump
+  loudly and writes nothing, because a silently truncated index would poison
+  every lookup under the dropped AIDs. Non-2xx responses (404/503/3xx) are
+  refused by HTTP status before their body is read at all, so an upstream
+  outage is logged as the status failure it is and never misattributed to dump
+  corruption. The raw `.gz` is never persisted — it is decompressed and parsed
+  in memory.
 - **What persists on disk is only the index.** `title_index.json` (entries
   shaped `{aid, titles:[{title, type, lang}…]}`) is written pretty-printed for
   humans — so it is a multi-megabyte plain file even though the wire dump is
@@ -368,11 +376,19 @@ down to http by a 301 either way.
 **`title_dump_url` fetch reachability (deferred guard).** The server fetches
 whatever URL the `title_dump_url` setting names. The setting lives in the
 plugin settings form (advanced tier), so only an administrator can change it.
-Members cannot reach it. The fetched body is never shown to anyone. It is
-size-capped and thrown away unless it decompresses and parses as a valid title
-dump. Logs carry only refusal reasons, byte counts, the scrubbed URL and the
-transport error class/message — never body content. There is **no host
-allowlist and no private/loopback-range deny** on this URL today, so an
+Members cannot reach it. The fetched body is never shown to anyone. A
+non-2xx response is refused by HTTP status before its body is read at all;
+a 2xx transfer is refused mid-stream once the accumulating body passes the
+16 MiB compressed cap (or at header time when `Content-Length` declares
+more) — the bound is on **peak memory while receiving**, not merely on
+eventual acceptance — and whatever does arrive is thrown away unless it
+decompresses within the 64 MiB ceiling and parses as a valid title dump.
+Bytes still in flight after a refusal are left to the HTTP library's own
+connection lifecycle (the callback API offers no mid-stream socket
+teardown); the response is never read, decompressed, parsed or indexed by
+this plugin. Logs carry only refusal reasons, byte counts, the scrubbed URL
+and the transport error class/message — never body content. There is **no
+host allowlist and no private/loopback-range deny** on this URL today, so an
 administrator can point the fetch at an internal address and the server will
 send that request; only the transport outcome is logged. This is accepted
 because only administrators can set the URL.

@@ -386,6 +386,28 @@ final class AnidbMapperDtoTest extends TestCase
     }
 
     /**
+     * S-anidb-22 r2: the entry leg is held to the SAME part-index law as
+     * the continuations. A stale part-k frame from a previous attempt can
+     * satisfy the transport's same-verb drain and land on the entry explode
+     * — accepted as given, it would seed the text with the wrong slice and
+     * the parts loop would splice the genuine continuation behind it, a
+     * mis-glued synopsis "succeeding" with no observable error. The entry
+     * frame's part column must read '0', or the whole fetch fails; the
+     * single retry then recovers cleanly.
+     */
+    public function test_out_of_order_entry_frame_fails_and_retry_recovers(): void
+    {
+        [$anime, $descSends] = $this->fetchDetailsWithDescriptions('TV Series', [
+            "233 ANIMEDESC\n1|2|Stray",
+            "233 ANIMEDESC\n0|1|Clean answer.",
+        ]);
+
+        $this->assertCount(2, $descSends, 'mismatched entry must fail before any continuation is chased');
+        $this->assertSame('Clean answer.', $anime['description']);
+        $this->assertFalse($anime['description_fetch_failed']);
+    }
+
+    /**
      * phlix-anidb-037: a lost continuation packet fails the WHOLE fetch —
      * a partial synopsis is worse than an honest absence.
      */

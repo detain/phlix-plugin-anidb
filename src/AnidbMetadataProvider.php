@@ -1581,10 +1581,11 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
      * splits long synopses across `parts` packets. Part 0 is the entry
      * point; when it promises more, every remaining part is requested in
      * index order through the paced sendCommand seam (one UDP round trip
-     * each, ≥4 s apart). Assembly is strict: a missing, non-233, malformed,
-     * or index-mismatched continuation frame fails the WHOLE fetch — a
-     * mis-spliced or silently truncated synopsis must never masquerade as a
-     * complete one (the M-ANIDB-26 discipline, extended to pagination).
+     * each, ≥4 s apart). Assembly is strict on BOTH legs: a missing,
+     * non-233, malformed, or index-mismatched frame — entry or
+     * continuation — fails the WHOLE fetch — a mis-spliced or silently
+     * truncated synopsis must never masquerade as a complete one (the
+     * M-ANIDB-26 discipline, extended to pagination).
      *
      * @param int $aid AniDB anime ID.
      *
@@ -1614,8 +1615,13 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
         }
 
         $columns = explode('|', $lines[1], 3);
-        if (count($columns) < 3) {
-            return ['text' => null, 'failed' => true]; // malformed payload
+        if (count($columns) < 3 || $columns[0] !== '0') {
+            // Malformed, or an entry frame that is not part 0 — the SAME law
+            // as the continuations below: a stale/delayed part-k frame from a
+            // previous attempt can satisfy the transport's same-verb drain,
+            // and taken as the entry it would seed the text with the wrong
+            // slice. An index-mismatched frame fails the whole fetch.
+            return ['text' => null, 'failed' => true];
         }
 
         $partCount = self::descriptionPartCount($columns[1]);

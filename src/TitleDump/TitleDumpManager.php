@@ -10,6 +10,7 @@ declare(strict_types=1);
 
 namespace Phlix\Anidb\TitleDump;
 
+use Phlix\Anidb\AnimeResponseParser;
 use Psr\Log\LoggerInterface;
 
 /**
@@ -552,6 +553,14 @@ final class TitleDumpManager
 
             // Validate 'aid' is an int
             if (!isset($entry['aid']) || !is_int($entry['aid'])) {
+                continue;
+            }
+
+            // phlix-anidb-015: the dump-sourced leg of the M-ANIDB-16 law —
+            // an int alone is not legitimate. An index file from any source
+            // (hostile replacement, pre-fix build) must not yield an AID
+            // outside 1..MAX_AID that a later lookup echoes into `ANIME aid=`.
+            if ($entry['aid'] < 1 || $entry['aid'] > AnimeResponseParser::MAX_AID) {
                 continue;
             }
 

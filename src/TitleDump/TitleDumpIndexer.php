@@ -1858,7 +1858,12 @@ final class TitleDumpIndexer
                 $grouped[$aid] = ['aid' => $aid, 'titles' => []];
             }
 
-            $grouped[$aid]['titles'][] = $title;
+            // phlix-anidb-042: control bytes (NUL/CR/ESC class) are stripped
+            // at parse time so they never enter the shared index file — every
+            // consumer (search maps, self-healed rewrites) then reads clean
+            // text. The strip is silent by design: the title is dump data,
+            // and copying hostile content into the log is its own vector.
+            $grouped[$aid]['titles'][] = AnimeResponseParser::sanitizeTextField($title);
         }
 
         if ($refusedLongLines > 0) {
@@ -1904,17 +1909,11 @@ final class TitleDumpIndexer
      */
     private static function aidColumnIsValid(string $aidColumn): bool
     {
-        if (!ctype_digit($aidColumn)) {
-            return false;
-        }
-
-        if (strlen($aidColumn) > strlen((string) self::MAX_AID)) {
-            return false;
-        }
-
-        $aid = (int) $aidColumn;
-
-        return $aid >= 1 && $aid <= self::MAX_AID;
+        // phlix-anidb-015: the check shape now lives in the shared boundary
+        // helper (digit + length-gate + inclusive ceiling) that the wire
+        // parser, the adapter, and the provider echo arms all obey — one law,
+        // one implementation.
+        return AnimeResponseParser::aidFromDigitColumn($aidColumn) !== null;
     }
 
     /**

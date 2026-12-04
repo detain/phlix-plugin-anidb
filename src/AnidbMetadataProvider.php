@@ -84,6 +84,14 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
     private const METADATA_MEMO_MAX_ENTRIES = 256;
 
     /**
+     * Sane ceiling on ANIMEDESC part packets (phlix-anidb-037). Real AniDB
+     * synopses split into a handful of parts at most; a larger count column
+     * is malformed data, and obeying it would spend the (paced!) command
+     * budget on an unbounded fetch — refuse the fetch instead.
+     */
+    private const MAX_DESCRIPTION_PARTS = 25;
+
+    /**
      * AniDB image CDN base URL for anime posters (picname is appended).
      *
      * The API host (api.anidb.net) does NOT serve images; posters live on the
@@ -977,7 +985,10 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
      */
     public function fetchAnimeMetadata(int $aid): array
     {
-        if ($aid <= 0) {
+        // phlix-anidb-015: the public entry honours the same AID ceiling as
+        // every echo leg — an out-of-range id is refused here and never
+        // becomes an `ANIME aid=` command.
+        if ($aid <= 0 || $aid > AnimeResponseParser::MAX_AID) {
             return [];
         }
 
@@ -1500,7 +1511,11 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
 
         // Parse 230 ANIME response: first field is AID
         if (preg_match('/^230\s+ANIME\s*\n(\d+)\|/', $response, $matches)) {
-            return (int)$matches[1];
+            // phlix-anidb-015: the reply column is hostile data. It obeys the
+            // shared M-ANIDB-16 boundary law (digit + length + ceiling) before
+            // becoming the aid echoed into the next `ANIME aid=` — a spoofed
+            // 230 frame can never overflow or inject that command leg.
+            return AnimeResponseParser::aidFromDigitColumn($matches[1]);
         }
 
         return null;
@@ -1537,9 +1552,11 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
             return null;
         }
 
-        // Fetch description separately (may be truncated to 1400 bytes).
-        // A timeout/failed read is retried exactly once; a definite server
-        // answer (233 or error code) is never retried (M-ANIDB-26).
+        // Fetch description separately. A timeout/failed read is retried
+        // exactly once; a definite server answer (233 or error code) is never
+        // retried (M-ANIDB-26). phlix-anidb-037: multi-part synopses are
+        // paginated to completion here (see describeAnime()), so the fetched
+        // text is the WHOLE synopsis, not the first 1400-byte part.
         $describe = $this->describeAnime($aid);
         if ($describe['failed']) {
             $describe = $this->describeAnime($aid);
@@ -1556,8 +1573,18 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
      * One ANIMEDESC round trip, classifying the outcome.
      *
      * `failed` distinguishes "we could not ask" (timeout, invalid-origin drop,
-     * malformed 233 payload) from "the server answered" (233 with empty text,
-     * or a non-233 response such as '503 ANIMEDESC FAILED').
+     * malformed 233 payload, incomplete part assembly) from "the server
+     * answered" (233 with empty text, or a non-233 response such as
+     * '503 ANIMEDESC FAILED').
+     *
+     * phlix-anidb-037: the payload is `<part>|<parts>|<text>` and AniDB
+     * splits long synopses across `parts` packets. Part 0 is the entry
+     * point; when it promises more, every remaining part is requested in
+     * index order through the paced sendCommand seam (one UDP round trip
+     * each, ≥4 s apart). Assembly is strict: a missing, non-233, malformed,
+     * or index-mismatched continuation frame fails the WHOLE fetch — a
+     * mis-spliced or silently truncated synopsis must never masquerade as a
+     * complete one (the M-ANIDB-26 discipline, extended to pagination).
      *
      * @param int $aid AniDB anime ID.
      *
@@ -1572,25 +1599,84 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
             return ['text' => null, 'failed' => true];
         }
 
-        if (!str_starts_with(trim($response), '233')) {
+        if (!str_starts_with(ltrim($response), '233')) {
             // The server answered this anime has no retrievable description
             // part — a definite answer, nothing to retry.
             return ['text' => null, 'failed' => false];
         }
 
-        // Response format: "233 ANIMEDESC\n0|1|<description>"
-        $lines = explode("\n", trim($response), 2);
+        // Response format: "233 ANIMEDESC\n<part>|<parts>|<description>".
+        // Split raw (only the leading edge is trimmed) — a trailing space in
+        // one part's text is PROSE, and must survive into the splice.
+        $lines = explode("\n", $response, 2);
         if (count($lines) < 2) {
             return ['text' => null, 'failed' => true]; // 233 without payload
         }
 
-        $parts = explode('|', $lines[1], 3);
-        if (count($parts) < 3) {
+        $columns = explode('|', $lines[1], 3);
+        if (count($columns) < 3) {
             return ['text' => null, 'failed' => true]; // malformed payload
         }
 
-        // Empty text after a well-formed 233 = honest "no description".
-        return ['text' => $parts[2] !== '' ? $parts[2] : null, 'failed' => false];
+        $partCount = self::descriptionPartCount($columns[1]);
+        if ($partCount === null) {
+            // Non-digit or absurd parts column: refused, never obeyed — an
+            // unbounded count is a flood vector on a paced transport.
+            return ['text' => null, 'failed' => true];
+        }
+
+        $text = $columns[2];
+
+        for ($part = 1; $part < $partCount; $part++) {
+            $continuation = $this->sendCommand('ANIMEDESC aid=' . $aid . '&part=' . $part);
+
+            if ($continuation === null || !str_starts_with(ltrim($continuation), '233')) {
+                return ['text' => null, 'failed' => true];
+            }
+
+            $contLines = explode("\n", $continuation, 2);
+            if (count($contLines) < 2) {
+                return ['text' => null, 'failed' => true];
+            }
+
+            $contColumns = explode('|', $contLines[1], 3);
+            if (count($contColumns) < 3 || $contColumns[0] !== (string) $part) {
+                // Malformed, or answering a different part than requested —
+                // an interleaved/stale frame can never mis-splice the text.
+                return ['text' => null, 'failed' => true];
+            }
+
+            $text .= $contColumns[2];
+        }
+
+        // phlix-anidb-042: the payload is untrusted text — control bytes are
+        // stripped at this boundary too, same law as the ANIME field parser.
+        $text = AnimeResponseParser::sanitizeTextField($text);
+
+        // Empty text after a well-formed answer = honest "no description".
+        return ['text' => $text !== '' ? $text : null, 'failed' => false];
+    }
+
+    /**
+     * Read a 233 payload's parts column (phlix-anidb-037).
+     *
+     * @param string $column Raw digit column promising N packets.
+     *
+     * @return int|null 1..MAX_DESCRIPTION_PARTS, or null when malformed —
+     *                  callers treat null as a failed fetch, never obey it.
+     */
+    private static function descriptionPartCount(string $column): ?int
+    {
+        if (!ctype_digit($column)) {
+            return null;
+        }
+
+        $count = (int) $column;
+        if ($count < 1 || $count > self::MAX_DESCRIPTION_PARTS) {
+            return null;
+        }
+
+        return $count;
     }
 
     /**

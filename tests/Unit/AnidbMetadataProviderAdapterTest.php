@@ -205,6 +205,8 @@ final class AnidbMetadataProviderAdapterTest extends TestCase
         $this->assertSame(1, $method->invoke($adapter, '1'));
         $this->assertSame(12345, $method->invoke($adapter, '12345'));
         $this->assertSame(999999, $method->invoke($adapter, '999999'));
+        // phlix-anidb-015: the ceiling is inclusive — at-MAX_AID is real.
+        $this->assertSame(10000000, $method->invoke($adapter, '10000000'));
     }
 
     public function test_parse_aid_rejects_invalid_inputs(): void
@@ -222,6 +224,12 @@ final class AnidbMetadataProviderAdapterTest extends TestCase
         $this->assertNull($method->invoke($adapter, '1.5'));
         $this->assertNull($method->invoke($adapter, '1a'));
         $this->assertNull($method->invoke($adapter, 'a1'));
+        // phlix-anidb-015: length + ceiling arms — a host-supplied external
+        // id beyond MAX_AID is refused, and so is padding that merely hides
+        // a small number behind more digits than the ceiling can spell.
+        $this->assertNull($method->invoke($adapter, '10000001'));
+        $this->assertNull($method->invoke($adapter, '99999999999999999999'));
+        $this->assertNull($method->invoke($adapter, '00000000012345'));
     }
 
     public function test_string_or_returns_value_when_non_empty_string(): void

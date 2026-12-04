@@ -250,15 +250,15 @@ final class AnidbMetadataProviderAdapter implements MetadataProviderInterface
 
     /**
      * Parse a decimal AID string into a positive int, or null when invalid.
+     *
+     * phlix-anidb-015: delegates to the shared M-ANIDB-16 boundary helper so
+     * the host-supplied external id obeys the identical digit + length +
+     * ceiling law as the wire parser — a 20-digit id can no longer saturate
+     * past the ceiling into `ANIME aid=`.
      */
     private static function parseAid(string $externalId): ?int
     {
-        $trimmed = trim($externalId);
-        if ($trimmed === '' || !ctype_digit($trimmed)) {
-            return null;
-        }
-        $aid = (int) $trimmed;
-        return $aid > 0 ? $aid : null;
+        return AnimeResponseParser::aidFromDigitColumn(trim($externalId));
     }
 
     /**

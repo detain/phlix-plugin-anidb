@@ -370,4 +370,28 @@ final class TitleIndexSchemaValidationTest extends TestCase
         $this->assertSame(12345, $manager->search('フェイト・ステイル'));
         $this->assertSame(67890, $manager->search('cowboy bebop'));
     }
+
+    /**
+     * phlix-anidb-015: the AID ceiling applies to the cached index shape
+     * too — an entry whose aid escapes 1..AnimeResponseParser::MAX_AID is
+     * dropped at validation, and its neighbours survive the pass.
+     */
+    public function test_out_of_range_aid_entries_are_dropped_and_neighbours_survive(): void
+    {
+        $indexFile = $this->tempDir . '/title_index.json';
+        file_put_contents($indexFile, json_encode([
+            ['aid' => 10000001, 'titles' => ['Beyond Ceiling']],
+            ['aid' => 0, 'titles' => ['Zero Aid']],
+            ['aid' => 10000000, 'titles' => ['At Ceiling']],
+            ['aid' => 12345, 'titles' => ['Valid']],
+        ]));
+
+        $manager = $this->createManager($this->tempDir);
+        $manager->ensureLoaded();
+
+        $this->assertNull($manager->search('Beyond Ceiling'));
+        $this->assertNull($manager->search('Zero Aid'));
+        $this->assertSame(10000000, $manager->search('At Ceiling'));
+        $this->assertSame(12345, $manager->search('Valid'));
+    }
 }

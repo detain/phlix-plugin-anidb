@@ -327,4 +327,95 @@ final class AnidbMapperDtoTest extends TestCase
         $this->assertArrayHasKey('poster', $images);
         $this->assertCount($sent, $transport->commands, 'getImages must reuse the memo');
     }
+
+    /**
+     * phlix-anidb-037: the parts column is OBEYED — a multi-part synopsis is
+     * paginated (one paced packet per part) and spliced in order. The
+     * commands below pin the exact wire shape the server must have seen.
+     */
+    public function test_multi_part_synopsis_is_paginated_and_spliced(): void
+    {
+        [$anime, $descSends] = $this->fetchDetailsWithDescriptions('TV Series', [
+            "233 ANIMEDESC\n0|3|Part one ",
+            "233 ANIMEDESC\n1|3|part two ",
+            "233 ANIMEDESC\n2|3|part three.",
+        ]);
+
+        $this->assertSame([
+            'ANIMEDESC aid=42&part=0&s=SESSIONKEY',
+            'ANIMEDESC aid=42&part=1&s=SESSIONKEY',
+            'ANIMEDESC aid=42&part=2&s=SESSIONKEY',
+        ], $descSends);
+        $this->assertSame('Part one part two part three.', $anime['description']);
+        $this->assertFalse($anime['description_fetch_failed']);
+    }
+
+    /**
+     * phlix-anidb-037: an absurd parts column is a flood vector on a paced
+     * transport — it is refused (never obeyed), and the refusal is honest
+     * (fetch failure, not a silent first-part truncation).
+     */
+    public function test_absurd_parts_column_is_refused_not_obeyed(): void
+    {
+        [$anime, $descSends] = $this->fetchDetailsWithDescriptions('TV Series', [
+            "233 ANIMEDESC\n0|999|Bait.",
+            "233 ANIMEDESC\n0|999|Bait.",
+        ]);
+
+        $this->assertCount(2, $descSends, 'one probe per attempt; the 999 promise is never chased');
+        $this->assertArrayNotHasKey('description', $anime);
+        $this->assertTrue($anime['description_fetch_failed']);
+    }
+
+    /**
+     * phlix-anidb-037: a continuation frame answering a DIFFERENT part than
+     * requested (stale/interleaved) must never mis-splice — the attempt
+     * fails, and the single retry recovers cleanly.
+     */
+    public function test_out_of_order_continuation_fails_and_retry_recovers(): void
+    {
+        [$anime, $descSends] = $this->fetchDetailsWithDescriptions('TV Series', [
+            "233 ANIMEDESC\n0|2|Head ",
+            "233 ANIMEDESC\n7|2|Stray",
+            "233 ANIMEDESC\n0|1|Clean answer.",
+        ]);
+
+        $this->assertCount(3, $descSends);
+        $this->assertSame('Clean answer.', $anime['description']);
+        $this->assertFalse($anime['description_fetch_failed']);
+    }
+
+    /**
+     * phlix-anidb-037: a lost continuation packet fails the WHOLE fetch —
+     * a partial synopsis is worse than an honest absence.
+     */
+    public function test_lost_continuation_packet_fails_the_whole_fetch(): void
+    {
+        [$anime, $descSends] = $this->fetchDetailsWithDescriptions('TV Series', [
+            "233 ANIMEDESC\n0|2|A ",
+            null,
+            "233 ANIMEDESC\n0|2|A ",
+            null,
+        ]);
+
+        $this->assertCount(4, $descSends);
+        $this->assertArrayNotHasKey('description', $anime);
+        $this->assertTrue($anime['description_fetch_failed']);
+    }
+
+    /**
+     * phlix-anidb-042 + -037: control bytes are stripped from the SPLICED
+     * result, so a payload split across parts cannot smuggle them past the
+     * boundary by riding on a continuation frame.
+     */
+    public function test_control_bytes_are_stripped_across_the_spliced_synopsis(): void
+    {
+        [$anime, $descSends] = $this->fetchDetailsWithDescriptions('TV Series', [
+            "233 ANIMEDESC\n0|2|Head\x00 ",
+            "233 ANIMEDESC\n1|2|tail\x1b[31m end\x0d.",
+        ]);
+
+        $this->assertCount(2, $descSends);
+        $this->assertSame('Head tail[31m end.', $anime['description']);
+    }
 }

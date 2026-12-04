@@ -34,9 +34,57 @@ final class AnimeResponseParser
      * AID space is far below this; the cap exists so the identifier can never
      * carry an integer-overflowed (or injected) digit column into `url` —
      * nor into the shared title index via TitleDumpIndexer::parse(), which
-     * reuses this constant as its single source of truth.
+     * reuses this constant as its single source of truth. Since
+     * phlix-anidb-015 every AID leg that can be echoed into a subsequent
+     * outbound command obeys it too: the adapter's host-supplied external
+     * ids, the UDP `ANIME aname=` reply column, and the on-disk title index
+     * as TitleDumpManager loads it.
      */
     public const MAX_AID = 10_000_000;
+
+    /**
+     * Boundary-parse a wire/dump/host digit column into a legitimate AID
+     * (review M-ANIDB-16 law, widened estate-wide by phlix-anidb-015).
+     *
+     * Digit-only, length-gated (the int cast SATURATES rather than wraps
+     * past PHP_INT_MAX), and inside the inclusive 1..MAX_AID ceiling — any
+     * deviation returns null so the caller refuses, and the never-a-number
+     * can never reach an `ANIME aid=` echo.
+     *
+     * @param string $column Raw digit column.
+     *
+     * @return int|null The bounded AID, or null when the column is invalid.
+     */
+    public static function aidFromDigitColumn(string $column): ?int
+    {
+        if (!ctype_digit($column) || strlen($column) > strlen((string) self::MAX_AID)) {
+            return null;
+        }
+
+        $aid = (int) $column;
+
+        return ($aid >= 1 && $aid <= self::MAX_AID) ? $aid : null;
+    }
+
+    /**
+     * Strip control bytes from untrusted text (phlix-anidb-042).
+     *
+     * Every C0 control except TAB and LF, plus DEL, dies here: a NUL, CR or
+     * ESC surviving from a hostile frame (wire field, dump line, or
+     * ANIMEDESC payload) into a DTO field becomes a log-forge / command
+     * injection vector on whatever surface prints or interpolates it next.
+     * TAB stays (columnar text), LF survives for decode()'s newline pass.
+     *
+     * @param string $text Raw text.
+     *
+     * @return string Control-free text.
+     */
+    public static function sanitizeTextField(string $text): string
+    {
+        $stripped = preg_replace('/[\x00-\x08\x0B-\x1F\x7F]/', '', $text);
+
+        return $stripped ?? '';
+    }
 
     /**
      * Decode escaped characters per AniDB spec.
@@ -47,7 +95,9 @@ final class AnimeResponseParser
      */
     private static function decode(string $s): string
     {
-        return str_replace(["`", "<br />", "\n"], ["'", ' ', ' '], $s);
+        // phlix-anidb-042: control bytes are stripped BEFORE the escape
+        // passes, so no decoded field can carry one.
+        return str_replace(["`", "<br />", "\n"], ["'", ' ', ' '], self::sanitizeTextField($s));
     }
 
     /**
@@ -107,11 +157,10 @@ final class AnimeResponseParser
         // Boundary parse (review M-ANIDB-16): the aid is interpolated into
         // `url` and drives every downstream lookup — a malformed digit column
         // must fail the whole parse, never pass through raw or overflowed.
-        if (!ctype_digit($fields[0]) || strlen($fields[0]) > strlen((string) self::MAX_AID)) {
-            return null;
-        }
-        $aid = (int) $fields[0];
-        if ($aid < 1 || $aid > self::MAX_AID) {
+        // phlix-anidb-015: the shape now lives in the shared helper every
+        // AID leg obeys (adapter, provider echo arms, indexer, manager).
+        $aid = self::aidFromDigitColumn($fields[0]);
+        if ($aid === null) {
             return null;
         }
 

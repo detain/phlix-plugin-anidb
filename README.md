@@ -32,7 +32,7 @@ expectation; the title dump is currently the whole working surface.
 
 - **Title dump search** — offline exact/prefix/contains match search across all AniDB anime titles (exact hits resolve in O(1) from a lowercase-title index built once per load; near-misses are ranked by length similarity — not fuzzy matching)
 - **Full metadata** — romaji/english/kanji titles, synonyms, year, type, rating (the `genres` key is always empty — AniDB category tags are not in the fetched response, see Protocol Notes)
-- **Description** — fetch long descriptions via separate ANIMEDESC command
+- **Description** — fetch long descriptions via separate ANIMEDESC command, paginating multi-part synopses to completion
 - **Flood protection** — minimum 4-second pacing of every UDP packet (commands, AUTH, PING, LOGOUT alike), host-wide when the shared ledger is wired (per AniDB rules)
 - **Session management** — lazy keep-alive PING before the next command once idle ~30 min (no timer), auto-reconnect on 506 SESSION EXPIRED
 - **Episode info** — episode number parsed from the filename by `src/Parser/EpisodeExtractor.php` and returned as `episode_number`
@@ -222,7 +222,10 @@ file-path-based `lookup()` lives on the wrapped provider in
 Internal flow (when `lookup()` or `getDetails()` is called):
 
 1. **Fetch details** — send `ANIME aid=...` for full anime data
-2. **Fetch description** — send `ANIMEDESC aid=...` for the full synopsis
+2. **Fetch description** — send `ANIMEDESC aid=...&part=0`; when the reply's
+   parts column promises more, every remaining part is fetched in order (one
+   paced UDP packet each) and concatenated — the full synopsis, never a
+   silently truncated first part
 3. **Map response** — translate AniDB field layout to the host metadata pipeline's expected return shape
 
 Registration (`onEnable()`) does wiring only — the socket, title-dump download and

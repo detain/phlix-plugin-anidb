@@ -438,4 +438,75 @@ final class AnimeResponseParserTest extends TestCase
 
         return "230 ANIME\n" . implode('|', array_values($fields));
     }
+
+    /**
+     * phlix-anidb-015: the single bounded-AID law shared by every leg that
+     * touches a host-supplied or host-answered AID column — digit-only,
+     * length-bounded, and inside 1..MAX_AID.
+     */
+    #[DataProvider('aidDigitColumnCases')]
+    public function test_aid_from_digit_column_is_digit_length_and_ceiling_bounded(?int $expected, string $column): void
+    {
+        $this->assertSame($expected, AnimeResponseParser::aidFromDigitColumn($column));
+    }
+
+    /**
+     * @return array<string, array{?int, string}>
+     */
+    public static function aidDigitColumnCases(): array
+    {
+        return [
+            'plain' => [12345, '12345'],
+            'exactly at ceiling' => [10000000, '10000000'],
+            'one past ceiling' => [null, '10000001'],
+            'twenty one nines' => [null, '999999999999999999999'],
+            'leading zeros within length' => [7, '007'],
+            'zero' => [null, '0'],
+            'negative' => [null, '-5'],
+            'digit then letter' => [null, '12abc'],
+            'leading space' => [null, ' 7'],
+            'empty' => [null, ''],
+        ];
+    }
+
+    /**
+     * phlix-anidb-042: the control-byte strip kills NUL/CR/ESC/DEL and the
+     * rest of the C0 class, but TAB and LF are prose-safe and survive.
+     */
+    public function test_sanitize_text_field_strips_control_class_but_keeps_tab_and_lf(): void
+    {
+        $dirty = "Ani\x00DB\x0b\x0c x\x0d \x1b[31mred\x07 \x7fkeep\ttab\nand LF";
+        $clean = AnimeResponseParser::sanitizeTextField($dirty);
+
+        $this->assertSame("AniDB x [31mred keep\ttab\nand LF", $clean);
+    }
+
+    /**
+     * phlix-anidb-042: every parsed text field crosses the sanitizer, so a
+     * hostile reply can never inject control bytes into stored metadata.
+     */
+    public function test_parsed_fields_have_control_bytes_stripped(): void
+    {
+        $response = $this->buildFullResponse([
+            'aid' => '12345',
+            'romaji' => "Bad\x1bRomaji\x00with\x0dCR",
+        ]);
+
+        $result = $this->parser->parseAnimeResponse($response);
+
+        $this->assertIsArray($result);
+        $this->assertSame(12345, $result['aid']);
+        $this->assertSame('BadRomajiwithCR', $result['romaji']);
+    }
+
+    /**
+     * phlix-anidb-015: an ANIME reply whose aid column is beyond the ceiling
+     * (or longer than the ceiling's own digits) rejects the whole parse.
+     */
+    public function test_parse_rejects_response_with_aid_beyond_ceiling(): void
+    {
+        $response = $this->buildFullResponse(['aid' => '99999999999999999999999']);
+
+        $this->assertNull($this->parser->parseAnimeResponse($response));
+    }
 }

@@ -1374,4 +1374,21 @@ DAT;
             $this->recursiveDelete($tmpDir);
         }
     }
+
+    /**
+     * phlix-anidb-042: dump titles are untrusted text — control bytes are
+     * stripped at parse time, before anything is indexed or echoed into a
+     * later command. The strip is silent by design (loud refusal counts are
+     * for structural malformations, not per-record sanitization).
+     */
+    public function test_parse_strips_control_bytes_from_titles(): void
+    {
+        $indexer = new TitleDumpIndexer('/tmp/cache', 'https://example.com/anime-titles.dat.gz');
+
+        $result = $indexer->parse("7|main|x-jat|Bad\x1bTitle\x00with\x0dCR and \x7fDEL\n");
+
+        $this->assertNotEmpty($result);
+        $this->assertSame(7, $result[0]['aid']);
+        $this->assertSame('BadTitlewithCR and DEL', $result[0]['titles'][0]);
+    }
 }

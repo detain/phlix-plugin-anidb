@@ -12,6 +12,7 @@ namespace Phlix\Anidb\Tests\Unit\TitleDump;
 
 use Phlix\Anidb\AnimeResponseParser;
 use Phlix\Anidb\TitleDump\TitleDumpIndexer;
+use Phlix\Anidb\TitleDump\TitleDumpManager;
 use PHPUnit\Framework\TestCase;
 use PHPUnit\Framework\Attributes\DataProvider;
 
@@ -91,7 +92,9 @@ DAT;
 
         foreach ($result as $entry) {
             foreach ($entry['titles'] as $titleEntry) {
-                $this->assertSame(['title', 'type', 'lang'], array_keys($titleEntry));
+                // phlix-anidb-016: the persisted per-title payload is the bare
+                // string — not even title/type/lang objects survive the parse.
+                $this->assertIsString($titleEntry);
             }
         }
     }
@@ -102,7 +105,7 @@ DAT;
         $result = $indexer->parse("# comment line\n1|main|x-jat|Test\n# another comment\n");
 
         $this->assertCount(1, $result);
-        $this->assertSame('Test', $result[0]['titles'][0]['title']);
+        $this->assertSame('Test', $result[0]['titles'][0]);
     }
 
     public function test_parse_skips_blank_lines(): void
@@ -119,8 +122,8 @@ DAT;
         $result = $indexer->parse("1|main|x-jat|Valid\nmalformed\n1|only-two-parts\n2|main|x-jat|Also Valid\n");
 
         $this->assertCount(2, $result);
-        $this->assertSame('Valid', $result[0]['titles'][0]['title']);
-        $this->assertSame('Also Valid', $result[1]['titles'][0]['title']);
+        $this->assertSame('Valid', $result[0]['titles'][0]);
+        $this->assertSame('Also Valid', $result[1]['titles'][0]);
     }
 
     public function test_parse_skips_invalid_aid(): void
@@ -242,46 +245,22 @@ DAT;
         $this->assertNotNull($aid1Entry);
         $this->assertCount(4, $aid1Entry['titles']);
 
-        $titleValues = array_column($aid1Entry['titles'], 'title');
-        $this->assertContains('Bokura no Leader', $titleValues);
-        $this->assertContains('僕らのリーダー', $titleValues);
-        $this->assertContains('The Leader of Our Group', $titleValues);
+        $this->assertContains('Bokura no Leader', $aid1Entry['titles']);
+        $this->assertContains('僕らのリーダー', $aid1Entry['titles']);
+        $this->assertContains('The Leader of Our Group', $aid1Entry['titles']);
     }
 
-    public function test_parse_preserves_type_and_lang_fields(): void
+    /**
+     * phlix-anidb-016 inverted the old preservation law: the dump's type and
+     * lang columns are read by nobody after validation, so they are consumed at
+     * the line and never persisted. The parsed titles list is bare strings.
+     */
+    public function test_parse_drops_type_and_lang_fields(): void
     {
         $indexer = new TitleDumpIndexer('/tmp/cache', 'https://example.com/anime-titles.dat.gz');
         $result = $indexer->parse("1|main|x-jat|Bokura no Leader\n1|official|en|The Leader\n1|synonym|x-jat|Bokura\n");
 
-        $titles = $result[0]['titles'];
-
-        $mainTitle = null;
-        $officialTitle = null;
-        $synonymTitle = null;
-        foreach ($titles as $t) {
-            if ($t['type'] === 'main') {
-                $mainTitle = $t;
-            }
-            if ($t['type'] === 'official') {
-                $officialTitle = $t;
-            }
-            if ($t['type'] === 'synonym') {
-                $synonymTitle = $t;
-            }
-        }
-
-        $this->assertNotNull($mainTitle);
-        $this->assertSame('main', $mainTitle['type']);
-        $this->assertSame('x-jat', $mainTitle['lang']);
-        $this->assertSame('Bokura no Leader', $mainTitle['title']);
-
-        $this->assertNotNull($officialTitle);
-        $this->assertSame('official', $officialTitle['type']);
-        $this->assertSame('en', $officialTitle['lang']);
-        $this->assertSame('The Leader', $officialTitle['title']);
-
-        $this->assertNotNull($synonymTitle);
-        $this->assertSame('synonym', $synonymTitle['type']);
+        $this->assertSame(['Bokura no Leader', 'The Leader', 'Bokura'], $result[0]['titles']);
     }
 
     public function test_parse_returns_empty_array_for_empty_content(): void
@@ -497,7 +476,7 @@ DAT;
             // Verify the new content is in the index
             /** @var list<array{aid: int, titles: list<array{title: string, type: string, lang: string}>}> $loaded */
             $loaded = json_decode(file_get_contents($indexFile), true);
-            $this->assertSame('New Title', $loaded[0]['titles'][0]['title']);
+            $this->assertSame('New Title', $loaded[0]['titles'][0]);
         } finally {
             $this->recursiveDelete($tmpDir);
         }
@@ -738,12 +717,14 @@ DAT;
     }
 
     /**
-     * Review anidb__srphp M2, failure shape (b): json_encode() returning false
-     * (invalid UTF-8 from a corrupt mirror) used to flow into
-     * file_put_contents(mixed), which wrote a 0-byte file and returned 0 —
-     * `0 !== false` read back as SUCCESS. An unencodable index must fail loud.
+     * phlix-anidb-014 replaces the old refusal law (review anidb__srphp M2):
+     * with JSON_THROW_ON_ERROR and no substitution, ONE invalid UTF-8 byte from
+     * a corrupt mirror made every encode throw forever — a wedged daily-fail
+     * state no retry could clear. json_encode now carries
+     * JSON_INVALID_UTF8_SUBSTITUTE: the bad byte lands as U+FFFD, the index
+     * writes, and the dump self-heals on the next successful refresh.
      */
-    public function test_writeIndex_fails_loud_when_index_cannot_be_encoded(): void
+    public function test_writeIndex_substitutes_invalid_utf8_and_reports_success(): void
     {
         $tmpDir = sys_get_temp_dir() . '/title_dump_test_' . uniqid();
         mkdir($tmpDir, 0755, true);
@@ -757,25 +738,27 @@ DAT;
 
             $corrupt = [[
                 'aid'    => 1,
-                'titles' => [[
-                    'title' => "\xFF\xFE not valid UTF-8",
-                    'type'  => 'main',
-                    'lang'  => 'en',
-                ]],
+                'titles' => ["\xFF\xFE not valid UTF-8"],
             ]];
 
             $method = new \ReflectionMethod(TitleDumpIndexer::class, 'writeIndex');
 
-            $this->assertFalse($method->invoke($indexer, $corrupt));
-
-            $this->assertFileDoesNotExist(
-                $tmpDir . '/title_index.json',
-                'an unencodable index must never reach the filesystem'
+            $this->assertTrue(
+                $method->invoke($indexer, $corrupt),
+                'an invalid byte must substitute, never wedge the writer'
             );
 
-            $logged = file_get_contents($logFile);
-            $this->assertIsString($logged);
-            $this->assertStringContainsString('could not be JSON-encoded', $logged);
+            $this->assertFileExists($tmpDir . '/title_index.json');
+            $decoded = json_decode((string) file_get_contents($tmpDir . '/title_index.json'), true, 512, JSON_THROW_ON_ERROR);
+            $this->assertIsArray($decoded);
+            $this->assertStringContainsString("\xEF\xBF\xBD", $decoded[0]['titles'][0], 'the substituted U+FFFD must be present in the written title');
+
+            // Substitution is a SUCCESS path: the writer must stay silent —
+            // no refusal line, and nothing at all in the sink.
+            $this->assertStringNotContainsString(
+                'could not be JSON-encoded',
+                (string) @file_get_contents($logFile)
+            );
         } finally {
             $restoreLog();
             $this->recursiveDelete($tmpDir);
@@ -809,7 +792,7 @@ DAT;
             $method = new \ReflectionMethod(TitleDumpIndexer::class, 'writeIndex');
 
             $this->assertFalse(
-                $method->invoke($indexer, [['aid' => 1, 'titles' => [['title' => 'X', 'type' => 'main', 'lang' => 'en']]]]),
+                $method->invoke($indexer, [['aid' => 1, 'titles' => ['X']]]),
                 'a symlinked index path must refuse the write, never follow it'
             );
             $this->assertSame('ORIGINAL', file_get_contents($victim), 'the symlink target must be untouched');
@@ -856,10 +839,14 @@ DAT;
 
             $this->assertTrue($method->invoke($indexer, [[
                 'aid'    => 42,
-                'titles' => [['title' => 'Hellsing', 'type' => 'main', 'lang' => 'x-jat']],
+                'titles' => ['Hellsing'],
             ]]));
 
-            $this->assertStringContainsString('Hellsing', file_get_contents($indexFile));
+            $bytes = (string) file_get_contents($indexFile);
+            $this->assertStringContainsString('Hellsing', $bytes);
+            // phlix-anidb-016: JSON_PRETTY_PRINT is gone — the payload is a
+            // single compact line (no newlines), not an indented document.
+            $this->assertStringNotContainsString("\n", $bytes, 'the written index must be compact — no pretty-print newlines');
             $this->assertNotSame(@lstat($indexFile)['ino'], $oldInode, 'rename must yield a NEW inode so the manager reloads on moved');
 
             $strays = array_values(array_diff(scandir($tmpDir), ['.', '..', 'title_index.json']));
@@ -1181,5 +1168,227 @@ DAT;
             $restoreLog();
             $this->recursiveDelete($tmpDir);
         }
+    }
+
+    /**
+     * phlix-anidb-013/-016: the encoder contract. The written bytes must be
+     * compact (no JSON_PRETTY_PRINT newlines) and must carry real UTF-8, not
+     * \uXXXX escapes — the escape form inflates CJK titles ~6x and pushed the
+     * producer over the reader's cap.
+     */
+    public function test_write_index_json_is_compact_and_unescaped(): void
+    {
+        $tmpDir = sys_get_temp_dir() . '/title_dump_test_' . uniqid();
+        mkdir($tmpDir, 0755, true);
+
+        try {
+            $indexer = new TitleDumpIndexer($tmpDir, 'https://example.test/anime-titles.dat.gz', static function (): void {
+            });
+
+            $method = new \ReflectionMethod(TitleDumpIndexer::class, 'writeIndex');
+
+            $this->assertTrue($method->invoke($indexer, [[
+                'aid'    => 1,
+                'titles' => ['フェイト'],
+            ]]));
+
+            $bytes = (string) file_get_contents($tmpDir . '/title_index.json');
+            $this->assertStringContainsString('フェイト', $bytes, 'CJK titles must be stored raw, never escaped');
+            $this->assertStringNotContainsString('\\u30d5', $bytes, 'JSON_UNESCAPED_UNICODE must be in effect');
+            $this->assertStringNotContainsString("\n", $bytes, 'JSON_PRETTY_PRINT must be gone — compact single line');
+        } finally {
+            $this->recursiveDelete($tmpDir);
+        }
+    }
+
+    /**
+     * phlix-anidb-013: the size gate. An encoded index larger than the cap
+     * TitleDumpManager reads with must fail loudly BEFORE any temp file is
+     * created — the previous healthy index stays byte-identical on disk and
+     * no litter is left behind. The tiny ceiling is the reflection seam that
+     * mirrors the parseWithRecordCeiling idiom.
+     */
+    public function test_write_index_refuses_an_index_over_the_read_cap(): void
+    {
+        $tmpDir = sys_get_temp_dir() . '/title_dump_test_' . uniqid();
+        mkdir($tmpDir, 0755, true);
+
+        $logFile = $tmpDir . '/stderr.log';
+        $restoreLog = $this->sinkErrorLog($logFile);
+
+        try {
+            $indexer = new TitleDumpIndexer($tmpDir, 'https://example.test/anime-titles.dat.gz', static function (): void {
+            });
+
+            $method = new \ReflectionMethod(TitleDumpIndexer::class, 'writeIndex');
+
+            $this->assertTrue(
+                $method->invoke($indexer, [['aid' => 1, 'titles' => ['ok']]]),
+                'a healthy index must seed first'
+            );
+            $healthy = (string) file_get_contents($tmpDir . '/title_index.json');
+
+            $this->assertFalse(
+                $method->invoke($indexer, [['aid' => 1, 'titles' => ['A Title Far Bigger Than Twenty Bytes']]], 20),
+                'an over-capacity encode must be refused'
+            );
+
+            $this->assertSame($healthy, (string) file_get_contents($tmpDir . '/title_index.json'), 'the gate must leave the previous index untouched');
+
+            $strays = array_values(array_filter(
+                (array) scandir($tmpDir),
+                static fn (string $name): bool => str_ends_with($name, '.tmp')
+            ));
+            $this->assertSame([], $strays, 'the gate runs before any temp file exists — no litter allowed');
+
+            $logged = (string) file_get_contents($logFile);
+            $this->assertStringContainsString('REFUSING write', $logged, 'the refusal must be loud');
+            $this->assertStringContainsString(
+                'cap the TitleDumpManager reads with',
+                $logged,
+                'the refusal must name its single-source ceiling'
+            );
+        } finally {
+            $restoreLog();
+            $this->recursiveDelete($tmpDir);
+        }
+    }
+
+    /**
+     * phlix-anidb-013: write cap == read cap, by construction. The gate's
+     * default ceiling is the Manager's own constant, so the two can never
+     * drift apart across the estate.
+     */
+    public function test_write_index_ceiling_defaults_to_the_manager_read_cap(): void
+    {
+        $parameters = (new \ReflectionMethod(TitleDumpIndexer::class, 'writeIndex'))->getParameters();
+
+        $this->assertSame(
+            TitleDumpManager::MAX_INDEX_FILE_BYTES,
+            $parameters[1]->getDefaultValue(),
+            'the writer must default to the very constant the reader enforces'
+        );
+        $this->assertSame(128 * 1024 * 1024, TitleDumpManager::MAX_INDEX_FILE_BYTES);
+    }
+
+    /**
+     * phlix-anidb-043: stale title_index.json.<hex>.tmp files from a death
+     * between write and rename are reclaimed; everything that is not an old,
+     * canonically-named temp — live temps of concurrent writers, foreign
+     * names, the index itself, the in-flight marker — must survive untouched,
+     * and a planted symlink loses only its own link, never its target.
+     */
+    public function test_garbage_collect_sweeps_stale_temp_index_files_and_keeps_the_rest(): void
+    {
+        $tmpDir = sys_get_temp_dir() . '/title_dump_test_' . uniqid();
+        mkdir($tmpDir, 0755, true);
+
+        $logFile = $tmpDir . '/stderr.log';
+        $restoreLog = $this->sinkErrorLog($logFile);
+        $stale = time() - 3600;
+
+        try {
+            $staleHex = $tmpDir . '/title_index.json.' . str_repeat('a', 16) . '.tmp';
+            $freshHex = $tmpDir . '/title_index.json.' . str_repeat('b', 16) . '.tmp';
+            $foreign = $tmpDir . '/title_index.json.NOTHEX.tmp';
+            $victim = $tmpDir . '/victim.txt';
+            $staleLink = $tmpDir . '/title_index.json.' . str_repeat('c', 16) . '.tmp';
+
+            file_put_contents($staleHex, 'x');
+            touch($staleHex, $stale);
+            file_put_contents($freshHex, 'x');
+            file_put_contents($foreign, 'x');
+            touch($foreign, $stale);
+            file_put_contents($victim, 'x');
+            touch($victim, $stale);
+            symlink($victim, $staleLink);
+            file_put_contents($tmpDir . '/title_index.json', '{}');
+            touch($tmpDir . '/title_index.json', $stale);
+            file_put_contents($tmpDir . '/title_index.download.lock', 'x');
+            touch($tmpDir . '/title_index.download.lock', $stale);
+
+            $indexer = new TitleDumpIndexer($tmpDir, 'https://example.test/anime-titles.dat.gz', static function (): void {
+            });
+
+            $method = new \ReflectionMethod(TitleDumpIndexer::class, 'garbageCollectStaleTempFiles');
+
+            $this->assertSame(2, $method->invoke($indexer), 'exactly the stale canonical temps (file + symlink) must be swept');
+
+            $this->assertFileDoesNotExist($staleHex);
+            $this->assertFileDoesNotExist($staleLink);
+            $this->assertFileExists($freshHex, 'a live temp of a concurrent writer must survive');
+            $this->assertFileExists($foreign, 'a non-hex name is not ours to touch');
+            $this->assertFileExists($victim, 'the sweep must unlink the link, never follow it');
+            $this->assertFileExists($tmpDir . '/title_index.json');
+            $this->assertFileExists($tmpDir . '/title_index.download.lock');
+
+            $logged = (string) file_get_contents($logFile);
+            $this->assertStringContainsString('swept 2 stale temporary index file(s)', $logged);
+            $this->assertStringNotContainsString($tmpDir, $logged, 'the sweep log carries counts, never paths');
+        } finally {
+            $restoreLog();
+            $this->recursiveDelete($tmpDir);
+        }
+    }
+
+    /**
+     * phlix-anidb-043: the sweep fires on downloadAndIndex() entry — boot
+     * seeding, every throttled refresh window and each CLI call reclaim the
+     * orphans even when the download itself goes nowhere.
+     */
+    public function test_download_and_index_sweeps_stale_temp_files_on_entry(): void
+    {
+        $tmpDir = sys_get_temp_dir() . '/title_dump_test_' . uniqid();
+        mkdir($tmpDir, 0755, true);
+
+        $logFile = $tmpDir . '/stderr.log';
+        $restoreLog = $this->sinkErrorLog($logFile);
+        $stale = time() - 3600;
+
+        try {
+            $staleHex = $tmpDir . '/title_index.json.' . str_repeat('d', 16) . '.tmp';
+            $foreign = $tmpDir . '/title_index.json.NOTHEX.tmp';
+            file_put_contents($staleHex, 'x');
+            touch($staleHex, $stale);
+            file_put_contents($foreign, 'x');
+            touch($foreign, $stale);
+
+            $indexer = new TitleDumpIndexer(
+                $tmpDir,
+                'https://example.test/anime-titles.dat.gz',
+                static function (string $url, callable $onResult): void {
+                    $onResult(null);
+                }
+            );
+
+            $this->assertFalse($indexer->downloadAndIndex(), 'the null-body attempt must report failure');
+
+            $this->assertFileDoesNotExist($staleHex, 'entry-point sweep must reclaim the orphan');
+            $this->assertFileExists($foreign);
+            $this->assertFileDoesNotExist($tmpDir . '/title_index.json', 'the null body must still write nothing');
+
+            $logged = (string) file_get_contents($logFile);
+            $this->assertStringContainsString('swept 1 stale temporary index file(s)', $logged);
+        } finally {
+            $restoreLog();
+            $this->recursiveDelete($tmpDir);
+        }
+    }
+
+    /**
+     * phlix-anidb-042: dump titles are untrusted text — control bytes are
+     * stripped at parse time, before anything is indexed or echoed into a
+     * later command. The strip is silent by design (loud refusal counts are
+     * for structural malformations, not per-record sanitization).
+     */
+    public function test_parse_strips_control_bytes_from_titles(): void
+    {
+        $indexer = new TitleDumpIndexer('/tmp/cache', 'https://example.com/anime-titles.dat.gz');
+
+        $result = $indexer->parse("7|main|x-jat|Bad\x1bTitle\x00with\x0dCR and \x7fDEL\n");
+
+        $this->assertNotEmpty($result);
+        $this->assertSame(7, $result[0]['aid']);
+        $this->assertSame('BadTitlewithCR and DEL', $result[0]['titles'][0]);
     }
 }

@@ -1455,4 +1455,194 @@ final class AnidbMetadataProviderMethodsTest extends TestCase
             }
         };
     }
+
+    /**
+     * phlix-anidb-015: a hostile 230 ANIME reply can digit-cast an AID far
+     * past the ceiling. The bounded parser refuses it — and the refusal must
+     * mean the never-advancing value can NEVER be echoed into a later
+     * outbound command (the old raw cast made the attacker's digits ride the
+     * next `ANIME aid=` frame).
+     */
+    public function test_hostile_anime_reply_aid_is_never_echoed_into_outbound_commands(): void
+    {
+        $transport = new class implements UdpClientInterface {
+            /** @var list<string|null> */
+            public array $responses = [
+                '200 SESSIONKEY LOGIN ACCEPTED',
+                "230 ANIME\n999999999999999999999|0|2001|TV",
+            ];
+            /** @var list<string> */
+            public array $commands = [];
+            public function open(): void
+            {
+            }
+            public function send(string $data): ?string
+            {
+                $this->commands[] = $data;
+
+                return array_shift($this->responses);
+            }
+            public function close(): void
+            {
+            }
+            public function lastReplyHost(): ?string
+            {
+                return 'api.anidb.net';
+            }
+            public function lastReplyPort(): ?int
+            {
+                return 9000;
+            }
+        };
+        $waiter = new class implements WaiterInterface {
+            public function wait(float $seconds): void
+            {
+            }
+        };
+        $udpSession = new UdpClient(
+            ['username' => 'testuser', 'api_key' => 'testkey'],
+            $transport,
+            $waiter,
+        );
+
+        $provider = new AnidbMetadataProvider(
+            ['username' => 'testuser', 'api_key' => 'testkey', 'use_title_dump' => false, 'title_dump_url' => 'http://example.com/anime-titles.dat.gz'],
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            $udpSession,
+        );
+
+        $this->assertNull($provider->resolveAidByTitle('Hostile Bait'));
+
+        foreach ($transport->commands as $command) {
+            $this->assertStringNotContainsString('999999999999999999999', $command, 'hostile digits must never leave this host');
+        }
+        $this->assertSame([], array_values(array_filter(
+            $transport->commands,
+            static fn (string $cmd): bool => str_starts_with($cmd, 'ANIME aid=')
+        )), 'the refused AID must never be issued as a follow-up command');
+    }
+
+    /**
+     * phlix-anidb-015: the public fetch entry honours the ceiling too —
+     * an out-of-range AID is refused BEFORE any connection work, so not even
+     * the AUTH frame is ever sent for it.
+     */
+    public function test_fetch_anime_metadata_refuses_aid_beyond_ceiling_with_zero_sends(): void
+    {
+        $transport = new class implements UdpClientInterface {
+            /** @var list<string|null> */
+            public array $responses = ['200 SESSIONKEY LOGIN ACCEPTED'];
+            /** @var list<string> */
+            public array $commands = [];
+            public function open(): void
+            {
+            }
+            public function send(string $data): ?string
+            {
+                $this->commands[] = $data;
+
+                return array_shift($this->responses);
+            }
+            public function close(): void
+            {
+            }
+            public function lastReplyHost(): ?string
+            {
+                return 'api.anidb.net';
+            }
+            public function lastReplyPort(): ?int
+            {
+                return 9000;
+            }
+        };
+        $waiter = new class implements WaiterInterface {
+            public function wait(float $seconds): void
+            {
+            }
+        };
+        $udpSession = new UdpClient(
+            ['username' => 'testuser', 'api_key' => 'testkey'],
+            $transport,
+            $waiter,
+        );
+
+        $provider = new AnidbMetadataProvider(
+            ['username' => 'testuser', 'api_key' => 'testkey', 'use_title_dump' => false, 'title_dump_url' => 'http://example.com/anime-titles.dat.gz'],
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            $udpSession,
+        );
+
+        $this->assertSame([], $provider->fetchAnimeMetadata(10_000_001));
+        $this->assertSame([], $provider->fetchAnimeMetadata(PHP_INT_MAX));
+        $this->assertSame([], $transport->commands, 'refusal must precede every wire frame, AUTH included');
+    }
+
+    /**
+     * phlix-anidb-015: the ceiling is INCLUSIVE — an AID of exactly MAX_AID
+     * is valid traffic and must proceed to the wire.
+     */
+    public function test_fetch_anime_metadata_accepts_aid_exactly_at_ceiling(): void
+    {
+        $transport = new class implements UdpClientInterface {
+            /** @var list<string|null> */
+            public array $responses = ['200 SESSIONKEY LOGIN ACCEPTED', '430 NO SUCH ANIME'];
+            /** @var list<string> */
+            public array $commands = [];
+            public function open(): void
+            {
+            }
+            public function send(string $data): ?string
+            {
+                $this->commands[] = $data;
+
+                return array_shift($this->responses);
+            }
+            public function close(): void
+            {
+            }
+            public function lastReplyHost(): ?string
+            {
+                return 'api.anidb.net';
+            }
+            public function lastReplyPort(): ?int
+            {
+                return 9000;
+            }
+        };
+        $waiter = new class implements WaiterInterface {
+            public function wait(float $seconds): void
+            {
+            }
+        };
+        $udpSession = new UdpClient(
+            ['username' => 'testuser', 'api_key' => 'testkey'],
+            $transport,
+            $waiter,
+        );
+
+        $provider = new AnidbMetadataProvider(
+            ['username' => 'testuser', 'api_key' => 'testkey', 'use_title_dump' => false, 'title_dump_url' => 'http://example.com/anime-titles.dat.gz'],
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            $udpSession,
+        );
+
+        $provider->fetchAnimeMetadata(10_000_000);
+
+        $this->assertNotEmpty($transport->commands, 'the ceiling is inclusive — at-ceiling ids are real traffic');
+    }
 }

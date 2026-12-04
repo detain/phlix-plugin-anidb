@@ -248,8 +248,10 @@ final class TitleDumpManagerSearchTest extends TestCase
         $mint = new \ReflectionMethod($manager, 'canonicalTitleEntry');
         $build = new \ReflectionMethod($manager, 'buildExactIndex');
 
-        // The mint point owns lowering and length.
-        $minted = $mint->invoke(null, ['title' => 'KaRei', 'type' => 'main', 'lang' => 'en']);
+        // The mint point owns lowering and length — and it takes the raw
+        // persisted title, because that is all the compact shape stores
+        // (phlix-anidb-016).
+        $minted = $mint->invoke(null, 'KaRei');
         $this->assertSame('karei', $minted['lower']);
         $this->assertSame(5, $minted['len']);
 
@@ -258,7 +260,7 @@ final class TitleDumpManagerSearchTest extends TestCase
         $map = $build->invoke($manager, [
             ['aid' => 10, 'titles' => [['title' => 'KaRei', 'type' => 'main', 'lang' => 'en', 'lower' => 'minted-one', 'len' => 9]]],
             ['aid' => 20, 'titles' => [['title' => 'anything', 'type' => 'syn', 'lang' => 'ja', 'lower' => 'minted-one', 'len' => 8]]],
-            ['aid' => 30, 'titles' => [$mint->invoke(null, ['title' => 'Solo', 'type' => 'main', 'lang' => 'en'])]],
+            ['aid' => 30, 'titles' => [$mint->invoke(null, 'Solo')]],
         ]);
 
         $this->assertSame(10, $map['minted-one']);

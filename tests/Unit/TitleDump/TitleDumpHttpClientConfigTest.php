@@ -109,12 +109,8 @@ final class TitleDumpHttpClientConfigTest extends TestCase
         TitleDumpIndexer::httpClientConfig('https://anidb.net/api/anime-titles.dat.gz');
     }
 
-    // M-ANIDB-08 retirement note (S-anidb-11): the fossil source-grep pin
-    // 'new Client(self::httpClientConfig($url))' was retired here — once the
-    // strict config reached the client through an injectable factory, grepping
-    // the literal construction line proved nothing. The behavioral equivalent
-    // (the factory receives EXACTLY httpClientConfig($url), strict TLS
-    // included, and the config is what the real client would be built with) is
-    // pinned by
-    // TitleDumpAsyncFetchTest::test_the_factory_receives_the_strict_http_client_config.
+    // The retired source-grep pin ("...ActuallyConsumesTheStrictConfig") lives
+    // on as BEHAVIOR in tests/Unit/TitleDump/TitleDumpAsyncTransportTest.php:
+    // the async-client double records the exact constructor options, asserted
+    // against httpClientConfig() — S-anidb-11.
 }

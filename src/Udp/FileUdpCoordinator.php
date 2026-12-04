@@ -11,6 +11,8 @@ declare(strict_types=1);
 
 namespace Phlix\Anidb\Udp;
 
+use Psr\Log\LoggerInterface;
+
 /**
  * File-lock owner election and shared pacing ledger.
  *
@@ -105,12 +107,52 @@ final class FileUdpCoordinator implements UdpCoordinatorInterface
     private $clock;
 
     /**
+     * PSR-3 seam (phlix-anidb-058): the host's log channel when one is
+     * injected, null until then. Null keeps the historical error_log sink —
+     * zero behavior change for hosts that never wire a logger.
+     */
+    private ?LoggerInterface $logger = null;
+
+    /**
      * @param string               $dir   Existing writable directory for the lock + ledger.
      * @param (callable(): float)|null $clock Wall-clock seam (defaults to microtime(true)).
+     * @param LoggerInterface|null  $logger PSR-3 seam (phlix-anidb-058); null → error_log.
      */
-    public function __construct(private readonly string $dir, ?callable $clock = null)
-    {
+    public function __construct(
+        private readonly string $dir,
+        ?callable $clock = null,
+        ?LoggerInterface $logger = null,
+    ) {
         $this->clock = $clock ?? static fn (): float => microtime(true);
+        $this->logger = $logger;
+    }
+
+    /**
+     * Arm (or disarm with null) the PSR-3 channel after construction — the
+     * provider's onEnable() wires the host logger into the coordinator it
+     * built before any container existed.
+     */
+    public function setLogger(?LoggerInterface $logger): void
+    {
+        $this->logger = $logger;
+    }
+
+    /**
+     * Single degradation sink: PSR-3 warning when a logger is armed (every
+     * message here is a handled degradation notice), error_log otherwise.
+     * Message expressions are byte-ident to the pre-seam calls.
+     */
+    private function logNotice(string $message): void
+    {
+        $logger = $this->logger;
+
+        if ($logger !== null) {
+            $logger->warning($message);
+
+            return;
+        }
+
+        error_log($message);
     }
 
     public function tryBecomeOwner(): bool
@@ -229,7 +271,7 @@ final class FileUdpCoordinator implements UdpCoordinatorInterface
             $this->degraded = true;
             if (!$this->degradedLogged) {
                 $this->degradedLogged = true;
-                error_log('AniDB UDP: owner lock in "' . $this->dir
+                $this->logNotice('AniDB UDP: owner lock in "' . $this->dir
                     . '" is not openable; refusing AniDB sends until the election lock heals (fail-closed, no standalone fan-out).');
             }
             $this->degradedReprobeNotBefore = ($this->clock)() + self::OWNER_LOCK_REPROBE_SEC;
@@ -334,7 +376,7 @@ final class FileUdpCoordinator implements UdpCoordinatorInterface
         }
         $this->ledgerDeclineLogged = true;
 
-        error_log('AniDB UDP: pacing ledger stayed locked after '
+        $this->logNotice('AniDB UDP: pacing ledger stayed locked after '
             . self::LEDGER_LOCK_ATTEMPTS . ' non-blocking attempts; skipped the'
             . ' reservation and paid the full interval. A process is wedged'
             . ' inside the AniDB ledger lock in "' . $this->dir . '".');

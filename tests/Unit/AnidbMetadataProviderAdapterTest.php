@@ -15,6 +15,7 @@ use Phlix\Anidb\AnidbMetadataProviderAdapter;
 use Phlix\Media\Metadata\MetadataProviderInterface;
 use PHPUnit\Framework\TestCase;
 use Psr\Container\ContainerInterface;
+use Psr\Log\LoggerInterface;
 
 /**
  * Tests for the host-interface bridge (Step Q1, Option A).
@@ -22,7 +23,10 @@ use Psr\Container\ContainerInterface;
  * Asserts that:
  *  - the adapter satisfies the host MetadataProviderInterface contract and
  *    advertises the correct source name / provider aliases;
- *  - onEnable() does NOT consult the host container: consumption is owned by
+ *  - onEnable() consults the host container ONLY for the PSR-3 logger seam
+ *    (phlix-anidb-058): exactly one get(LoggerInterface::class) probe, nothing
+ *    stored (M-ANIDB-20 posture). It still does NOT consult it for provider
+ *    registration: consumption is owned by
  *    the server's SourceRegistry (PluginLoader::enable() registers the typed
  *    MetadataSourceInterface implementation). The former speculative
  *    self-registration into the container MetadataManager was removed as
@@ -85,9 +89,10 @@ final class AnidbMetadataProviderAdapterTest extends TestCase
     }
 
     /**
-     * Extinction pin (phlix-anidb-008): enabling the plugin must NOT consult
-     * the host container at all. The old onEnable() path sniffed the container
-     * for a `Phlix\Media\Metadata\MetadataManager`, resolved it and called
+     * Extinction pin (phlix-anidb-008), evolved by phlix-anidb-058: enabling
+     * the plugin must NOT consult the host container for provider/manager
+     * registration. The old onEnable() path sniffed the container for a
+     * `Phlix\Media\Metadata\MetadataManager`, resolved it and called
      * registerProvider() with a self-built adapter — speculative wiring the
      * host never needed once the typed SourceRegistry route landed (that path
      * also had no unregisterProvider() counterpart, so registrations were
@@ -95,9 +100,13 @@ final class AnidbMetadataProviderAdapterTest extends TestCase
      * PluginLoader::enable() registering this plugin's
      * MetadataSourceInterface implementation into the SourceRegistry; the
      * triad pins live in AnidbMetadataProviderTest /
-     * AnidbBootAndOriginConsequenceTest.
+     * AnidbBootAndOriginConsequenceTest. The ONE sanctioned consultation is
+     * the PSR-3 logger-seam probe (get(LoggerInterface::class) exactly once,
+     * never has(), and nothing stored — review M-ANIDB-20 posture kept);
+     * this fake answers the probe with a non-logger, so even adoption must
+     * stop there.
      */
-    public function test_on_enable_never_consults_the_container(): void
+    public function test_on_enable_consults_the_container_only_for_the_logger_seam(): void
     {
         $managerClass = 'Phlix\\Media\\Metadata\\MetadataManager';
 
@@ -134,13 +143,15 @@ final class AnidbMetadataProviderAdapterTest extends TestCase
             );
 
         // use_title_dump=false (makeProvider): onEnable() must be pure wiring
-        // with zero container traffic and zero I/O.
+        // — one sanctioned logger probe and zero I/O.
         $this->makeProvider()->onEnable($container);
 
         $this->assertSame(
-            [],
+            ['get:' . LoggerInterface::class],
             $consulted,
-            'onEnable() must not probe or resolve anything from the host container'
+            'onEnable() may consult the container ONLY for the PSR-3 logger '
+            . 'binding (phlix-anidb-058); the fake answered the probe with a '
+            . 'non-logger, so nothing else may be requested and nothing stored'
         );
     }
 
@@ -194,6 +205,8 @@ final class AnidbMetadataProviderAdapterTest extends TestCase
         $this->assertSame(1, $method->invoke($adapter, '1'));
         $this->assertSame(12345, $method->invoke($adapter, '12345'));
         $this->assertSame(999999, $method->invoke($adapter, '999999'));
+        // phlix-anidb-015: the ceiling is inclusive — at-MAX_AID is real.
+        $this->assertSame(10000000, $method->invoke($adapter, '10000000'));
     }
 
     public function test_parse_aid_rejects_invalid_inputs(): void
@@ -211,6 +224,12 @@ final class AnidbMetadataProviderAdapterTest extends TestCase
         $this->assertNull($method->invoke($adapter, '1.5'));
         $this->assertNull($method->invoke($adapter, '1a'));
         $this->assertNull($method->invoke($adapter, 'a1'));
+        // phlix-anidb-015: length + ceiling arms — a host-supplied external
+        // id beyond MAX_AID is refused, and so is padding that merely hides
+        // a small number behind more digits than the ceiling can spell.
+        $this->assertNull($method->invoke($adapter, '10000001'));
+        $this->assertNull($method->invoke($adapter, '99999999999999999999'));
+        $this->assertNull($method->invoke($adapter, '00000000012345'));
     }
 
     public function test_string_or_returns_value_when_non_empty_string(): void

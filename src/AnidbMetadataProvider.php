@@ -25,8 +25,10 @@ use Phlix\Anidb\Udp\UdpClientInterface;
 use Phlix\Anidb\Udp\UdpCoordinatorInterface;
 use Phlix\Anidb\Udp\WaiterInterface;
 use Phlix\Shared\Metadata\MetadataSourceInterface;
+use Phlix\Shared\Plugin\ConfigurableInterface;
 use Phlix\Shared\Plugin\LifecycleInterface;
 use Psr\Container\ContainerInterface;
+use Psr\Log\LoggerInterface;
 
 /**
  * AniDB metadata provider plugin for Phlix.
@@ -67,7 +69,7 @@ use Psr\Container\ContainerInterface;
  * @package Phlix\Anidb
  * @since 0.1.0
  */
-final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceInterface
+final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceInterface, ConfigurableInterface
 {
     /**
      * Default anime data mask — bytes 1-4 (basic info + names + episodes + ratings).
@@ -80,6 +82,14 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
 
     /** Upper bound on memoised AIDs; the memo is flushed when reached. */
     private const METADATA_MEMO_MAX_ENTRIES = 256;
+
+    /**
+     * Sane ceiling on ANIMEDESC part packets (phlix-anidb-037). Real AniDB
+     * synopses split into a handful of parts at most; a larger count column
+     * is malformed data, and obeying it would spend the (paced!) command
+     * budget on an unbounded fetch — refuse the fetch instead.
+     */
+    private const MAX_DESCRIPTION_PARTS = 25;
 
     /**
      * AniDB image CDN base URL for anime posters (picname is appended).
@@ -228,6 +238,33 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
     private ?UdpCoordinatorInterface $udpCoordinator = null;
 
     /**
+     * S-anidb-35: which collaborators arrived as injected ctor seams. The
+     * settings intake (applySettings) consults these markers to decide whether
+     * it owns the default (production) transport path — an injected transport
+     * or session belongs to its injector (tests, hosts with their own owner)
+     * and is never replaced by a re-delivery.
+     */
+    private ?UdpClientInterface $injectedTransport = null;
+
+    private ?UdpClient $injectedSession = null;
+
+    /**
+     * The explicit $cacheDir constructor argument, kept for applySettings so
+     * the documented resolution order (explicit arg → settings cache_dir →
+     * env → temp) survives across configure() re-delivery unchanged.
+     */
+    private ?string $explicitCacheDir = null;
+
+    /**
+     * phlix-anidb-058: PSR-3 seam. Null until a logger is injected or adopted
+     * from the host container in onEnable(); while null every notice falls back
+     * to the historical error_log sink (zero behavior change for un-armed
+     * hosts). Never a retained container reference — see onEnable()'s M-ANIDB-20
+     * note (review anidb srphp: a stored container is a dead write).
+     */
+    private ?LoggerInterface $logger = null;
+
+    /**
      * Per-instance, per-AID memo of mapped fetchAnimeMetadata() results.
      *
      * Staleness note: a resident worker keeps this object alive for its whole
@@ -266,9 +303,19 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
     private ?AnidbMetadataProviderAdapter $adapter = null;
 
     /**
-     * @param array{username: string, api_key: string, use_title_dump: bool, title_dump_url: string, cache_dir?: string} $settings
-     *     Plugin settings from plugin.json. api_key is the AniDB API password
-     *     (NOT the website login password).
+     * @param array<string,mixed> $settings
+     *     The raw persisted plugin.json map — partial and wrongly-typed
+     *     deliveries are legal at this boundary (intake normalizes every
+     *     declared key to its type: username/api_key strings,
+     *     use_title_dump bool, title_dump_url string, optional cache_dir).
+     *     api_key is the AniDB API password (NOT the website login password).
+     *     Optional since S-anidb-35: the
+     *     shared ConfigurableInterface::configure() is the canonical intake
+     *     path the host loader drives (construct bare, then configure once
+     *     before onEnable); passing settings positionally here stays accepted
+     *     for one release as a compat door (and is what the pre-0.52 host
+     *     loader fallback binds) — retire it only after configure() carries
+     *     every deployment.
      * @param UdpClientInterface|null $udpClient Transport seam. Defaults to a
      *     {@see SocketUdpClient} bound to the AniDB endpoint, preserving the
      *     original inline-socket behavior. Inject a fake in tests to drive
@@ -301,9 +348,13 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
      * @param callable|null $clock Seam for tests: drives the metadata memo TTL
      *     (phlix-anidb-033). Defaults to the wall clock; inject a fake to age
      *     memo entries honestly instead of poking the private memo array.
+     * @param LoggerInterface|null $logger phlix-anidb-058: PSR-3 seam for the
+     *     plugin's degradation notices (adopted by the host loader via the
+     *     LoggerInterface container binding, or injected directly in tests).
+     *     Null keeps the historical error_log sink — zero behavior change.
      */
     public function __construct(
-        array $settings,
+        array $settings = [],
         ?UdpClientInterface $udpClient = null,
         ?WaiterInterface $waiter = null,
         ?AnimeResponseParser $animeParser = null,
@@ -313,7 +364,66 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
         ?UdpClient $udpSession = null,
         ?string $cacheDir = null,
         ?callable $clock = null,
+        ?LoggerInterface $logger = null,
     ) {
+        $this->logger = $logger;
+        $this->injectedTransport = $udpClient;
+        $this->injectedSession = $udpSession;
+        $this->explicitCacheDir = $cacheDir;
+        $this->clock = $clock ?? static fn (): float => (float) time();
+        $this->waiter = $waiter ?? new CooperativeWaiter();
+        $this->udpClient = $udpClient ?? new SocketUdpClient(
+            UdpClient::API_HOST,
+            UdpClient::API_PORT,
+            9001,
+            $this->waiter,
+        );
+        $this->animeParser = $animeParser ?? new AnimeResponseParser();
+        $this->filenameExtractor = $filenameExtractor ?? new FilenameTitleExtractor();
+        $this->episodeExtractor = $episodeExtractor ?? new EpisodeExtractor();
+        $this->titleDumpManager = $titleDumpManager;
+        // Everything settings-driven arrives through the one intake seam;
+        // configure() re-runs it with the host's persisted map.
+        $this->applySettings($settings);
+    }
+
+    /**
+     * S-anidb-35: the canonical settings intake from the shared plugin contract.
+     *
+     * The host loader calls this exactly once, between construction and
+     * onEnable(), with the persisted plugin.json settings map
+     * (PluginLoader::applyPersistedSettings). Taking it here instead of only
+     * through the legacy positional ctor argument lets the provider autowire
+     * (no-arg construction) and runs the fossil normalization and the
+     * default-path transport build against the DELIVERED map. Re-delivery of
+     * the same values is idempotent: normalization is pure and the migration
+     * notice is one-shot per fossil value (phlix-anidb-046 marker).
+     *
+     * A later re-delivery on a resident worker (live admin re-save) replaces
+     * the default-path session under the new settings: the retired session is
+     * closed and the next lookup reconnects lazily — the same posture as an
+     * onDisable/onEnable cycle, so a revoked credential never serves commands.
+     * Injected transports and sessions (test seams, hosts with their own
+     * owner) are never replaced by a re-delivery — their injector keeps
+     * ownership; a retired default-path session does still close the
+     * transport it runs on, and only an injected SESSION object is immune.
+     *
+     * @param array<string, mixed> $settings Raw host-delivered settings map.
+     */
+    public function configure(array $settings): void
+    {
+        $this->applySettings($settings);
+    }
+
+    /**
+     * Normalize a raw host-delivered settings map and (re)build the default
+     * pacing coordinator + UDP session against it, honouring the injected-seam
+     * markers recorded by the constructor.
+     *
+     * @param array<string, mixed> $settings Raw host-delivered settings map.
+     */
+    private function applySettings(array $settings): void
+    {
         // One-shot fix-up of a stored `title_dump_url` (SM-0.3). This is the
         // single choke point through which the host delivers persisted
         // settings, and it MUST run here rather than relying on the manifest
@@ -345,14 +455,19 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
         // silent (the fresh-install shape — requireCredentials() remains the
         // AUTH-time safety net, and construction must not hard-fail without
         // them); a PRESENT wrong type is reported once, loudly, value-free
-        // (api_key is secret material), and falls back to its default.
-        $this->settings = $settings;
-        $this->settings['username'] = self::normalizeCredential($settings, 'username');
-        $this->settings['api_key'] = self::normalizeCredential($settings, 'api_key');
-        $this->settings['use_title_dump'] = self::normalizeFlag($settings, 'use_title_dump', true);
-        $this->settings['title_dump_url'] = $effectiveDumpUrl;
-        $this->cacheDir = $this->resolveCacheDir($settings, $cacheDir);
-        $this->clock = $clock ?? static fn (): float => (float) time();
+        // (api_key is secret material), and falls back to its default. The raw
+        // host map enters as array<string,mixed>; the @var below is the parse-
+        // don't-validate boundary — every subscripted key is assigned its
+        // declared type right after, so the normalized map genuinely carries
+        // the shape the property promises.
+        /** @var array{username: string, api_key: string, use_title_dump: bool, title_dump_url: string, cache_dir?: string} $normalized */
+        $normalized = $settings;
+        $normalized['username'] = self::normalizeCredential($settings, 'username', $this->logger);
+        $normalized['api_key'] = self::normalizeCredential($settings, 'api_key', $this->logger);
+        $normalized['use_title_dump'] = self::normalizeFlag($settings, 'use_title_dump', true, $this->logger);
+        $normalized['title_dump_url'] = $effectiveDumpUrl;
+        $this->settings = $normalized;
+        $this->cacheDir = $this->resolveCacheDir($settings, $this->explicitCacheDir);
         // phlix-anidb-046: emit the migration notice ONE-SHOT per fossil value.
         // The claim marker lives in the cache dir (the plugin's only
         // sanctioned writable state), so worker restarts and repeat
@@ -367,35 +482,33 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
                 $effectiveDumpUrl,
             );
         }
-        $this->waiter = $waiter ?? new CooperativeWaiter();
-        $this->udpClient = $udpClient ?? new SocketUdpClient(
-            UdpClient::API_HOST,
-            UdpClient::API_PORT,
-            9001,
-            $this->waiter,
-        );
-        $this->animeParser = $animeParser ?? new AnimeResponseParser();
-        $this->filenameExtractor = $filenameExtractor ?? new FilenameTitleExtractor();
-        $this->episodeExtractor = $episodeExtractor ?? new EpisodeExtractor();
-        $this->titleDumpManager = $titleDumpManager;
         // ANI-S23: with the default (production) transport, exactly one
         // process host-wide owns the AniDB socket and all packets are paced
         // against a shared ledger. Injected transports/sessions (tests, hosts
         // with their own owner) stay standalone. The credential-test ladder
         // shares this same ledger through a pacing-only adapter — see
         // testCredentials() and LadderPacingCoordinator.
-        $coordinator = $udpSession === null && $udpClient === null
-            ? new FileUdpCoordinator($this->cacheDir)
+        $coordinator = $this->injectedSession === null && $this->injectedTransport === null
+            ? new FileUdpCoordinator($this->cacheDir, null, $this->logger)
             : null;
+        $previousSession = isset($this->udpSession) ? $this->udpSession : null;
         $this->udpCoordinator = $coordinator;
-        $this->udpSession = $udpSession ?? new UdpClient(
+        $this->udpSession = $this->injectedSession ?? new UdpClient(
             $this->settings,
             $this->udpClient,
             $this->waiter,
             null,
             null,
             $coordinator,
+            logger: $this->logger,
         );
+        if ($this->connected && $previousSession !== null && $previousSession !== $this->udpSession) {
+            // A live re-delivery replaced the default-path session while the
+            // old one was connected: retire it and let the next lookup
+            // reconnect lazily under the newly delivered settings.
+            $previousSession->close();
+            $this->connected = false;
+        }
     }
 
     /**
@@ -403,14 +516,16 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
      * explicitly-null values are the fresh-install shape and pass through
      * silently as '' — UdpClient::requireCredentials() still refuses to AUTH
      * with them, descriptively, at use time. A PRESENT but wrongly-typed
-     * value is a misconfiguration: named once via error_log (type only —
-     * api_key is secret material and never reaches the log) and collapsed to
+     * value is a misconfiguration: reported once via the PSR-3 seam (the
+     * error_log sink until a host logger is armed — type only, api_key is
+     * secret material and never reaches the log) and collapsed to
      * '', so no hot path can warn again on it.
      *
      * @param array<string, mixed> $settings Raw host-delivered map.
      * @param string               $key      Declared credential key.
+     * @param LoggerInterface|null $logger   phlix-anidb-058 seam; null = error_log.
      */
-    private static function normalizeCredential(array $settings, string $key): string
+    private static function normalizeCredential(array $settings, string $key, ?LoggerInterface $logger = null): string
     {
         $value = $settings[$key] ?? null;
 
@@ -422,11 +537,11 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
             return $value;
         }
 
-        error_log(sprintf(
+        self::staticNotice(sprintf(
             'AnidbMetadataProvider: the %s setting must be a string; got %s — treated as unset.',
             $key,
             gettype($value),
-        ));
+        ), $logger);
 
         return '';
     }
@@ -443,8 +558,9 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
      * @param array<string, mixed> $settings Raw host-delivered map.
      * @param string               $key      Declared boolean key.
      * @param bool                 $default  plugin.json declared default.
+     * @param LoggerInterface|null $logger   phlix-anidb-058 seam; null = error_log.
      */
-    private static function normalizeFlag(array $settings, string $key, bool $default): bool
+    private static function normalizeFlag(array $settings, string $key, bool $default, ?LoggerInterface $logger = null): bool
     {
         $value = $settings[$key] ?? null;
 
@@ -459,16 +575,40 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
         $coerced = filter_var($value, FILTER_VALIDATE_BOOLEAN, FILTER_NULL_ON_FAILURE);
 
         if ($coerced === null) {
-            error_log(sprintf(
+            self::staticNotice(sprintf(
                 'AnidbMetadataProvider: the %s setting must be a boolean; got %s — falling back to the declared default.',
                 $key,
                 gettype($value),
-            ));
+            ), $logger);
 
             return $default;
         }
 
         return $coerced;
+    }
+
+    /**
+     * phlix-anidb-058: the single PSR-3 sink shared by every notice in this
+     * class (instance and static arms). A warning carries the message when a
+     * logger is armed — every site is a handled degradation notice — and the
+     * historical error_log sink stays for un-armed hosts (zero behavior
+     * change by construction). Message expressions stay byte-ident.
+     */
+    private static function staticNotice(string $message, ?LoggerInterface $logger): void
+    {
+        if ($logger !== null) {
+            $logger->warning($message);
+
+            return;
+        }
+
+        error_log($message);
+    }
+
+    /** Instance view of {@see self::staticNotice()}. */
+    private function logNotice(string $message): void
+    {
+        self::staticNotice($message, $this->logger);
     }
 
     /**
@@ -486,23 +626,43 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
      * host-wide and shares the pacing ledger; non-owners never open a socket
      * and fall back to the title dump. See docs/UDP_SINGLE_OWNER_DESIGN.md.
      *
-     * The wire step: construct the title-dump manager seam (no download).
-     * Host-side registration of this plugin's typed source is done by the
-     * server's PluginLoader::enable() via the {@see MetadataSourceInterface}
-     * triad below — the plugin itself never touches the container.
+     * The wire step: adopt the host's PSR-3 logger (the seam ONLY — the
+     * container is never stored) and construct the title-dump manager seam
+     * (no download). Host-side registration of this plugin's typed source is
+     * done by the server's PluginLoader::enable() via the
+     * {@see MetadataSourceInterface} triad below — the plugin still never
+     * retains a container reference.
      *
-     * @param ContainerInterface $container Host PSR-11 container (unused by
-     *     this hook; kept for the LifecycleInterface contract).
+     * @param ContainerInterface $container Host PSR-11 container, consulted
+     *     ONLY for the LoggerInterface seam (phlix-anidb-058); never stored.
      *
      * @return void
      */
     public function onEnable(ContainerInterface $container): void
     {
-        // The container is deliberately NOT consulted or stored: the host
-        // registers this source through the typed MetadataSourceInterface
-        // contract in PluginLoader::enable(), and nothing in this class reads
-        // a retained container (phpstan's property.onlyWritten would report a
-        // dead write — review M-ANIDB-20).
+        // phlix-anidb-058: the container is consulted for the logger seam
+        // ONLY and is never stored (review M-ANIDB-20 stays: a retained
+        // container is a dead write). Host registration of this source runs
+        // through the typed MetadataSourceInterface contract regardless.
+        // A miss is silent by design: null keeps the error_log sink, so a
+        // container without a LoggerInterface binding behaves exactly like
+        // every pre-seam host.
+        if ($this->logger === null) {
+            try {
+                $adopted = $container->get(LoggerInterface::class);
+            } catch (\Throwable) {
+                $adopted = null;
+            }
+
+            if ($adopted instanceof LoggerInterface) {
+                $this->logger = $adopted;
+                $this->udpSession->setLogger($adopted);
+
+                if ($this->udpCoordinator instanceof FileUdpCoordinator) {
+                    $this->udpCoordinator->setLogger($adopted);
+                }
+            }
+        }
 
         // Construct the title-dump manager seam WITHOUT touching the network or
         // disk. The download + index load are deferred to ensureConnected().
@@ -512,6 +672,12 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
                 $this->settings['title_dump_url'],
             );
         }
+
+        // Arm the manager — freshly built or injected before any logger
+        // existed — with the seam resolved above.
+        if ($this->logger !== null) {
+            $this->titleDumpManager?->setLogger($this->logger);
+        }
     }
 
     /**
@@ -519,13 +685,11 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
      *
      * Opens the UDP transport (AUTH itself stays deferred inside
      * {@see UdpClient::sendCommand()}) and triggers the title-dump download +
-     * offline index load. The download runs on the async Workerman HTTP client
-     * scheduled off the caller's tick; its wait is cooperative through the
-     * WaiterInterface seam — suspending the fiber so the event loop proceeds
-     * while a loop is pumping, degrading to bounded micro-sleeps otherwise,
-     * always under the measured 60 s budget ({@see
-     * \Phlix\Anidb\TitleDump\TitleDumpIndexer::HTTP_TIMEOUT_SECONDS},
-     * phlix-anidb-002/032). The offline
+     * offline index load. The download is a real off-loop async fetch — fired
+     * on the pumping Workerman loop and returned from, with the response or
+     * its deadline settling the attempt inside the loop
+     * ({@see \Workerman\Http\Client}; since S-anidb-11 there is no busy-wait
+     * at all). The offline
      * title dump is the PRIMARY matching path; the rate-limited UDP API is the
      * fallback, guarded by the 4s flood-protection interval.
      *
@@ -565,7 +729,7 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
             $this->udpSession->open();
             $this->connected = true;
         } catch (\RuntimeException $failure) {
-            error_log(sprintf(
+            $this->logNotice(sprintf(
                 'AnidbMetadataProvider: UDP open() failed (%s); provider degrades to title-dump matching for this pass',
                 $failure->getMessage(),
             ));
@@ -821,7 +985,10 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
      */
     public function fetchAnimeMetadata(int $aid): array
     {
-        if ($aid <= 0) {
+        // phlix-anidb-015: the public entry honours the same AID ceiling as
+        // every echo leg — an out-of-range id is refused here and never
+        // becomes an `ANIME aid=` command.
+        if ($aid <= 0 || $aid > AnimeResponseParser::MAX_AID) {
             return [];
         }
 
@@ -1100,10 +1267,10 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
         ?UdpCoordinatorInterface $coordinator = null,
     ): array {
         $username = array_key_exists('username', $submitted)
-            ? self::normalizeCredential($submitted, 'username')
+            ? self::normalizeCredential($submitted, 'username', $this->logger)
             : '';
         $apiKey = array_key_exists('api_key', $submitted)
-            ? self::normalizeCredential($submitted, 'api_key')
+            ? self::normalizeCredential($submitted, 'api_key', $this->logger)
             : '';
         $username = $username !== '' ? $username : $this->settings['username'];
         $apiKey = $apiKey !== '' ? $apiKey : $this->settings['api_key'];
@@ -1175,6 +1342,7 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
                     ? new LadderPacingCoordinator($effectiveCoordinator)
                     : null,
                 $clock,
+                logger: $this->logger,
             );
             $this->credentialTestSession = $session;
             $this->credentialTestSessionCreds = $pair;
@@ -1200,7 +1368,7 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
             // Anything outside the UDP stack's documented throw set: the
             // socket state is unknowable, so the ladder is torn down (the
             // next press rebuilds) and only the log line carries detail.
-            error_log(sprintf(
+            $this->logNotice(sprintf(
                 'AnidbMetadataProvider::testCredentials: unexpected failure: %s',
                 $unexpected->getMessage(),
             ));
@@ -1220,7 +1388,7 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
             // The credentials ARE proven by the accepted AUTH; a failed
             // LOGOUT only means the session ages out idle (35 min).
             $closing = '; the closing LOGOUT did not complete (the session ages out after idle)';
-            error_log(sprintf(
+            $this->logNotice(sprintf(
                 'AnidbMetadataProvider::testCredentials: closing LOGOUT failed: %s',
                 $logoutFailure->getMessage(),
             ));
@@ -1249,7 +1417,7 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
         try {
             $this->credentialTestSession->close();
         } catch (\Throwable $failure) {
-            error_log(sprintf(
+            $this->logNotice(sprintf(
                 'AnidbMetadataProvider::closeCredentialTestSession: ladder close failed: %s',
                 $failure->getMessage(),
             ));
@@ -1282,7 +1450,7 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
      */
     private function logUdpBoundaryFailure(\RuntimeException $failure, string $entryPoint): void
     {
-        error_log(sprintf(
+        $this->logNotice(sprintf(
             'AnidbMetadataProvider::%s degraded to its empty result after a UDP stack failure: %s',
             $entryPoint,
             $failure->getMessage(),
@@ -1343,7 +1511,11 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
 
         // Parse 230 ANIME response: first field is AID
         if (preg_match('/^230\s+ANIME\s*\n(\d+)\|/', $response, $matches)) {
-            return (int)$matches[1];
+            // phlix-anidb-015: the reply column is hostile data. It obeys the
+            // shared M-ANIDB-16 boundary law (digit + length + ceiling) before
+            // becoming the aid echoed into the next `ANIME aid=` — a spoofed
+            // 230 frame can never overflow or inject that command leg.
+            return AnimeResponseParser::aidFromDigitColumn($matches[1]);
         }
 
         return null;
@@ -1380,9 +1552,11 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
             return null;
         }
 
-        // Fetch description separately (may be truncated to 1400 bytes).
-        // A timeout/failed read is retried exactly once; a definite server
-        // answer (233 or error code) is never retried (M-ANIDB-26).
+        // Fetch description separately. A timeout/failed read is retried
+        // exactly once; a definite server answer (233 or error code) is never
+        // retried (M-ANIDB-26). phlix-anidb-037: multi-part synopses are
+        // paginated to completion here (see describeAnime()), so the fetched
+        // text is the WHOLE synopsis, not the first 1400-byte part.
         $describe = $this->describeAnime($aid);
         if ($describe['failed']) {
             $describe = $this->describeAnime($aid);
@@ -1399,8 +1573,19 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
      * One ANIMEDESC round trip, classifying the outcome.
      *
      * `failed` distinguishes "we could not ask" (timeout, invalid-origin drop,
-     * malformed 233 payload) from "the server answered" (233 with empty text,
-     * or a non-233 response such as '503 ANIMEDESC FAILED').
+     * malformed 233 payload, incomplete part assembly) from "the server
+     * answered" (233 with empty text, or a non-233 response such as
+     * '503 ANIMEDESC FAILED').
+     *
+     * phlix-anidb-037: the payload is `<part>|<parts>|<text>` and AniDB
+     * splits long synopses across `parts` packets. Part 0 is the entry
+     * point; when it promises more, every remaining part is requested in
+     * index order through the paced sendCommand seam (one UDP round trip
+     * each, ≥4 s apart). Assembly is strict on BOTH legs: a missing,
+     * non-233, malformed, or index-mismatched frame — entry or
+     * continuation — fails the WHOLE fetch — a mis-spliced or silently
+     * truncated synopsis must never masquerade as a complete one (the
+     * M-ANIDB-26 discipline, extended to pagination).
      *
      * @param int $aid AniDB anime ID.
      *
@@ -1415,25 +1600,89 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
             return ['text' => null, 'failed' => true];
         }
 
-        if (!str_starts_with(trim($response), '233')) {
+        if (!str_starts_with(ltrim($response), '233')) {
             // The server answered this anime has no retrievable description
             // part — a definite answer, nothing to retry.
             return ['text' => null, 'failed' => false];
         }
 
-        // Response format: "233 ANIMEDESC\n0|1|<description>"
-        $lines = explode("\n", trim($response), 2);
+        // Response format: "233 ANIMEDESC\n<part>|<parts>|<description>".
+        // Split raw (only the leading edge is trimmed) — a trailing space in
+        // one part's text is PROSE, and must survive into the splice.
+        $lines = explode("\n", $response, 2);
         if (count($lines) < 2) {
             return ['text' => null, 'failed' => true]; // 233 without payload
         }
 
-        $parts = explode('|', $lines[1], 3);
-        if (count($parts) < 3) {
-            return ['text' => null, 'failed' => true]; // malformed payload
+        $columns = explode('|', $lines[1], 3);
+        if (count($columns) < 3 || $columns[0] !== '0') {
+            // Malformed, or an entry frame that is not part 0 — the SAME law
+            // as the continuations below: a stale/delayed part-k frame from a
+            // previous attempt can satisfy the transport's same-verb drain,
+            // and taken as the entry it would seed the text with the wrong
+            // slice. An index-mismatched frame fails the whole fetch.
+            return ['text' => null, 'failed' => true];
         }
 
-        // Empty text after a well-formed 233 = honest "no description".
-        return ['text' => $parts[2] !== '' ? $parts[2] : null, 'failed' => false];
+        $partCount = self::descriptionPartCount($columns[1]);
+        if ($partCount === null) {
+            // Non-digit or absurd parts column: refused, never obeyed — an
+            // unbounded count is a flood vector on a paced transport.
+            return ['text' => null, 'failed' => true];
+        }
+
+        $text = $columns[2];
+
+        for ($part = 1; $part < $partCount; $part++) {
+            $continuation = $this->sendCommand('ANIMEDESC aid=' . $aid . '&part=' . $part);
+
+            if ($continuation === null || !str_starts_with(ltrim($continuation), '233')) {
+                return ['text' => null, 'failed' => true];
+            }
+
+            $contLines = explode("\n", $continuation, 2);
+            if (count($contLines) < 2) {
+                return ['text' => null, 'failed' => true];
+            }
+
+            $contColumns = explode('|', $contLines[1], 3);
+            if (count($contColumns) < 3 || $contColumns[0] !== (string) $part) {
+                // Malformed, or answering a different part than requested —
+                // an interleaved/stale frame can never mis-splice the text.
+                return ['text' => null, 'failed' => true];
+            }
+
+            $text .= $contColumns[2];
+        }
+
+        // phlix-anidb-042: the payload is untrusted text — control bytes are
+        // stripped at this boundary too, same law as the ANIME field parser.
+        $text = AnimeResponseParser::sanitizeTextField($text);
+
+        // Empty text after a well-formed answer = honest "no description".
+        return ['text' => $text !== '' ? $text : null, 'failed' => false];
+    }
+
+    /**
+     * Read a 233 payload's parts column (phlix-anidb-037).
+     *
+     * @param string $column Raw digit column promising N packets.
+     *
+     * @return int|null 1..MAX_DESCRIPTION_PARTS, or null when malformed —
+     *                  callers treat null as a failed fetch, never obey it.
+     */
+    private static function descriptionPartCount(string $column): ?int
+    {
+        if (!ctype_digit($column)) {
+            return null;
+        }
+
+        $count = (int) $column;
+        if ($count < 1 || $count > self::MAX_DESCRIPTION_PARTS) {
+            return null;
+        }
+
+        return $count;
     }
 
     /**

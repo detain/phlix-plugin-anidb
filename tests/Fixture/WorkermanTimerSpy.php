@@ -14,9 +14,11 @@ namespace Workerman;
 /**
  * Stand-in for the real {@see \Workerman\Timer} so the deferral in
  * {@see \Phlix\Anidb\TitleDump\TitleDumpIndexer::downloadAndIndex()} can be
- * observed without a Workerman runtime (this plugin does not, and must not,
- * declare workerman/workerman as a dependency — it couples to the host's copy
- * via `class_exists()`).
+ * observed without a Workerman runtime. Production coupling stays
+ * `class_exists()`-guarded and the RUNTIME remains dependency-free; since
+ * S-anidb-11 the workerman packages appear in require-dev ONLY so CI resolves
+ * the real classes for coverage, while tests keep exercising the async path
+ * against these loaded-first doubles.
  *
  * ⚠ This file declares the REAL FQCNs `Workerman\Timer` and
  * `Workerman\Worker`, so it is deliberately

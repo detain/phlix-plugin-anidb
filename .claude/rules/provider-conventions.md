@@ -1,0 +1,17 @@
+---
+paths:
+  - src/**
+---
+
+# Provider Conventions
+
+- `AnidbMetadataProvider` is `final` and implements `LifecycleInterface` + `MetadataSourceInterface` + `ConfigurableInterface` from `detain/phlix-shared` ^0.52; keep `subscribedEvents()` returning `[]` — the host reaches this source through the loader's typed registration (`plugin.json` `entry` + `type: metadata-provider`), never through container registration from `onEnable()`, which registers NOTHING.
+- The constructor takes the settings array plus nullable seams: `?UdpClientInterface`, `?WaiterInterface` (defaults to `CooperativeWaiter`), `?AnimeResponseParser`, `?FilenameTitleExtractor`, `?EpisodeExtractor`, `?TitleDumpManager`, `?UdpClient` (session), `?string $cacheDir`, `?callable $clock`, `?LoggerInterface` — keep the setting keys matching `plugin.json` (`username`, `api_key`, `use_title_dump`, `title_dump_url`, `cache_dir`).
+- `ConfigurableInterface::configure()` is the canonical settings intake: the host loader calls it exactly once between construction and `onEnable()` with the persisted settings map, so the provider autowires (no-arg construction) and the fossil URL normalization and default-path transport build run against the DELIVERED map. Re-delivery of the same values is idempotent; a live re-delivery replaces the DEFAULT-PATH session (the retired one is closed, next lookup reconnects lazily) while injected transports/sessions are never replaced — their injector keeps ownership.
+- `onEnable()` is wiring ONLY: no network, disk, socket or download I/O (it runs in every resident worker at boot). It adopts a `LoggerInterface` from the container when no logger was injected (silent when the container has none — the null seam keeps the historical `error_log` sink) and arms it on the default-path session and `FileUdpCoordinator` (phlix-anidb-058). It constructs the `TitleDumpManager` without touching I/O. Defer all connection work to `ensureConnected()` on the first lookup.
+- `lookup()` must return `[]` when nothing matches, or the fixed shape — 21 keys: `title`, `original_name`, `overview`, `year`, `genres`, `rating`, `vote_count`, `poster_url`, `fanart_url`, `episodes`, `type`, `anidb_id`, `titles`, `status`, `runtime_ticks`, `studio`, `studios`, `source`, `is_movie`, `synonyms`, `description_fetch_failed` — plus `episode_number?: int`, the ONE optional key: present only when the filename yielded an episode number, ABSENT (never null) otherwise; consumers use `?? null`. `description_fetch_failed` (bool) is a permanent member of the fixed shape. `mapToMetadataReturn()` returns exactly the 21 fixed keys.
+- Host-facing boundary (phlix-anidb-021): no `RuntimeException` from the UDP stack may cross the public surface — socket/auth/transport failures are caught at the entry points and collapse to the empty shape (`[]`, or `null` on the AID bridge) with a single log line; never let them bubble into the host resolver loop.
+- Every PHP file starts with the `@copyright`/`@license` docblock then `declare(strict_types=1);` — `php scripts/add-copyright-headers.php src` is idempotent.
+- AniDB ratings arrive as int (e.g. `853`) → divide by 100; `year` is the first 4 chars of a `1999-2000` range.
+- Respect UDP flood protection: ≥4s between packets, single reused local port, PING ~30 min (see `src/Udp/UdpClient.php` and `PLAN.md`).
+- Keep `vendor/bin/phpstan analyse --no-progress` clean at level 9; new exclusions belong in `phpstan.neon`.

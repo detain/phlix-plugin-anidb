@@ -10,6 +10,8 @@ declare(strict_types=1);
 
 namespace Phlix\Anidb\Udp;
 
+use Psr\Log\LoggerInterface;
+
 /**
  * AniDB UDP session and command client.
  *
@@ -236,6 +238,13 @@ final class UdpClient
     private ?UdpCoordinatorInterface $coordinator;
 
     /**
+     * PSR-3 seam (phlix-anidb-058): host log channel when injected, null
+     * until then. Null keeps the historical error_log sink — zero behavior
+     * change for hosts that never wire a logger.
+     */
+    private ?LoggerInterface $logger = null;
+
+    /**
      * Whether the transport has been opened under the current ownership.
      */
     private bool $transportOpen = false;
@@ -354,6 +363,11 @@ final class UdpClient
      *                                                             waited in full — slot re-checked
      *                                                             and stamped only after the
      *                                                             reserved slot arrives.
+     * @param LoggerInterface|null        $logger PSR-3 seam (phlix-anidb-058):
+     *                                                             degradation notices route to the
+     *                                                             host log channel when armed;
+     *                                                             null keeps the historical
+     *                                                             error_log sink.
      */
     public function __construct(
         array $settings,
@@ -363,8 +377,10 @@ final class UdpClient
         ?callable $originHostsResolver = null,
         ?UdpCoordinatorInterface $coordinator = null,
         ?callable $clock = null,
+        ?LoggerInterface $logger = null,
     ) {
         $this->coordinator = $coordinator;
+        $this->logger = $logger;
         $this->settings = $settings;
         $this->transport = $transport ?? new SocketUdpClient(
             self::API_HOST,
@@ -678,8 +694,38 @@ final class UdpClient
         // at full AUTH_FAILURE_BODY_MAX length. Route through the same scrubber
         // the AUTH-failure arms use: keys redacted, whitespace collapsed,
         // body bounded.
-        error_log('AniDB: server refused ENCRYPT (' . self::scrubAuthFailureBody($response)
+        $this->logNotice('AniDB: server refused ENCRYPT (' . self::scrubAuthFailureBody($response)
             . '); continuing on the cleartext AUTH fallback');
+    }
+
+    /**
+     * Arm (or disarm with null) the PSR-3 channel after construction — the
+     * provider's onEnable() wires the host logger into the session it built
+     * before any container existed.
+     */
+    public function setLogger(?LoggerInterface $logger): void
+    {
+        $this->logger = $logger;
+    }
+
+    /**
+     * Single degradation sink (phlix-anidb-058): PSR-3 warning when armed
+     * (every message here is a handled degradation notice), error_log
+     * otherwise. Message expressions stay byte-ident to the pre-seam calls,
+     * so the scrub-auth law (no secret material past scrubAuthFailureBody)
+     * is untouched.
+     */
+    private function logNotice(string $message): void
+    {
+        $logger = $this->logger;
+
+        if ($logger !== null) {
+            $logger->warning($message);
+
+            return;
+        }
+
+        error_log($message);
     }
 
     /**
@@ -929,7 +975,7 @@ final class UdpClient
 
         $this->authRetryNotBefore = $now + $window;
 
-        error_log(sprintf(
+        $this->logNotice(sprintf(
             'AniDB: %s — sends suspended for %.0f s (do not retry within cooldown).',
             $reason,
             $window
@@ -1093,7 +1139,7 @@ final class UdpClient
         }
         $this->lastOriginRejectLogAt = $now;
 
-        error_log(sprintf(
+        $this->logNotice(sprintf(
             'AniDB UDP: reply rejected — origin %s:%s is not in the %s allowlist '
             . '(the resolved set refreshes within %d s). Throttled to once per %d s.',
             $replyHost === null ? '(unknown)' : substr($replyHost, 0, 64),

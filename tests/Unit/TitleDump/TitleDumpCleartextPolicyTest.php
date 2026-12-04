@@ -64,13 +64,10 @@ final class TitleDumpCleartextPolicyTest extends TestCase
         );
     }
 
-    // M-ANIDB-10 retirement note (S-anidb-11): the fossil source-grep pin
-    // '$client->request($url, self::dumpRequestOptions() + [' was retired here —
-    // grepping the file could neither catch the option set being bypassed at
-    // runtime nor survive the busy-poll's replacement. The behavioral
-    // equivalent (the real request call receives EXACTLY dumpRequestOptions()
-    // merged with the settle callbacks) is pinned by
-    // TitleDumpAsyncFetchTest::test_the_async_client_receives_the_pinned_dump_request_options.
+    // The retired source-grep pin ("...ActuallyUsesTheOptionSet") lives on as
+    // BEHAVIOR in tests/Unit/TitleDump/TitleDumpAsyncTransportTest.php: the
+    // request recorded by the async-client double must carry the merged
+    // dumpRequestOptions() — S-anidb-11.
 
     /**
      * Run one download attempt through the private seam and report whether the

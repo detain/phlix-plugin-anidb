@@ -316,7 +316,8 @@ final class AnidbBootAndOriginConsequenceTest extends TestCase
     }
 
     // -------------------------------------------------------------------------
-    // HTTP TRANSPORT — cooperative-wait Workerman\Http\Client, no blocking dl
+    // HTTP TRANSPORT — real off-loop async Workerman\Http\Client, no blocking
+    // dl, no busy-poll (S-anidb-11)
     // -------------------------------------------------------------------------
 
     public function test_title_dump_indexer_uses_cooperative_wait_client_not_blocking(): void
@@ -332,8 +333,11 @@ final class AnidbBootAndOriginConsequenceTest extends TestCase
         // No blocking file_get_contents HTTP fallback — that was the 60s boot hang.
         $this->assertStringNotContainsString('file_get_contents(', $src);
 
-        // Cooperative-wait poll loop that yields to the event loop.
-        $this->assertStringContainsString('usleep(1000)', $src);
+        // No busy-poll either (S-anidb-11): the fetch is armed and abandoned;
+        // the deadline runs on the loop, not in a usleep spin. The retired
+        // pin asserted `usleep(1000)` was PRESENT — that was the shape of the
+        // worker-parking bug, now inverted to its absence.
+        $this->assertStringNotContainsString('usleep(', $src);
     }
 
     // -------------------------------------------------------------------------
@@ -513,9 +517,11 @@ final class RecordingWaiter implements WaiterInterface
 }
 
 /**
- * Minimal PSR-11 container that exposes nothing — onEnable() never consults
- * it (the old registerWithMetadataManager() sniffing path was removed as
- * finding phlix-anidb-008), so the boot tests run without I/O.
+ * Minimal PSR-11 container that exposes nothing — every get() is a
+ * NotFoundException, so onEnable()'s single sanctioned logger-seam probe
+ * (phlix-anidb-058) must miss and degrade silently; the old
+ * registerWithMetadataManager() sniffing path was removed as finding
+ * phlix-anidb-008, so the boot tests run without I/O.
  *
  * @internal Test fixture only.
  */

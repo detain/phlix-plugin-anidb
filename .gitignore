@@ -7,8 +7,11 @@
 
 # Caliber local state
 .caliber/
-# Ignore all Claude CLI personal files and state
-.claude/
+# Ignore all Claude CLI personal files and state. Use `.claude/*` (not the
+# wholesale `.claude/` exclude) so git still descends and the negations below
+# can re-include shared surfaces — with the parent excluded the `!` group is
+# dead for FUTURE files, which silently dropped a rewritten rule file once.
+.claude/*
 !.claude/settings.json
 !.claude/rules/
 !.claude/skills/

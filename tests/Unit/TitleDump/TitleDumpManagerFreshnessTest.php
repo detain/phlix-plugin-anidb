@@ -183,6 +183,81 @@ final class TitleDumpManagerFreshnessTest extends TestCase
     }
 
     /**
+     * phlix-anidb-044 (1/2): a rewrite landing in the SAME whole second as the
+     * load tick is invisible to a bare `>` mtime compare — before the tiebreak
+     * the worker kept serving the stale memo until the next TTL reload. Size
+     * settles it: the v2 payload is longer, and the mtime is pinned back to
+     * exactly the second the memo was stamped with.
+     */
+    public function test_same_second_in_place_rewrite_is_detected_by_size(): void
+    {
+        $indexFile = $this->writeIndexJson([
+            ['aid' => 1, 'titles' => [['title' => 'Short', 'type' => 'main', 'lang' => 'en']]],
+        ]);
+
+        $manager = $this->manager(function (): void {
+            // Never invoked: the file starts fresh, so no download is expected.
+            $this->fail('no fetch expected for a fresh file');
+        }, $clock);
+
+        $this->assertSame(1, $manager->search('Short'));
+        clearstatcache(false, $indexFile);
+        $loadedMtime = (int) filemtime($indexFile);
+
+        // In-place rewrite (same inode): a longer title moves the byte size.
+        $this->writeIndexJson([
+            ['aid' => 9, 'titles' => [['title' => 'A Much Longer Replacement Title', 'type' => 'main', 'lang' => 'en']]],
+        ], $indexFile);
+        // Pin the mtime back to the load-time second: size is the ONLY signal
+        // left, and the whole point of the tiebreak.
+        touch($indexFile, $loadedMtime);
+
+        $clock->advance(self::freshnessInterval() + 1.0);
+
+        $this->assertSame(9, $manager->search('A Much Longer Replacement Title'));
+        $this->assertNull($manager->search('Short'));
+    }
+
+    /**
+     * phlix-anidb-044 (2/2): a rename-swap that preserves BOTH the mtime
+     * (same second) and the total byte length is still a different file — the
+     * inode is the last witness that survives both tricks. The swap payload is
+     * written length-identical on purpose so the mtime and size legs of the
+     * compare stay silent and only the ino leg can convict.
+     */
+    public function test_same_second_same_size_rename_swap_is_detected_by_inode(): void
+    {
+        $indexFile = $this->writeIndexJson([
+            ['aid' => 1, 'titles' => [['title' => 'Swap One', 'type' => 'main', 'lang' => 'en']]],
+        ]);
+
+        $manager = $this->manager(function (): void {
+            // Never invoked: the file starts fresh, so no download is expected.
+            $this->fail('no fetch expected for a fresh file');
+        }, $clock);
+
+        $this->assertSame(1, $manager->search('Swap One'));
+        clearstatcache(false, $indexFile);
+        $loadedMtime = (int) filemtime($indexFile);
+
+        $swapFile = $this->writeIndexJson([
+            ['aid' => 2, 'titles' => [['title' => 'Swap Two', 'type' => 'main', 'lang' => 'en']]],
+        ], $indexFile . '.swap');
+        $this->assertSame(
+            (int) filesize($indexFile),
+            (int) filesize($swapFile),
+            'the swap payload must be byte-length identical or the size leg decides it'
+        );
+        touch($swapFile, $loadedMtime);
+        $this->assertTrue(rename($swapFile, $indexFile));
+
+        $clock->advance(self::freshnessInterval() + 1.0);
+
+        $this->assertSame(2, $manager->search('Swap Two'));
+        $this->assertNull($manager->search('Swap One'));
+    }
+
+    /**
      * w15L4 add-on (review REVIEW-w14L7anidb.md Minor): a DETERMINISTIC pin
      * for the clearstatcache cure leg in isStale() — the leg M1-strip left
      * unpinned (the old suite only caught it via a historical CI accident).
@@ -279,6 +354,32 @@ final class TitleDumpManagerFreshnessTest extends TestCase
         $log = (string) file_get_contents($logFile);
         $this->assertStringContainsString('exceeds ' . ($size - 1) . ' bytes', $log);
         $this->assertStringNotContainsString('exceeds ' . $size . ' bytes', $log);
+    }
+
+    /**
+     * phlix-anidb-044 add-on: both refusal arms of ensureLoaded() (byte cap,
+     * no-valid-entries) announced themselves while the arm where is_array()
+     * fails dropped into the empty index in silence. A file that does not
+     * decode to a JSON array must log like its neighbours.
+     */
+    public function test_index_that_does_not_decode_to_an_array_logs_and_falls_back(): void
+    {
+        file_put_contents($this->tmpDir . '/title_index.json', '{ this is not json');
+
+        $logFile = $this->tmpDir . '/php-error.log';
+        $prev = ini_set('error_log', $logFile);
+        try {
+            $manager = new TitleDumpManager($this->tmpDir, 'https://example.test/dump.gz');
+            $manager->ensureLoaded();
+            // The empty memo still serves nothing, and the just-written file
+            // is fresh under the TTL — no download, no fetch attempt.
+            $this->assertNull($manager->search('Anything'));
+        } finally {
+            ini_set('error_log', (string) $prev);
+        }
+
+        $log = (string) file_get_contents($logFile);
+        $this->assertStringContainsString('did not decode to a JSON array', $log);
     }
 
     /**

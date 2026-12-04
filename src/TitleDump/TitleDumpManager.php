@@ -10,6 +10,9 @@ declare(strict_types=1);
 
 namespace Phlix\Anidb\TitleDump;
 
+use Phlix\Anidb\AnimeResponseParser;
+use Psr\Log\LoggerInterface;
+
 /**
  * Manages the AniDB title dump index for fast offline title→AID lookups.
  *
@@ -34,14 +37,18 @@ final class TitleDumpManager
      * Title dump index for fast offline search.
      *
      * In-memory canonical shape, grouped by AID:
-     *   list<array{aid: int, titles: list<array{title: string, type: string, lang: string, lower: string, len: int}>>>
+     *   list<array{aid: int, titles: list<array{title: string, lower: string, len: int}>>>
      *
      * `lower`/`len` are derived state computed ONCE at load (or inject) so
      * per-query scans never re-run mb_strtolower/mb_strlen over the whole
      * dump (review anidb__srphp M-ANIDB-23). The persisted title_index.json
-     * deliberately does not carry them — see {@see TitleDumpIndexer::parse()}.
+     * carries only the bare title string — dump type/lang columns are read by
+     * nobody after validation (phlix-anidb-016) and the derived fields are
+     * re-minted here on load; see {@see TitleDumpIndexer::parse()}. Legacy
+     * on-disk {title,type,lang} objects still load: extra keys are ignored
+     * (self-healing without migration).
      *
-     * @var list<array{aid: int, titles: list<array{title: string, type: string, lang: string, lower: string, len: int}>}>|null
+     * @var list<array{aid: int, titles: list<array{title: string, lower: string, len: int}>}>|null
      */
     private ?array $titleIndex = null;
 
@@ -122,11 +129,19 @@ final class TitleDumpManager
     private $httpClient;
 
     /**
-     * mtime of the index file the CURRENT memo was loaded from; null when the
-     * memo has no disk provenance (injected test index, or a load that saw no
-     * readable file). The comparison anchor for reload-on-moved (M5).
+     * Disk stamp of the index file the CURRENT memo was loaded from; null when
+     * the memo has no disk provenance (injected test index, or a load that saw
+     * no readable file). The comparison anchor for reload-on-moved (M5).
+     *
+     * phlix-anidb-044: a whole-second mtime alone is blind to a swap that
+     * landed inside the same tick the memo was stamped, so size and inode ride
+     * along and settle the tie when the mtimes are equal — without them a
+     * resident worker could sit on the stale memo until the next TTL reload
+     * (up to 24 h).
+     *
+     * @var array{mtime: int, size: int, ino: int}|null
      */
-    private ?int $loadedIndexMtime = null;
+    private ?array $loadedIndexStamp = null;
 
     /**
      * Clock-seam reading of the last freshness pass — the throttle behind
@@ -155,6 +170,14 @@ final class TitleDumpManager
      * @var callable(): float
      */
     private $clock;
+
+    /**
+     * PSR-3 seam (phlix-anidb-058): armed by the provider's onEnable() and
+     * forwarded to the lazily-built indexer. The manager's OWN log
+     * statements stay on error_log (outside this step's scope); only the
+     * indexer seam is wired through here.
+     */
+    private ?LoggerInterface $logger = null;
 
     /**
      * @param string                           $cacheDir     Directory for cached index file.
@@ -190,7 +213,20 @@ final class TitleDumpManager
             $this->cacheDir,
             $this->titleDumpUrl,
             $this->httpClient,
+            $this->logger,
         );
+    }
+
+    /**
+     * Arm (or disarm with null) the PSR-3 channel (phlix-anidb-058) and pass
+     * it down to the indexer — covering both a not-yet-built indexer (the
+     * lazily-built one adopts the stored seam) and one already built (the
+     * indexer's own setter).
+     */
+    public function setLogger(?LoggerInterface $logger): void
+    {
+        $this->logger = $logger;
+        $this->indexer?->setLogger($logger);
     }
 
     /**
@@ -198,7 +234,7 @@ final class TitleDumpManager
      *
      * The index is grouped by AID. Each in-memory entry carries the canonical
      * shape documented on {@see $titleIndex}:
-     *   ["aid" => 12345, "titles" => [["title" => "...", "type" => "main", "lang" => "en", "lower" => "...", "len" => 3], ...]]
+     *   ["aid" => 12345, "titles" => [["title" => "...", "lower" => "...", "len" => 3], ...]]
      *
      * Ranking (not fuzzy matching): an exact, case-insensitive title hit
      * returns immediately, served from the lowercase-title map built once per
@@ -302,7 +338,7 @@ final class TitleDumpManager
      * is preserved deliberately. Called lazily from {@see search()} once per
      * loaded index; {@see injectIndex()} resets the memo.
      *
-     * @param list<array{aid: int, titles: list<array{title: string, type: string, lang: string, lower: string, len: int}>}> $index
+     * @param list<array{aid: int, titles: list<array{title: string, lower: string, len: int}>}> $index
      *
      * @return array<string, int>
      */
@@ -336,10 +372,12 @@ final class TitleDumpManager
         $indexFile = $this->getTitleCachePath();
         $readable = file_exists($indexFile) && is_readable($indexFile);
 
-        // Provenance stamp for ensureFresh()'s reload-on-moved: the mtime AT
-        // READ TIME, so a concurrent rewrite shows up as "disk moved" instead
-        // of blending silently into this memo.
-        $this->loadedIndexMtime = $readable ? $this->fileMtime($indexFile) : null;
+        // Provenance stamp for ensureFresh()'s reload-on-moved: the disk stamp
+        // AT READ TIME, so a concurrent rewrite shows up as "disk moved"
+        // instead of blending silently into this memo. Carrying size+ino
+        // alongside the mtime (phlix-anidb-044) keeps a same-second swap
+        // visible to that comparison.
+        $this->loadedIndexStamp = $readable ? $this->fileStamp($indexFile) : null;
 
         if ($readable) {
             // ANI-21: bounded read — never slurp an unbounded cached file.
@@ -363,6 +401,14 @@ final class TitleDumpManager
 
                     error_log(
                         'TitleDumpManager: title_index.json contained no valid entries, falling back to empty index'
+                    );
+                } else {
+                    // phlix-anidb-044: refusal arms log like their neighbours —
+                    // the byte-cap and no-valid-entries arms announced
+                    // themselves while a file that decoded to anything but an
+                    // array dropped into the empty index in silence.
+                    error_log(
+                        'TitleDumpManager: title_index.json did not decode to a JSON array, falling back to empty index'
                     );
                 }
             }
@@ -419,17 +465,29 @@ final class TitleDumpManager
      * readable file now exists — but only for the EMPTY memo; an injected
      * non-empty test index has no disk behind it and must never be stomped
      * by whatever stray file a scratch dir may hold.
+     *
+     * When the mtimes are EQUAL the stamp is broken by size then inode
+     * (phlix-anidb-044): filemtime() ticks in whole seconds, so two writes
+     * inside the same second were indistinguishable to the bare `>` compare
+     * and pinned the worker to the stale memo until the next TTL reload.
      */
     private function reloadIfDiskMoved(string $indexFile): void
     {
-        $mtime = $this->fileMtime($indexFile);
-        if ($mtime === null) {
+        $stamp = $this->fileStamp($indexFile);
+        if ($stamp === null) {
             return;
         }
 
-        $moved = $this->loadedIndexMtime === null
-            ? $this->titleIndex === []
-            : $mtime > $this->loadedIndexMtime;
+        if ($this->loadedIndexStamp === null) {
+            $moved = $this->titleIndex === [];
+        } else {
+            $moved = $stamp['mtime'] > $this->loadedIndexStamp['mtime']
+                || (
+                    $stamp['mtime'] === $this->loadedIndexStamp['mtime']
+                    && ($stamp['size'] !== $this->loadedIndexStamp['size']
+                        || $stamp['ino'] !== $this->loadedIndexStamp['ino'])
+                );
+        }
 
         if (!$moved) {
             return;
@@ -441,15 +499,21 @@ final class TitleDumpManager
     }
 
     /**
-     * Stat-cache-clearing filemtime accessor: int mtime, or null when the
-     * file is gone/unstatable.
+     * Stat-cache-clearing file stamp accessor: mtime + size + inode of the
+     * file as it stands now, or null when it is gone/unstatable. The two
+     * extra fields exist for the phlix-anidb-044 same-second tiebreak —
+     * filemtime() alone cannot resolve it.
+     *
+     * @return array{mtime: int, size: int, ino: int}|null
      */
-    private function fileMtime(string $file): ?int
+    private function fileStamp(string $file): ?array
     {
         clearstatcache(false, $file);
-        $mtime = is_file($file) ? filemtime($file) : false;
+        $stat = is_file($file) ? stat($file) : false;
 
-        return is_int($mtime) ? $mtime : null;
+        return is_array($stat)
+            ? ['mtime' => (int) $stat['mtime'], 'size' => (int) $stat['size'], 'ino' => (int) $stat['ino']]
+            : null;
     }
 
     /**
@@ -459,26 +523,27 @@ final class TitleDumpManager
      *   - aid (int)
      *   - titles (array)
      *
-     * Each title in titles must have:
-     *   - title (string)
-     *   - type (string)
-     *   - lang (string)
+     * Each title in titles must be:
+     *   - a bare string (the compact persisted shape, phlix-anidb-016), or
+     *   - a legacy object carrying a string `title` field — extra type/lang
+     *     keys are ignored, so pre-existing on-disk indexes keep loading
+     *     unchanged (self-healing without migration).
      *
      * Drop policy (review anidb__srphp item 6): an entry is all-or-nothing —
-     * ONE malformed title (non-array element, or a missing/non-string
-     * title|type|lang field) rejects the WHOLE AID entry via `continue 2`.
-     * Deliberate: a partially-trusted alias set could mask upstream dump
-     * corruption that also affects the surviving titles, so losing one
-     * anime's aliases beats searching against suspect data. Pinned by
-     * TitleIndexSchemaValidationTest (each drop arm has its own test).
+     * ONE malformed title (a non-string, non-legacy-object element, or an
+     * object without a string title) rejects the WHOLE AID entry via
+     * `continue 2`. Deliberate: a partially-trusted alias set could mask
+     * upstream dump corruption that also affects the surviving titles, so
+     * losing one anime's aliases beats searching against suspect data. Pinned
+     * by TitleIndexSchemaValidationTest (each drop arm has its own test).
      *
      * @param array<mixed> $entries
      *
-     * @return list<array{aid: int, titles: list<array{title: string, type: string, lang: string, lower: string, len: int}>}>
+     * @return list<array{aid: int, titles: list<array{title: string, lower: string, len: int}>}>
      */
     private function validateSchema(array $entries): array
     {
-        /** @var list<array{aid: int, titles: list<array{title: string, type: string, lang: string, lower: string, len: int}>}> $validEntries */
+        /** @var list<array{aid: int, titles: list<array{title: string, lower: string, len: int}>}> $validEntries */
         $validEntries = [];
 
         foreach ($entries as $entry) {
@@ -491,36 +556,39 @@ final class TitleDumpManager
                 continue;
             }
 
+            // phlix-anidb-015: the dump-sourced leg of the M-ANIDB-16 law —
+            // an int alone is not legitimate. An index file from any source
+            // (hostile replacement, pre-fix build) must not yield an AID
+            // outside 1..MAX_AID that a later lookup echoes into `ANIME aid=`.
+            if ($entry['aid'] < 1 || $entry['aid'] > AnimeResponseParser::MAX_AID) {
+                continue;
+            }
+
             // Validate 'titles' is an array
             if (!isset($entry['titles']) || !is_array($entry['titles'])) {
                 continue;
             }
 
-            /** @var list<array{title: string, type: string, lang: string, lower: string, len: int}> $validatedTitles */
+            /** @var list<array{title: string, lower: string, len: int}> $validatedTitles */
             $validatedTitles = [];
 
             foreach ($entry['titles'] as $title) {
-                if (!is_array($title)) {
-                    // Drop-policy arm: one scalar where an object belongs
-                    // condemns the whole entry (see docblock above).
-                    continue 2;
+                if (is_string($title)) {
+                    // Compact shape (phlix-anidb-016): the title IS the entry.
+                    $validatedTitles[] = self::canonicalTitleEntry($title);
+                    continue;
                 }
 
-                if (
-                    !isset($title['title'], $title['type'], $title['lang'])
-                    || !is_string($title['title'])
-                    || !is_string($title['type'])
-                    || !is_string($title['lang'])
-                ) {
-                    // Drop-policy arm: malformed title condemns the whole entry.
-                    continue 2;
+                if (is_array($title) && isset($title['title']) && is_string($title['title'])) {
+                    // Legacy {title,type,lang} object: keep only the title —
+                    // type/lang are read by nobody after validation.
+                    $validatedTitles[] = self::canonicalTitleEntry($title['title']);
+                    continue;
                 }
 
-                $validatedTitles[] = self::canonicalTitleEntry([
-                    'title' => $title['title'],
-                    'type' => $title['type'],
-                    'lang' => $title['lang'],
-                ]);
+                // Drop-policy arm: one malformed element condemns the whole
+                // entry (see docblock above).
+                continue 2;
             }
 
             $validEntries[] = [
@@ -581,23 +649,26 @@ final class TitleDumpManager
     /**
      * Inject a pre-built index for testing purposes.
      *
-     * Accepts the minimal persisted fixture shape (title/type/lang only);
-     * entries are canonicalized exactly like {@see validateSchema()} does on
-     * load, so tests never hand-craft derived fields (M-ANIDB-23).
+     * Accepts the compact persisted fixture shape (bare title strings) and the
+     * legacy {title,type,lang} objects alike (extra keys ignored); entries are
+     * canonicalized exactly like {@see validateSchema()} does on load, so tests
+     * never hand-craft derived fields (M-ANIDB-23).
      *
-     * @param list<array{aid: int, titles: list<array{title: string, type: string, lang: string}>}> $index
+     * @param list<array{aid: int, titles: list<string|array{title: string}>}> $index
      *
      * @return void
      */
     public function injectIndex(array $index): void
     {
-        /** @var list<array{aid: int, titles: list<array{title: string, type: string, lang: string, lower: string, len: int}>}> $normalized */
+        /** @var list<array{aid: int, titles: list<array{title: string, lower: string, len: int}>}> $normalized */
         $normalized = [];
 
         foreach ($index as $entry) {
             $titles = [];
             foreach ($entry['titles'] as $titleEntry) {
-                $titles[] = self::canonicalTitleEntry($titleEntry);
+                $titles[] = self::canonicalTitleEntry(
+                    is_array($titleEntry) ? $titleEntry['title'] : $titleEntry
+                );
             }
 
             $normalized[] = ['aid' => $entry['aid'], 'titles' => $titles];
@@ -610,24 +681,23 @@ final class TitleDumpManager
     }
 
     /**
-     * Expand a raw {title,type,lang} triple into the canonical in-memory
-     * shape by computing the derived `lower`/`len` fields once (M-ANIDB-23).
+     * Expand a raw title string into the canonical in-memory shape by
+     * computing the derived `lower`/`len` fields once (M-ANIDB-23).
      *
-     * Unknown keys are dropped: this is the single choke point where the
-     * canonical shape is minted (both load paths route through it).
+     * This is the single choke point where the canonical shape is minted
+     * (both load paths route through it); the persisted form carries only the
+     * title (phlix-anidb-016).
      *
-     * @param array{title: string, type: string, lang: string} $titleEntry
+     * @param string $title Raw title string as persisted.
      *
-     * @return array{title: string, type: string, lang: string, lower: string, len: int}
+     * @return array{title: string, lower: string, len: int}
      */
-    private static function canonicalTitleEntry(array $titleEntry): array
+    private static function canonicalTitleEntry(string $title): array
     {
         return [
-            'title' => $titleEntry['title'],
-            'type'  => $titleEntry['type'],
-            'lang'  => $titleEntry['lang'],
-            'lower' => mb_strtolower($titleEntry['title']),
-            'len'   => mb_strlen($titleEntry['title']),
+            'title' => $title,
+            'lower' => mb_strtolower($title),
+            'len'   => mb_strlen($title),
         ];
     }
 }

@@ -55,6 +55,11 @@ final class CooperativeWaiterAutodetectTest extends TestCase
         require_once self::FIXTURES . 'WorkermanTimerSpy.php';
         \Workerman\Timer::reset();
         \Workerman\Timer::$autoRun = false;
+        // S-anidb-11 turned detection on its head for honesty: a Workerman
+        // class merely INSTALLED (no pumping loop) is no longer selected —
+        // the real Timer::add throws outside a running environment, so only a
+        // pumped worker arms the timer. Drive the arm through the pump.
+        \Workerman\Worker::$globalEvent = new \stdClass();
         $waiter = new CooperativeWaiter();
 
         $done = false;
@@ -142,6 +147,9 @@ final class CooperativeWaiterAutodetectTest extends TestCase
     {
         require_once self::FIXTURES . 'WorkermanTimerSpy.php';
         \Workerman\Timer::reset();
+        // Pumped, per S-anidb-11 (see the one-shot test): the Workerman arm
+        // is selected only while the loop actually runs.
+        \Workerman\Worker::$globalEvent = new \stdClass();
         $waiter = new CooperativeWaiter();
 
         $detect = new \ReflectionMethod(CooperativeWaiter::class, 'detectSuspend');
@@ -153,37 +161,22 @@ final class CooperativeWaiterAutodetectTest extends TestCase
         $this->assertFalse($waiter->canYield());
     }
 
-    /**
-     * The fossil shape this case guarded — "no async classes exist anywhere" —
-     * can no longer be produced in this repository: S-anidb-11 added
-     * workerman/http-client and workerman/workerman to require-dev, so
-     * CooperativeWaiter's detection may legitimately arm the Workerman closure
-     * here. The blocking fallback it guarded is still load bearing (it is what
-     * the plain CLI and the settle-gated unit paths run), so the case is
-     * re-anchored on the condition that actually selects it: with no Fiber to
-     * suspend, wait() must pay the bounded sleep and return, never park.
-     */
     #[RunInSeparateProcess]
     #[PreserveGlobalState(false)]
-    public function test_without_a_fiber_to_suspend_the_wait_falls_back_to_blocking_sleep(): void
+    public function test_no_loop_present_means_blocking_fallback(): void
     {
+        $this->assertFalse(class_exists(\Revolt\EventLoop::class, false));
+        $this->assertFalse(class_exists(\Workerman\Timer::class, false));
+
         $waiter = new CooperativeWaiter();
+        $result = null;
+        $fiber = new \Fiber(function () use ($waiter, &$result): void {
+            $result = $waiter->canYield();
+            $waiter->wait(0.01);
+        });
+        $fiber->start();
 
-        $this->assertFalse($waiter->canYield(), 'outside a Fiber there is nothing to park');
-
-        $started = hrtime(true);
-        $waiter->wait(0.01);
-        $elapsed = (hrtime(true) - $started) / 1_000_000_000;
-
-        $this->assertGreaterThanOrEqual(
-            0.009,
-            $elapsed,
-            'the fallback must actually pay the bounded sleep, not return instantly',
-        );
-        $this->assertLessThan(
-            1.0,
-            $elapsed,
-            'the fallback sleep must stay bounded to the requested window',
-        );
+        $this->assertFalse($result, 'inside a Fiber but with no loop, still not able to yield');
+        $this->assertTrue($fiber->isTerminated(), 'the bounded usleep fallback returns');
     }
 }

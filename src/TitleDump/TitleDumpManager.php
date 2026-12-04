@@ -128,11 +128,19 @@ final class TitleDumpManager
     private $httpClient;
 
     /**
-     * mtime of the index file the CURRENT memo was loaded from; null when the
-     * memo has no disk provenance (injected test index, or a load that saw no
-     * readable file). The comparison anchor for reload-on-moved (M5).
+     * Disk stamp of the index file the CURRENT memo was loaded from; null when
+     * the memo has no disk provenance (injected test index, or a load that saw
+     * no readable file). The comparison anchor for reload-on-moved (M5).
+     *
+     * phlix-anidb-044: a whole-second mtime alone is blind to a swap that
+     * landed inside the same tick the memo was stamped, so size and inode ride
+     * along and settle the tie when the mtimes are equal — without them a
+     * resident worker could sit on the stale memo until the next TTL reload
+     * (up to 24 h).
+     *
+     * @var array{mtime: int, size: int, ino: int}|null
      */
-    private ?int $loadedIndexMtime = null;
+    private ?array $loadedIndexStamp = null;
 
     /**
      * Clock-seam reading of the last freshness pass — the throttle behind
@@ -164,7 +172,7 @@ final class TitleDumpManager
 
     /**
      * PSR-3 seam (phlix-anidb-058): armed by the provider's onEnable() and
-     * forwarded to the lazily-built indexer. The manager's OWN three log
+     * forwarded to the lazily-built indexer. The manager's OWN log
      * statements stay on error_log (outside this step's scope); only the
      * indexer seam is wired through here.
      */
@@ -363,10 +371,12 @@ final class TitleDumpManager
         $indexFile = $this->getTitleCachePath();
         $readable = file_exists($indexFile) && is_readable($indexFile);
 
-        // Provenance stamp for ensureFresh()'s reload-on-moved: the mtime AT
-        // READ TIME, so a concurrent rewrite shows up as "disk moved" instead
-        // of blending silently into this memo.
-        $this->loadedIndexMtime = $readable ? $this->fileMtime($indexFile) : null;
+        // Provenance stamp for ensureFresh()'s reload-on-moved: the disk stamp
+        // AT READ TIME, so a concurrent rewrite shows up as "disk moved"
+        // instead of blending silently into this memo. Carrying size+ino
+        // alongside the mtime (phlix-anidb-044) keeps a same-second swap
+        // visible to that comparison.
+        $this->loadedIndexStamp = $readable ? $this->fileStamp($indexFile) : null;
 
         if ($readable) {
             // ANI-21: bounded read — never slurp an unbounded cached file.
@@ -390,6 +400,14 @@ final class TitleDumpManager
 
                     error_log(
                         'TitleDumpManager: title_index.json contained no valid entries, falling back to empty index'
+                    );
+                } else {
+                    // phlix-anidb-044: refusal arms log like their neighbours —
+                    // the byte-cap and no-valid-entries arms announced
+                    // themselves while a file that decoded to anything but an
+                    // array dropped into the empty index in silence.
+                    error_log(
+                        'TitleDumpManager: title_index.json did not decode to a JSON array, falling back to empty index'
                     );
                 }
             }
@@ -446,17 +464,29 @@ final class TitleDumpManager
      * readable file now exists — but only for the EMPTY memo; an injected
      * non-empty test index has no disk behind it and must never be stomped
      * by whatever stray file a scratch dir may hold.
+     *
+     * When the mtimes are EQUAL the stamp is broken by size then inode
+     * (phlix-anidb-044): filemtime() ticks in whole seconds, so two writes
+     * inside the same second were indistinguishable to the bare `>` compare
+     * and pinned the worker to the stale memo until the next TTL reload.
      */
     private function reloadIfDiskMoved(string $indexFile): void
     {
-        $mtime = $this->fileMtime($indexFile);
-        if ($mtime === null) {
+        $stamp = $this->fileStamp($indexFile);
+        if ($stamp === null) {
             return;
         }
 
-        $moved = $this->loadedIndexMtime === null
-            ? $this->titleIndex === []
-            : $mtime > $this->loadedIndexMtime;
+        if ($this->loadedIndexStamp === null) {
+            $moved = $this->titleIndex === [];
+        } else {
+            $moved = $stamp['mtime'] > $this->loadedIndexStamp['mtime']
+                || (
+                    $stamp['mtime'] === $this->loadedIndexStamp['mtime']
+                    && ($stamp['size'] !== $this->loadedIndexStamp['size']
+                        || $stamp['ino'] !== $this->loadedIndexStamp['ino'])
+                );
+        }
 
         if (!$moved) {
             return;
@@ -468,15 +498,21 @@ final class TitleDumpManager
     }
 
     /**
-     * Stat-cache-clearing filemtime accessor: int mtime, or null when the
-     * file is gone/unstatable.
+     * Stat-cache-clearing file stamp accessor: mtime + size + inode of the
+     * file as it stands now, or null when it is gone/unstatable. The two
+     * extra fields exist for the phlix-anidb-044 same-second tiebreak —
+     * filemtime() alone cannot resolve it.
+     *
+     * @return array{mtime: int, size: int, ino: int}|null
      */
-    private function fileMtime(string $file): ?int
+    private function fileStamp(string $file): ?array
     {
         clearstatcache(false, $file);
-        $mtime = is_file($file) ? filemtime($file) : false;
+        $stat = is_file($file) ? stat($file) : false;
 
-        return is_int($mtime) ? $mtime : null;
+        return is_array($stat)
+            ? ['mtime' => (int) $stat['mtime'], 'size' => (int) $stat['size'], 'ino' => (int) $stat['ino']]
+            : null;
     }
 
     /**

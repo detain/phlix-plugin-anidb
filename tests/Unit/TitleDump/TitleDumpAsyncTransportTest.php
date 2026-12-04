@@ -26,7 +26,9 @@
  *     misattributed to dump corruption), and the 16 MiB compressed cap binds
  *     PROGRESSIVELY on the accumulating stream — including a header-time
  *     Content-Length arm — with a settled gate that never materialises the
- *     body after a refusal;
+ *     body after a refusal; the success arm's own belt (re-refusing a final
+ *     non-2xx that arrived without a response arm, and never settling a 1xx
+ *     completion event) carries single-leg pins of its own;
  *   - the full download state machine (schedule → deferred body → async
  *     request → settle → marker/flag lifecycle) runs end-to-end with the
  *     fake async client injected by the environment, not by constructor.
@@ -392,6 +394,65 @@ DAT;
         \Workerman\Http\Client::succeedLast(self::FIXTURE_DAT, '200');
         $this->assertSame(1, $drive['state']['calls']);
         $this->assertSame(self::FIXTURE_DAT, $drive['state']['body'], 'the real 2xx still lands after the 1xx event');
+    }
+
+    #[RunInSeparateProcess]
+    #[PreserveGlobalState(false)]
+    public function test_success_arm_refuses_non_2xx_even_without_response_arm(): void
+    {
+        // S-anidb-13 fix1 (review minor-1): the success arm's own status belt
+        // is the last line of defense if the header-complete response arm
+        // never fires (library evolution, headerless completion, transports
+        // that only emit success). This test drives the belt WITHOUT any
+        // driveResponseLast settle, so it convicts the belt alone.
+        $log = $this->loadDoubles();
+        \Workerman\Worker::$globalEvent = new \stdClass();
+
+        $drive = $this->driveDefaultHttpClient('https://mirror.example.invalid/anime-titles.dat.gz');
+        ($drive['call'])();
+        $deadlineId = array_key_first(\Workerman\Timer::$registrations);
+
+        \Workerman\Http\Client::succeedLast('<html>503</html>', '503');
+
+        $this->assertSame(1, $drive['state']['calls'], 'a final non-2xx reaching success without a response arm is still refused by the belt');
+        $this->assertNull($drive['state']['body'], 'the error page settles as a failed attempt, never as a body');
+        $this->assertContains($deadlineId, \Workerman\Timer::$deleted, 'the belt refusal retires the armed deadline');
+        $this->assertSame(0, \Workerman\Http\Response::$bodyReads, 'the belt refuses before materialising any body');
+
+        $contents = (string) file_get_contents($log);
+        $this->assertStringContainsString('HTTP 503', $contents, 'the belt logs the same STATUS-named refusal line');
+        $this->assertStringNotContainsString('not valid gzip', $contents, 'the belt leaves no misattribution path');
+    }
+
+    #[RunInSeparateProcess]
+    #[PreserveGlobalState(false)]
+    public function test_success_arm_never_settles_a_1xx_completion_event(): void
+    {
+        // S-anidb-13 fix1 (review minor-2): the REAL vendor 1xx path arrives
+        // at the SUCCESS arm (Handler::checkComplete emits success for 1xx),
+        // not the response arm. Without the status<200 guard the empty
+        // 100-Continue body would be materialised and settled as the attempt
+        // result — reintroducing the phlix-anidb-010 misattribution class on
+        // 1xx servers. This pins the guard as its own single leg: the 1xx
+        // completion must leave the attempt unresolved, and a later final
+        // 2xx still lands. (In the real library the connection is recycled
+        // after the 1xx emit, so the honest outcome there is the armed
+        // deadline closing the attempt fail-closed — see the success-arm
+        // comment; the double re-delivering success models only the guard's
+        // never-settle contract.)
+        $this->loadDoubles();
+        \Workerman\Worker::$globalEvent = new \stdClass();
+
+        $drive = $this->driveDefaultHttpClient('https://mirror.example.invalid/anime-titles.dat.gz');
+        ($drive['call'])();
+
+        \Workerman\Http\Client::succeedLast('', '100');
+        $this->assertSame(0, $drive['state']['calls'], 'a 1xx completion event must never settle the attempt');
+        $this->assertSame(0, \Workerman\Http\Response::$bodyReads, 'the empty 1xx body is never materialised');
+
+        \Workerman\Http\Client::succeedLast(self::FIXTURE_DAT, '200');
+        $this->assertSame(1, $drive['state']['calls'], 'the guard does not wedge the gate: a later final still settles');
+        $this->assertSame(self::FIXTURE_DAT, $drive['state']['body']);
     }
 
     // -------------------------------------------------------------------------

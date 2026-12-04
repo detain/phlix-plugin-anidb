@@ -2386,9 +2386,12 @@ final class TitleDumpIndexer
                     $status = (int) (string) $response->getStatusCode();
 
                     if ($status < 200) {
-                        // The library emits a completion event for 1xx interim
-                        // responses; that is not the dump — wait for the real
-                        // final response instead of settling an empty failure.
+                        // A 1xx interim response arrives as a completion event
+                        // (Handler::checkComplete emits success for 1xx); that
+                        // is not the dump — never settle it. The library then
+                        // recycles the connection after that emit, so the real
+                        // outcome is the armed deadline closing the attempt
+                        // fail-closed, not a final response on this request.
                         return;
                     }
 

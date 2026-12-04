@@ -28,8 +28,11 @@ namespace Phlix\Anidb\Udp;
  *     [], false)` (one-shot — the 4th argument defaults to persistent=true)
  *     with a raw Fiber suspend;
  *  2. otherwise `Revolt\EventLoop` (suspension + delay) when present;
- *  3. otherwise the Workerman Timer arm again whenever the class is present
- *     (a host that starts pumping after construction still resolves timers).
+ *  3. otherwise no primitive at all — the wait degrades to bounded blocking
+ *     (S-anidb-11/bd850e8 retired a former third arm, "Workerman\Timer class
+ *     exists": once workerman became resolvable in require-dev it selected a
+ *     `Timer::add` the real class refuses OUTSIDE a running Workerman
+ *     environment, and a loop merely installed is not a loop that runs).
  *
  * Outside a Fiber (CLI, tests, a dedicated blocking worker) there is no loop
  * to yield to; the wait then degrades to a bounded `usleep` and

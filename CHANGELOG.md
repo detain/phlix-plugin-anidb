@@ -16,6 +16,257 @@ describes dev-channel builds prior to `46cbb1d`, not an installed release.
 
 ## [Unreleased] — 0.4.x development line
 
+- Fixed reserved-slot flood pacing (phlix-anidb-004): the UDP gate now waits
+  burst reservations (4 s x queue depth) in full. Both production waiters cap
+  one wait() call at 5 s; the old single clamped wait stamped and sent before
+  the reserved slot arrived, breaking AniDB's >=4 s rule at exactly the burst
+  packet class that earns bans. The gate chunks each request to at most one
+  flood interval (below any waiter cap), re-checks the reserved slot against
+  an injectable clock every iteration, and stamps only after the slot is
+  paid out. Pinned by burst-reservation and slot-recheck tests on a fake
+  clock with a cap-mirroring waiter.
+
+- Clock/framing seams (phlix-anidb-033): the UdpClient clock seam now governs keep-alive stamps, the origin memo TTL, and the reject-log throttle; SocketUdpClient gained responseBudgetSeconds/maxDatagramBytes ctor seams; AnidbMetadataProvider memo TTL and TitleDumpManager freshness throttle gained clock seams; reflection write-pokes across the pacing, origin-memo, seam, mapper and freshness suites were replaced by injected-clock advances.
+- Paced ENCRYPT->AUTH ladder coverage (phlix-anidb-030): the flood-suite TimelineUdpClient fake implements EncryptableTransportInterface so ENCRYPT pays the pacing gate — the boot ladder, the keep-alive ping leg and the full 506 re-auth ladder are pinned end to end with exact waiter intervals; sessionKey gained a permanent non-public-surface guard (S-15 remaining arm).
+
+- SocketUdpClient wire integrity (phlix-anidb-036, phlix-anidb-041):
+  `send()` now refuses a reply larger than the configured datagram ceiling
+  instead of silently returning a truncated frame — receives pass `MSG_TRUNC`
+  (graceful degradation where the flag is unavailable) and an oversize
+  datagram ends the exchange with the origin captured, never a partial frame.
+  A short `socket_sendto()` return (partial write / would-block / ICMP-side
+  loss) is now treated exactly like a `false` return: no wait is started on a
+  command that never left the socket whole.
+- Origin-before-skip: a foreign datagram arriving mid-wait is surfaced to
+  `UdpClient::udpSend()`'s origin law on arrival (validator seam
+  `SocketUdpClient::setReplyOriginValidator()`), so an off-origin frame can no
+  longer burn the 10 s reply budget through the framing / stale / decrypt-fail
+  skip arms (UDP flood starvation of every command). The trust decision stays
+  solely in `UdpClient` (trusted-list memo, DNS, heal arm); the transport only
+  asks per packet. Wiring crosses the owner→transport boundary through a
+  `WeakReference` so UdpClient keeps cycle-free teardown.
+
+- **fix(anidb)**: pre-resolve the UDP destination for socket_sendto() — synchronous DNS is off the hot path (phlix-anidb-020, S-anidb-07). SocketUdpClient gains DNS + clock seams; named hosts resolve at most once per 3600 s TTL and only numeric IPs reach the kernel (Swoole does not hook the implicit resolution inside socket_sendto, so a resident worker used to pay a potentially blocking A lookup on every datagram). An unresolved destination returns null before the kernel sees anything and the flood gate paces the retry. UdpClient's rejected-origin heal arm now also expires the transport's dial memo, so one refused packet rotates both the allowlist and the dialed address.
+
+- **Fail-closed owner election + cached negative ownership (phlix-anidb-017, phlix-anidb-047).** When the UDP election lock file cannot be opened, `FileUdpCoordinator` now refuses ownership (fail-closed) instead of degrading every worker to a standalone owner — no multi-port send fan-out, and the refused state pays full flood-interval back-pressure without ever stamping the shared pacing ledger. Losing contenders park their probe handle and answer takeover with a single `flock` (no per-send open sequence); the negative result is cached for one packet interval (4 s) with an inode-integrity guard so a promoted owner always holds the live lock file.
+
+- Download scheduler safety (S-anidb-10; reviews phlix-anidb-003/-019/-053):
+  `runDeferredDownload()` now absorbs any throw from the attempt (e.g.
+  `httpClientConfig()` rejecting a hostless mirror or an unreadable
+  `PHLIX_ANIDB_CA_BUNDLE`) as a logged failed attempt instead of letting it
+  escape into the Workerman timer callback (worker-death shape); the in-flight
+  marker release is ownership-tokened — claim captures the marker's
+  inode+mtime and a successful download only unlinks while they still match,
+  closing the stale-reclaim window where P1's release deleted P2's live
+  marker; timer arming now requires an actually pumping event loop
+  (`Worker::$globalEvent`, the CooperativeWaiter signal) — loopless CLI takes
+  the synchronous fallback instead of arming a timer that can never fire and
+  sticking the in-process flag — and `AnidbMetadataProvider::onDisable()`
+  cancels every armed one-shot via
+  `TitleDumpIndexer::cancelDeferredDownloads()` (deletes the timer, clears
+  un-started claims under their token) so a disabled plugin keeps no queued
+  download. Scheduling tests: pump-aware fixture helper, del-aware timer
+  double, throw-absorption, two-flavour foreign-reclaim release pins,
+  loopless-fallback, and cancel-on-disable tests (665 tests green).
+
+- Title-dump download now runs a real off-loop async fetch (S-anidb-11, carrier `bd850e8a`): the `defaultHttpClient` busy-poll is replaced by an event-loop deadline plus a settle-exactly-once continuation in TitleDumpIndexer; `require-dev` gains `workerman/http-client ^3.1` (workerman/workerman arrives transitively via the lock, not a direct require); source-grep pins retired in favour of async-transport behavioral tests, with a CooperativeWaiter touch.
+
+- TitleDumpIndexer::writeIndex now refuses to replace a healthy index with one
+  the TitleDumpManager could never read: the encoded payload's strlen is checked
+  against TitleDumpManager::MAX_INDEX_FILE_BYTES (the manager's own read cap,
+  referenced as the single source of truth) strictly BEFORE any temp file is
+  created, logging a loud REFUSING line and keeping the previous index intact
+  (phlix-anidb-013 — pretty-printed/escaped payloads previously wedged every
+  worker on the empty-index fallback while the indexer reported SUCCESS).
+- The persisted encoding drops JSON_PRETTY_PRINT and adds
+  JSON_UNESCAPED_UNICODE + JSON_INVALID_UTF8_SUBSTITUTE: a compact single-line
+  document, CJK stored raw instead of 6x \uXXXX inflation, and a single corrupt
+  byte now writes U+FFFD instead of throwing daily forever (phlix-anidb-013,
+  phlix-anidb-014).
+- The persisted per-title shape is now the bare title string — the dump's
+  type/lang columns are consumed by nobody downstream and the case/length
+  fields were already re-derived by the manager at load (M-ANIDB-23); the
+  schema validator self-heals legacy {title,type,lang} objects (extra keys
+  ignored, no migration) while continuing to drop malformed entries
+  all-or-nothing (phlix-anidb-016).
+- Stale `title_index.json.<16-hex>.tmp` orphans left by a process that died
+  between write and rename are now swept, alongside every downloadAndIndex
+  entry (boot seeding and each refresh window), once they are older than the
+  in-flight marker's own TTL, by name pattern only — foreign files are never
+  touched and counts, never paths, are logged (phlix-anidb-043).
+
+- Title dump fetches now check the HTTP status and refuse non-2xx responses (404/503/redirects) by status before their body is ever read, so an upstream outage can no longer be misattributed in the logs as a corrupt dump; the 16 MiB compressed-download cap now binds progressively while the response streams in (with a header-time Content-Length arm when the transfer declares its size), so an oversized off-domain response is bounded by peak memory before it finishes buffering instead of being fully received first; the README's accepted-risk wording was corrected to describe what is actually bounded.
+- fix1 (review round 1): added two single-leg behavioral pins for the success-arm belt — a final non-2xx arriving without a header-complete response event is still refused by status with the body never read, and a 1xx completion event never settles the attempt (later final still lands); reworded the 1xx comment to the real library lifecycle (connection recycled after the 1xx emit, so the honest outcome is the armed deadline closing fail-closed).
+
+- Title dump parse now enforces a record-count ceiling (`TitleDumpIndexer::MAX_RECORDS`, 1,000,000 accepted title rows), refusing an over-ceiling dump whole and loudly instead of letting a legal-shape line-bomb inflate the grouped index into multi-GB per worker — the byte caps bound the input; the record count bounds the output (phlix-anidb-005).
+- Dump lines with fewer than 4 pipe-delimited fields are counted and reported in the refusal log like the long-line and AID violators instead of vanishing silently; dropped content is never logged (phlix-anidb-048).
+
+- AniDB title index reloads now notice a same-second rewrite of the cached index file (size+inode tiebreak on top of the mtime compare) instead of possibly serving a stale index for up to 24 h, and an index file that does not decode to a JSON array now logs its refusal to fall back to an empty index like the other refusal paths do. [S-anidb-17]
+
+- One-shot title-dump migration notice (phlix-anidb-046): a stored plain-HTTP
+  `title_dump_url` is still migrated on the way in, but the operator line now
+  fires at most once per install per fossil value instead of on every provider
+  construction. The claim is a zero-byte marker beside the cache dir
+  (`title-dump-url-notice-<sha256>.flag`, created atomically via `fopen('x')`,
+  so concurrently-booting siblings also stay silent); if the marker cannot be
+  persisted the notice falls back to logging every construction — loud, never
+  silently withheld. Direct write-back to the host's persisted row was
+  evaluated and rejected: no shared settings-WRITE seam a plugin may call
+  portably (see the TitleDumpUrlMigration class docblock), so the repair lever
+  stays the admin settings form. The scrubbed message text is byte-identical to
+  the previous one (PG-159 pins in TitleDumpUrlForLogTest hold unmodified);
+  `TitleDumpUrlMigration::noticeMigrationOnce()` is the class's only I/O
+  member and emits after the cache dir is validated.
+
+- Client identity truth (phlix-anidb-049): the AUTH `clientver` and the title-dump `User-Agent` no longer carry fossil literals — `UdpClient::CLIENT_NAME`/`UdpClient::CLIENT_VERSION` are the single source, `TitleDumpIndexer::USER_AGENT` aliases the same version, `plugin.json` `version` is pinned against all of them (and any drift) by the new `AnidbClientIdentitySingleSourceTest` (manifest parity, wire-shape, and a src-wide literal census).
+- AniDB ban disclosure (phlix-anidb-001): README gains an "Upstream status" section and the plugin.json `api_key` description now state openly that UDP live lookup is BANNED upstream (AUTH answers `504 CLIENT BANNED`) pending AniDB client registration, that the title dump is the working surface, and the wire-capture doc records the identity change as a follow-up note.
+
+- Bounded every AID intake to a single shared law (`AnimeResponseParser::aidFromDigitColumn()`: digit-only, length-capped, 1..`MAX_AID`): the UDP `230 ANIME` title-search reply, the adapter's host-supplied `externalId`, the title-dump line validator, and cached-`title_index.json` schema entries. A hostile reply can no longer digit-cast an out-of-range AID that is echoed into a later `ANIME aid=` command, and `fetchAnimeMetadata()` refuses out-of-range ids before any frame is sent (phlix-anidb-015).
+- ANIMEDESC synopses are paginated to completion: the parts column is obeyed (one paced packet per promised part), continuation frames are part-index-verified before splicing (stale or interleaved frames fail the fetch honestly instead of mis-gluing text), and absurd part counts are refused as a flood vector. The README "full synopsis" claim is now true rather than a silently-truncated first part (phlix-anidb-037).
+- Control bytes (C0 class except TAB/LF: NUL, CR, ESC, DEL, and friends) are stripped at every untrusted-text boundary — parsed ANIME fields, spliced ANIMEDESC text, and dump titles — before anything is stored, indexed, or echoed (phlix-anidb-042).
+- r2 cure (S-anidb-22 r1 review MINOR): the ANIMEDESC part-index law now holds on the ENTRY leg too — a stale/delayed part-k frame landing where part 0 is expected is refused and fails the whole fetch instead of seeding a mis-glued synopsis, mirroring the continuation-frame rejection already pinned (landing commit @4c82921, red-first pin `test_out_of_order_entry_frame_fails_and_retry_recovers`).
+
+- **Degrade-everywhere boundary at the provider surface (phlix-anidb-021).** A UDP-stack `RuntimeException` (socket create/bind failure, AUTH refusal or missing credentials, ENCRYPT handshake timeout, 506 re-auth exhaustion) no longer escapes `lookup()`, `resolveAidByTitle()` or `fetchAnimeMetadata()` into the host — the provider translates each into its documented empty shape (`[]`, or `null` on the AID bridge) plus one `error_log` line per entry point, and a failed connect attempt never memoises. The `search()`/`getDetails()`/`getImages()` triad degrades through the guarded bridges (never a throw), and the title-dump half keeps serving inside the very pass whose `open()` failed — a provider that cannot open degrades to a dump-assisted one, never to nothing. AGENTS.md states the law; pinned per-arm by boundary tests on a socket-bind-dead transport, AUTH refusal, ENCRYPT timeout (proving credentials are never datagrammed when the handshake halts pre-AUTH) and 506 exhaustion, with the two boot-consequence pins re-voiced to the new contract.
+
+- CooperativeWaiter detector order: the loop actually pumping the process wins over one merely installed — inside a Workerman worker (`Worker::$globalEvent` initialized) the one-shot `Workerman\Timer` arm is chosen even when the Revolt class is autoload-present, closing the never-resuming suspension (phlix-anidb-038); Revolt still leads when Workerman is not pumping. Autodetect arms pinned via the two loop spies (`Workerman\Timer` fixture now also declares `Workerman\Worker`).
+
+- Forward correction to the "Semver-era disclosure (0.4.x)" block above
+  (phlix-anidb-024, phlix-anidb-061) — the old block stands verbatim under the
+  verbatim-history law; this entry records the state change it could not know.
+  "No 0.4.x release has ever been tagged" was true when written and is no
+  longer: `v0.4.1` HAS since been tagged. Landing-time git probes, quoted as
+  measured (HEAD `60094cb`): `git tag -l` = `v0.2.0`, `v0.3.0`, `v0.4.1`;
+  `v0.4.1` is an annotated tag (object `008f22c`) peeling to commit
+  `a32813d1` (commit date 2026-10-30, tagger date 2026-11-02 — cut under the
+  owner tag-wave authorization, tag message "plugin.json 0.4.1 at tag").
+  Consumer pins on `#v0.4.1` therefore resolve a real tagged commit, not
+  master, and the README "stored http URL from before 0.4.1" migration
+  boundary now delimits an actual published release rather than the dev-channel
+  era bump `46cbb1d` the old block alone pointed at. Post-tag commit census
+  restated from the same landing-time probe: `git rev-list v0.4.1..HEAD -- src/`
+  measures 30 commits (the review pass measured 29; the one-commit delta is
+  `d28f910`, a src commit landed after that count — `git describe --tags` =
+  `v0.4.1-43-g60094cb` gives 43 across all paths). `plugin.json` still reads
+  0.4.1 over those thirty src commits while the tag stays the install unit;
+  the next version cut absorbs this work and retires the forward-correction
+  duty of this entry. Verified against the tree at landing: full phpunit suite
+  green (578 tests, 1739 assertions, 0 failures, 0 errors, 1 pre-existing
+  PHPUnit notice; manifest/README pins untouched).
+
+- `AnidbMetadataProvider::testCredentials()` — the admin "Test credentials"
+  button (phlix-server PluginAdminController, method_exists-dispatched) now
+  probes a candidate AniDB username/API-key pair on a disposable AUTH+LOGOUT
+  ladder with its own flood gate, cooldown ledger, and a one-press-per-4 s
+  floor; blank form fields fall back to the stored values, and the live
+  lookup session is never re-authenticated. Outcomes are structured
+  `{success, message}` copies in the existing AniDB vocabulary (guard
+  wording, 500/503/504/555 — ban-class lines point at the README "Upstream
+  status" section, cooldown and throttle refusals included), never throws.
+  README gained a "Testing credentials — the admin Test button" section,
+  including the honest caveats: the standing upstream 504 fails the test
+  whatever the credentials until client registration lands, and the
+  end-to-end round trip cannot be verified offline (the suite pins the
+  contract shape against scripted transports). phlix-anidb-029.
+
+- Agent-rules rewrite (phlix-plugin-anidb-025, -026, -027): the four
+  `.claude/rules/` files and the tracked `AGENTS.md` dependency/contract
+  lines now recite code truth at this base. `udp-seams.md`: sessionKey has
+  no public getter (tests use the `SessionKeyProbe` reflection trait); the
+  506 re-auth retry is MAX 3; flood pacing documented as the `udpSend()`
+  chokepoint with the logout-budget carve-out and reserved-slot chunking;
+  `CooperativeWaiter` is the DEFAULT waiter (ProductionWaiter only by
+  explicit injection) and the title-dump fetch is real off-loop async.
+  `provider-conventions.md`: provider is `final` on
+  LifecycleInterface + MetadataSourceInterface + ConfigurableInterface
+  against shared ^0.52; `configure()` is the canonical settings intake;
+  `onEnable()` registers nothing and only adopts the logger seam; the
+  fixed lookup shape is the 21 keys INCLUDING `description_fetch_failed`
+  with `episode_number` the one optional (absent-never-null) key, and the
+  phlix-anidb-021 boundary translation is stated. `plugin-manifest.md`:
+  full require/require-dev matrix byte-equal to `composer.json` (shared
+  ^0.52.0, psr/container ^1.1 || ^2.0, psr/log ^1.0 || ^2.0 || ^3.0, four
+  ext-* rows, phpunit ^12.5, phpstan ^2.2, workerman/http-client ^3.1
+  dev-only), Packagist-resolution truth, phlix_min_server_version 1.2.0
+  capability-gap disclosure, and the CI 8.3/8.4/8.5 + audit-last law.
+  `testing-patterns.md`: PHPUnit ^12.5 and the cacheDir/clock/logger
+  seams join the injection list with the clock seam mandated over
+  reflection for time. `AGENTS.md`: composer comment carries the true
+  matrix, the Contract line gains ConfigurableInterface, and the Seams
+  line names CooperativeWaiter as the default. No pins reference the rule
+  text; the full suite ran once clean as the regression guard.
+
+- Completeness + mirror cure (r1 C1/M1/M2): the four rewritten
+  `.claude/rules/` files are FORCE-TRACKED onto origin (`git add -f` —
+  `.gitignore` excludes the `.claude/` parent wholesale, so the existing
+  `!.claude/rules/` negation never applied; same precedent as the
+  force-tracked `composer.lock`), and the tracked `CLAUDE.md` mirror now
+  carries the three corrected lines too (full require/require-dev matrix
+  incl. `psr/log`, `ConfigurableInterface` + `configure()` intake,
+  `CooperativeWaiter` as waiter DEFAULT). `udp-seams.md`'s sleep-ban
+  clause now enumerates all three sanctioned arms: CooperativeWaiter's
+  out-of-loop degrade, ProductionWaiter's capped blocking usleep, and
+  FileUdpCoordinator::acquireLedgerLock()'s bounded flock-retry sleep.
+  Docs-only delta; no test reads `.claude/` or the briefs, so phpunit was
+  not re-run (suite green at carrier: 716T/2695A/0E/0F, r1 I1 anchor).
+
+- Agent rules currency round 2 [S-anidb-31 fix2, carrier 1e54bb42a0b37584191425db9786d70c4d2cbb5a atop eea1931]: .gitignore `.claude/` -> `.claude/*` so the negation group is LIVE for future rule files (check-ignore both ways: fresh .claude/rules/probe.md addable, personal state still ignored); udp-seams.md CooperativeWaiter discovery chain rewritten to the live two-arm detectSuspend (pumping Workerman global event -> Revolt EventLoop -> blocking degrade; retired Timer-exists arm named-and-lawed); same drift forward-cured in the CooperativeWaiter class-header docblock (verdict I1, folded). Docs-only: php -l clean, targeted CooperativeWaiterAutodetectTest OK 6T/33A, composer validate OK, zero code impact; tracked rules never deleted (keep-forward).
+
+- Added: README "First enable without credentials", "Environment variables"
+  (PHLIX_ANIDB_CACHE_DIR, PHLIX_ANIDB_ALLOW_HTTP_DUMP_MIRROR,
+  PHLIX_ANIDB_CA_BUNDLE, PHLIX_ANIDB_DEBUG), "Title-dump timing and disk
+  expectations" (first-lookup fire, 24h cadence, 120s marker retry floor, wire
+  and disk volumes), "Media types, provider family, and pacing"
+  (supportedMediaTypes ['series','movie'], no deps/conflicts manifest keys,
+  host-side precedence vs myanimelist/anilist, cache-dir-scoped 4s ledger),
+  "Troubleshooting — the refusal vocabulary" (555/504/500/503, REFUSING
+  family, cleartext refusal, STALLED, degrade lines), and "Uninstall and the
+  files it leaves behind" (cache-dir residue inventory, inert, safe to
+  delete).
+- Changed: plugin.json settings descriptions now carry the same promises
+  (credential-free enable + use-time refusal, dump timing contract,
+  redirect/ceiling posture, uninstall residue) with README pointers.
+- Docs-only; no behavior change. Closes phlix-anidb-034, phlix-anidb-063.
+- fix1 (r1 cure): residue paragraph corrected to the shipped file modes — the
+  three control files are 0600, the index and staged temp are 0644 (public
+  dump data, world-readable by design, never world-writable); split the
+  dump-constants attribution to name both TitleDumpIndexer.php and
+  TitleDumpManager.php (the 128 MiB read cap lives in the manager); softened
+  the provider_priority/anime wording to "never consulted + inert editor row"
+  per host-side verification.
+
+- PSR-3 logger seam across src (phlix-anidb-058): an optional injected `Psr\Log\LoggerInterface` now routes the plugin's AniDB UDP/title-dump degradation notices to the host log channel — the host loader adopts it from the container's `LoggerInterface` binding in `onEnable()`, and `UdpClient`, `FileUdpCoordinator`, `TitleDumpIndexer` and the manager-built indexer all share the sink. With no logger armed every notice still lands in `error_log` exactly as before — zero behavior change for un-armed hosts; message strings stay byte-ident and credential-scrubbing is untouched. `composer.json` now declares `psr/log` explicitly (already resolved transitively; lock content-hash only).
+- r1 fix: default fetch-client closure reads the live logger (late-armed setLogger reaches fetch notices); seam methods relocated after negotiateEncryption; indexer-forwarding test now behavioral.
+
+- Settings intake now speaks the shared ConfigurableInterface (phlix-anidb-062):
+  `AnidbMetadataProvider` implements `Phlix\Shared\Plugin\ConfigurableInterface`, the
+  host loader's canonical `configure(array $settings): void` path became the single
+  settings-intake seam (fossil dump-url migration, PG-157 normalization, cache-dir
+  resolution and the default-path coordinator/session build all re-run on delivery),
+  and the constructor's settings argument is now optional so the provider autowires.
+  The legacy positional settings door stays accepted for one release as a compat
+  pin; a live re-delivery while connected retires the previous default-path session
+  (transport closed, lazy reconnect under the newest settings) so a revoked
+  credential never keeps serving commands; injected test-seam transports and
+  sessions are never replaced by a re-delivery — a retired default-path
+  session still closes the transport it runs on, and only an injected
+  session object is immune.
+
+- Provider⇄adapter cycle teardown: the host-contract adapter now back-references
+  its provider through a `\WeakReference` instead of a strong property, so the
+  memoized pair is no longer a reference cycle whose reclamation waits on PHP's
+  cycle collector in a resident worker. `onDisable()` additionally drops the
+  adapter memo, so every disable→enable cycle registers a fresh adapter bound to
+  the re-opened session; an adapter a slow host still holds degrades every call
+  to empty results and can never resurrect or drive a dead session. The
+  fd/flock release path (`onDisable()` → `UdpClient::close()` → transport close
+  + `FileUdpCoordinator::release()`) was already explicit and is now pinned
+  deterministically: `tests/Unit/ProviderCycleTeardownTest.php` proves a
+  contender re-acquires the owner lock immediately after `onDisable()` with
+  every object still referenced (no unset, no GC). Design note:
+  `docs/NONBLOCKING_DESIGN.md` § "Cycle teardown on disable".
+
+- security-audit-check.php: drain the composer child stdout/stderr interleaved (non-blocking stream_select) instead of stdout-to-EOF-then-stderr, closing the >64 KiB stderr deadlock (phlix-anidb-052), and bound every spawn with a wall-clock timeout (default 300s, AUDIT_PROCESS_TIMEOUT_SECONDS test override) terminating stalled children as a loud exit-124 failure; guard suite adds chatty-stderr, stalled-child, and structural drain pins under an external harness bound.
+
 ### Changed
 - Dependency upgrade (dev tooling only, no runtime change): PHPUnit ^10 -> ^12.5
   (data providers migrated from `@dataProvider` annotations to

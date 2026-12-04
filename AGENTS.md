@@ -5,7 +5,7 @@ AniDB metadata-provider plugin for [Phlix](https://github.com/detain/phlix-serve
 ## Commands
 
 ```bash
-composer install               # install deps (phpunit ^12.5, phpstan ^2.2, detain/phlix-shared ^0.52.0)
+composer install               # install deps — require: php >=8.3, detain/phlix-shared ^0.52.0, psr/container ^1.1 || ^2.0, psr/log ^1.0 || ^2.0 || ^3.0, ext-mbstring/openssl/sockets/zlib; require-dev: phpunit ^12.5, phpstan ^2.2, workerman/http-client ^3.1 (dev-only — mirrors the host Workerman runtime; the plugin declares no Workerman dependency)
 vendor/bin/phpunit             # run the Unit suite (config in phpunit.xml)
 vendor/bin/phpunit --testdox   # verbose output
 vendor/bin/phpstan analyse --no-progress   # static analysis, level 9 over ALL of src/ — zero ignoreErrors, zero excludes (phpstan.neon)
@@ -16,9 +16,9 @@ CI mirrors this via `.github/workflows/test.yml` (`phpunit` job on PHP 8.3 + 8.4
 ## Architecture
 
 - **Entry**: `src/AnidbMetadataProvider.php` — FQCN `Phlix\Anidb\AnidbMetadataProvider`, set as `entry` in `plugin.json`.
-- **Contract**: implements `LifecycleInterface` + `MetadataSourceInterface` (`detain/phlix-shared` ^0.52); `subscribedEvents()` → `[]`, plus `lookup(string $filePath): array`.
+- **Contract**: implements `LifecycleInterface` + `MetadataSourceInterface` + `ConfigurableInterface` (`detain/phlix-shared` ^0.52); `subscribedEvents()` → `[]`, plus `lookup(string $filePath): array`; `configure()` is the canonical settings intake the host loader calls once between construction and `onEnable()`.
 - **Host adapter**: `src/AnidbMetadataProviderAdapter.php` implements the server-side `Phlix\Media\Metadata\MetadataProviderInterface` (`search()`/`getDetails()`/`getImages()`); the adapter is reached through the provider's `MetadataSourceInterface` triad, and the host registers the provider into its SourceRegistry via `PluginLoader::enable()` — never with the container `MetadataManager`.
-- **Seams** (constructor-injected, all default-constructed): `src/Udp/UdpClient.php` over `src/Udp/UdpClientInterface.php` (`src/Udp/SocketUdpClient.php`), `src/Udp/WaiterInterface.php` (`src/Udp/ProductionWaiter.php`), `src/AnimeResponseParser.php`, `src/Parser/FilenameTitleExtractor.php`, `src/Parser/EpisodeExtractor.php`, `src/TitleDump/TitleDumpManager.php`. (`src/Dto/AnimeDto.php` is the typed parser→mapper boundary: `mapToMetadataReturn()` builds one via `fromParsedArray()` and reads only DTO properties; it is not constructor-injected.)
+- **Seams** (constructor-injected, all default-constructed): `src/Udp/UdpClient.php` over `src/Udp/UdpClientInterface.php` (`src/Udp/SocketUdpClient.php`), `src/Udp/WaiterInterface.php` (default `src/Udp/CooperativeWaiter.php` — async-native, yields to the pumping event loop; `src/Udp/ProductionWaiter.php` is the explicit blocking arm), `src/AnimeResponseParser.php`, `src/Parser/FilenameTitleExtractor.php`, `src/Parser/EpisodeExtractor.php`, `src/TitleDump/TitleDumpManager.php`. (`src/Dto/AnimeDto.php` is the typed parser→mapper boundary: `mapToMetadataReturn()` builds one via `fromParsedArray()` and reads only DTO properties; it is not constructor-injected.)
 - **Flow**: `lookup()` → `FilenameTitleExtractor::extract()` → `ensureConnected()` (lazy, never at boot) → `EpisodeExtractor::extract()` → `TitleDumpManager::search()` → fallback `ANIME aname=` UDP → `AnimeResponseParser::parseAnimeResponse()` → `mapToMetadataReturn()`/`mapAnimeStatus()`.
 - **Title dump**: `src/TitleDump/TitleDumpIndexer.php` (download + index off the event loop), `src/TitleDump/TitleDumpUrlMigration.php` (stored `http://` URL → https).
 - **Settings** (`plugin.json`): `username`, `api_key` (secret), `use_title_dump`, `title_dump_url`, `cache_dir`.

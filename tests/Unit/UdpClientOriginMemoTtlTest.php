@@ -343,6 +343,58 @@ final class UdpClientOriginMemoTtlTest extends TestCase
     }
 
     /**
+     * The boot-window pin: the expired sentinel is 0.0, but the production
+     * default clock is boot-relative (phlix-anidb-040 "never epoch"), so on a
+     * host whose uptime is smaller than the TTL — every ephemeral CI runner —
+     * "now - 0.0 < TTL" would read the deliberately-expired memo as FRESH and
+     * silently no-op the phlix-anidb-035 refresh-on-reject arm. With the clock
+     * parked at a small magnitude the rotation must still heal within one
+     * rejected packet; a sentinel-aware freshness check makes that true for
+     * every clock magnitude.
+     */
+    public function test_rejected_memo_heals_under_a_small_magnitude_clock(): void
+    {
+        $transport = new FakeUdpClientWithOrigin(
+            ['200 SESSIONKEY LOGIN ACCEPTED', '200 SESSIONKEY2 LOGIN ACCEPTED'],
+            ['9.9.9.9', '9.9.9.9'],
+            [9000, 9000],
+        );
+
+        $calls = 0;
+        $resolver = function (string $host) use (&$calls): array {
+            $calls++;
+
+            return $calls === 1 ? ['1.1.1.1'] : ['9.9.9.9'];
+        };
+
+        ini_set('error_log', $this->logFile);
+        $client = new UdpClient(
+            ['username' => 'testuser', 'api_key' => 'testkey'],
+            $transport,
+            new NoOpWaiter(),
+            null,
+            $resolver,
+            null,
+            [(new FakePacingClock(0.5)), 'read'],
+        );
+
+        try {
+            $client->authenticate();
+            $this->fail('a reply from an unlisted origin must be refused');
+        } catch (RuntimeException $e) {
+            $this->assertStringContainsString('no response', $e->getMessage());
+        }
+
+        $this->assertSame(1, $calls);
+
+        // A host booted 0.5 s ago: the expired memo must re-resolve anyway.
+        $client->authenticate();
+
+        $this->assertTrue($client->isAuthenticated());
+        $this->assertSame(2, $calls, 'the expired sentinel must beat the clock magnitude');
+    }
+
+    /**
      * The injected list is a trusted seam: a rejection against it expires
      * nothing and routes nothing into DNS — healing a caller-supplied
      * allowlist stays the caller's decision.

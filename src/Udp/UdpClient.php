@@ -1083,6 +1083,14 @@ final class UdpClient
      * process lifetime (PG-158). A constructor-injected list is the trusted
      * set — returned verbatim, never expired, never resolved.
      *
+     * The phlix-anidb-035 refresh-on-reject arm parks the stamp on the 0.0
+     * expired sentinel, and this clock is the phlix-anidb-040 boot-relative
+     * default ("never epoch"): on a host with uptime smaller than the TTL —
+     * every ephemeral CI runner, every freshly booted machine — a plain
+     * "now - 0.0 < TTL" would read the deliberately-expired memo as fresh and
+     * silently no-op the heal arm. So 0.0 is checked as a sentinel FIRST and
+     * always means expired, whatever the clock's magnitude.
+     *
      * @return list<string> Hostname + its resolved A-record IPs.
      */
     private function resolveValidOriginHosts(): array
@@ -1092,7 +1100,7 @@ final class UdpClient
                 return $this->validOriginHosts;
             }
 
-            if ((($this->clock)() - $this->originHostsResolvedAt) < self::ORIGIN_HOSTS_TTL_SEC) {
+            if ($this->originHostsResolvedAt > 0.0 && (($this->clock)() - $this->originHostsResolvedAt) < self::ORIGIN_HOSTS_TTL_SEC) {
                 return $this->validOriginHosts;
             }
         }

@@ -16,6 +16,16 @@ describes dev-channel builds prior to `46cbb1d`, not an installed release.
 
 ## [Unreleased] — 0.4.x development line
 
+- Fixed the origin-memo expired sentinel under boot-relative clocks (phlix-anidb-035
+  heal arm, CI-green cure): the refresh-on-reject arm parks `originHostsResolvedAt`
+  on the 0.0 sentinel, but the default clock is boot-relative "never epoch"
+  (phlix-anidb-040), so on hosts with uptime below the TTL — every ephemeral CI
+  runner — "now - 0.0 < TTL" read the deliberately-expired memo as fresh and
+  silently no-op'd the rotation heal (13 straight red `tests` runs from
+  `2f3340b3`). The freshness check now honors 0.0 as expired at any clock
+  magnitude; pinned by a small-magnitude-clock heal test that reproduces the CI
+  window deterministically and is killed by removing the sentinel guard.
+
 - Fixed reserved-slot flood pacing (phlix-anidb-004): the UDP gate now waits
   burst reservations (4 s x queue depth) in full. Both production waiters cap
   one wait() call at 5 s; the old single clamped wait stamped and sent before

@@ -18,6 +18,17 @@ use PHPUnit\Framework\Attributes\DataProvider;
  * Unit tests for AnimeResponseParser.
  *
  * Tests the AniDB 230 ANIME response parsing logic.
+ *
+ * Provenance (review anidb-021): every 230 ANIME fixture byte in this
+ * file is synthetic — not captured wire. The 27-field layout and the
+ * column values were derived from the AniDB wiki protocol docs, not
+ * from observed traffic: docs/captures/anidb-udp-wire-2026-11-13.md
+ * records that only PING, ENCRYPT and the 504 AUTH refusal were ever
+ * captured and that no ANIME 230/231 reply was (no session key was
+ * ever issued). These pins therefore encode an ASSUMED wire shape; a
+ * real-world shape drift would pass CI silently. Re-deriving the
+ * fixtures from captured bytes is gated on an owner-run capture and
+ * stays report-only until one exists.
  */
 final class AnimeResponseParserTest extends TestCase
 {
@@ -37,6 +48,9 @@ final class AnimeResponseParserTest extends TestCase
 
     public function test_parse_returns_null_for_insufficient_fields(): void
     {
+        // synthetic — not captured wire: wiki-derived 230 preamble, not a
+        // captured reply; see the class provenance note and
+        // docs/captures/anidb-udp-wire-2026-11-13.md
         $response = "230 ANIME\n" . implode('|', array_fill(0, 20, 'value'));
         $this->assertNull($this->parser->parseAnimeResponse($response));
     }
@@ -391,6 +405,12 @@ final class AnimeResponseParserTest extends TestCase
 
     /**
      * Build a full 230 ANIME response with all 27 fields.
+     *
+     * synthetic — not captured wire: this 27-field template is derived
+     * from the AniDB wiki, not from a capture; see the class provenance
+     * note and docs/captures/anidb-udp-wire-2026-11-13.md (no ANIME
+     * reply was ever captured). Re-derivation from captured bytes is
+     * gated on an owner-run capture.
      */
     private function buildFullResponse(array $overrides = []): string
     {

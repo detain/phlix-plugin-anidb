@@ -60,6 +60,14 @@ use Psr\Log\LoggerInterface;
  * otherwise follow the process umask, and a group-writable ledger or lock in
  * a shared cache dir lets a peer forge pacing slots or hijack the election
  * (phlix-anidb-045).
+ *
+ * Read-side symmetry (S-anidb-023): both control-file paths are refused
+ * BEFORE they are opened when a peer has planted a symbolic link there.
+ * fopen() follows links, so the parent flocked (and chmod'ed 0600) whatever
+ * the link pointed at: the election pinned on an inode this process never
+ * created, or a slot stamped through the redirect into a foreign file. The
+ * refusal takes the existing fail-closed arms — degraded election, full
+ * interval paid — and never touches the link or its target.
  */
 final class FileUdpCoordinator implements UdpCoordinatorInterface
 {
@@ -229,6 +237,17 @@ final class FileUdpCoordinator implements UdpCoordinatorInterface
             return $intervalSec;
         }
 
+        // S-anidb-023 read-side symmetry: same law as the election lock —
+        // fopen('c+') follows a planted symlink, so the parent flocked,
+        // chmod'ed 0600 and stamped a slot through the redirect into a
+        // foreign file. Refuse the path BEFORE the open: pay the full
+        // interval alone, the same conservative arm as an unopenable ledger.
+        if (is_link($this->dir . '/' . self::LEDGER_FILE)) {
+            $this->logLedgerDeclineOnce($this->symlinkLedgerMessage());
+
+            return $intervalSec;
+        }
+
         $handle = @fopen($this->dir . '/' . self::LEDGER_FILE, 'c+');
         if ($handle === false) {
             // Cannot read the shared ledger: pay the full interval rather
@@ -329,6 +348,25 @@ final class FileUdpCoordinator implements UdpCoordinatorInterface
     {
         if (!is_dir($this->dir)) {
             @mkdir($this->dir, 0700, true);
+        }
+
+        // S-anidb-023 read-side symmetry: refuse a planted symlink BEFORE the
+        // open. fopen('c') follows links, so the parent flocked (and chmod'ed
+        // 0600) whatever the link pointed at — the single-owner election
+        // pinned on an inode this process never created, in a target file it
+        // cannot even see. Same fail-closed arm as the unopenable lock
+        // (phlix-anidb-017); the link and its target stay untouched for the
+        // operator to see.
+        if (is_link($this->dir . '/' . self::OWNER_FILE)) {
+            $this->degraded = true;
+            if (!$this->degradedLogged) {
+                $this->degradedLogged = true;
+                $this->logNotice('AniDB UDP: owner lock in "' . $this->dir
+                    . '" is a symbolic link; refusing AniDB sends until the election lock heals (fail-closed, never following the redirect).');
+            }
+            $this->degradedReprobeNotBefore = ($this->clock)() + self::OWNER_LOCK_REPROBE_SEC;
+
+            return false;
         }
 
         $handle = @fopen($this->dir . '/' . self::OWNER_FILE, 'c');
@@ -497,6 +535,18 @@ final class FileUdpCoordinator implements UdpCoordinatorInterface
             . ' content past ' . self::LEDGER_MAX_BYTES . ' bytes or not a single numeric'
             . ' stamp; skipped the reservation and paid the full interval without'
             . ' stamping over the damage.';
+    }
+
+    /**
+     * Symlink decline (S-anidb-023): the ledger path is a planted symbolic
+     * link, refused before the open so nothing is flocked, chmod'ed or
+     * stamped through the redirect. The link and its target stay untouched.
+     */
+    private function symlinkLedgerMessage(): string
+    {
+        return 'AniDB UDP: pacing ledger in "' . $this->dir . '" is a symbolic link;'
+            . ' refused the reservation before the open (fopen would follow the redirect);'
+            . ' paid the full interval. Remove the link to resume shared pacing.';
     }
 
     /**

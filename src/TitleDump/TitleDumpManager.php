@@ -34,6 +34,15 @@ final class TitleDumpManager
     public const MAX_INDEX_FILE_BYTES = 128 * 1024 * 1024;
 
     /**
+     * The control-byte class the write side strips before persisting a title
+     * ({@see AnimeResponseParser::sanitizeTextField()}, phlix-anidb-042): every
+     * C0 control except TAB and LF, plus DEL. S-anidb-023 re-uses the class
+     * verbatim as the read-side rejection pattern, so the two sides cannot
+     * drift on what a lawful title may contain.
+     */
+    private const CONTROL_BYTE_PATTERN = '/[\x00-\x08\x0B-\x1F\x7F]/';
+
+    /**
      * Title dump index for fast offline search.
      *
      * In-memory canonical shape, grouped by AID:
@@ -372,6 +381,20 @@ final class TitleDumpManager
         $indexFile = $this->getTitleCachePath();
         $readable = file_exists($indexFile) && is_readable($indexFile);
 
+        // S-anidb-023 read-side symmetry: refuse a planted symlink BEFORE the
+        // read. file_exists()/is_readable() follow links, so the parent
+        // slurped whatever a peer aimed the cache path at — an index served
+        // from a file this process never wrote. Mirrors the TitleDumpIndexer
+        // write law (phlix-anidb-058 "REFUSING write"); the link and its
+        // target stay untouched for the operator to see.
+        if ($readable && is_link($indexFile)) {
+            error_log(sprintf(
+                'TitleDumpManager: REFUSING read — title_index.json is a symbolic link and reading through it '
+                . 'would follow the redirect; falling back to empty index. Remove the link to resume title-dump lookups.'
+            ));
+            $readable = false;
+        }
+
         // Provenance stamp for ensureFresh()'s reload-on-moved: the disk stamp
         // AT READ TIME, so a concurrent rewrite shows up as "disk moved"
         // instead of blending silently into this memo. Carrying size+ino
@@ -530,12 +553,22 @@ final class TitleDumpManager
      *     unchanged (self-healing without migration).
      *
      * Drop policy (review anidb__srphp item 6): an entry is all-or-nothing —
-     * ONE malformed title (a non-string, non-legacy-object element, or an
-     * object without a string title) rejects the WHOLE AID entry via
-     * `continue 2`. Deliberate: a partially-trusted alias set could mask
-     * upstream dump corruption that also affects the surviving titles, so
-     * losing one anime's aliases beats searching against suspect data. Pinned
-     * by TitleIndexSchemaValidationTest (each drop arm has its own test).
+     * ONE malformed title (a non-string, non-legacy-object element, an object
+     * without a string title, or one that fails the write-law re-check below)
+     * rejects the WHOLE AID entry via `continue 2`. Deliberate: a
+     * partially-trusted alias set could mask upstream dump corruption that
+     * also affects the surviving titles, so losing one anime's aliases beats
+     * searching against suspect data. Pinned by
+     * TitleIndexSchemaValidationTest (each drop arm has its own test).
+     *
+     * S-anidb-023 re-ceiling: the read side re-applies the two laws the write
+     * side already enforces, so a planted or pre-fix index cannot serve what
+     * {@see TitleDumpIndexer} would never have persisted — the 4096-byte
+     * per-title ceiling ({@see TitleDumpIndexer::MAX_LINE_BYTES}, ANI-21) and
+     * the C0 control-byte strip (phlix-anidb-042). A title carrying a stripped
+     * byte is REFUSED, not silently sanitized: content that already holds what
+     * the writer strips is exactly the suspect-data class the drop policy
+     * exists to lose. TAB and LF survive the strip, so they stay lawful.
      *
      * @param array<mixed> $entries
      *
@@ -575,6 +608,10 @@ final class TitleDumpManager
             foreach ($entry['titles'] as $title) {
                 if (is_string($title)) {
                     // Compact shape (phlix-anidb-016): the title IS the entry.
+                    if (!self::titleIsLawful($title)) {
+                        continue 2;
+                    }
+
                     $validatedTitles[] = self::canonicalTitleEntry($title);
                     continue;
                 }
@@ -582,6 +619,10 @@ final class TitleDumpManager
                 if (is_array($title) && isset($title['title']) && is_string($title['title'])) {
                     // Legacy {title,type,lang} object: keep only the title —
                     // type/lang are read by nobody after validation.
+                    if (!self::titleIsLawful($title['title'])) {
+                        continue 2;
+                    }
+
                     $validatedTitles[] = self::canonicalTitleEntry($title['title']);
                     continue;
                 }
@@ -598,6 +639,28 @@ final class TitleDumpManager
         }
 
         return $validEntries;
+    }
+
+    /**
+     * The write-law re-check applied to every title read back from disk
+     * (S-anidb-023).
+     *
+     * {@see TitleDumpIndexer} refuses any dump line over
+     * {@see TitleDumpIndexer::MAX_LINE_BYTES} bytes and strips the control-byte
+     * class via {@see AnimeResponseParser::sanitizeTextField()} before a title
+     * is ever persisted, so a cached title that breaks either rule did not
+     * come from this writer. The pattern is the strip class verbatim, so the
+     * two sides cannot drift on what is lawful.
+     */
+    private static function titleIsLawful(string $title): bool
+    {
+        if (strlen($title) > TitleDumpIndexer::MAX_LINE_BYTES) {
+            return false;
+        }
+
+        // A preg error (false) convicts: an unreadable title is suspect data,
+        // never a title to serve.
+        return preg_match(self::CONTROL_BYTE_PATTERN, $title) === 0;
     }
 
     /**

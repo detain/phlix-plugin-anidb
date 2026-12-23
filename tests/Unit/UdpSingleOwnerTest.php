@@ -4,6 +4,7 @@
  * ANI-S23: single-UDP-owner election + joint pacing seam tests (no network).
  * Fail-closed election + cached negatives (phlix-anidb-017, phlix-anidb-047).
  * Control-file creation modes (phlix-anidb-045).
+ * Read-side symlink refusal on both control files (S-anidb-023).
  *
  * @copyright 2026 Joe Huss <detain@interserver.net>
  * @license   MIT
@@ -18,6 +19,8 @@ use Phlix\Anidb\Udp\UdpClient;
 use Phlix\Anidb\Udp\UdpClientInterface;
 use Phlix\Anidb\Udp\WaiterInterface;
 use PHPUnit\Framework\TestCase;
+use Psr\Log\LoggerInterface;
+use Psr\Log\LoggerTrait;
 
 final class UdpSingleOwnerTest extends TestCase
 {
@@ -459,32 +462,77 @@ final class UdpSingleOwnerTest extends TestCase
     }
 
     /**
+     * Records every emitted notice (the LoggerSeamTest anonymous-logger
+     * idiom). Needed by the RLIMIT_FSIZE write-leg test below: under the
+     * floored file-size limit an error_log file could not be written either,
+     * so the conviction captures through the PSR-3 seam instead.
+     */
+    private static function captureLogger(): object
+    {
+        return new class implements LoggerInterface {
+            use LoggerTrait;
+
+            /** @var list<string> */
+            public array $messages = [];
+
+            public function log(mixed $level, string|\Stringable $message, array $context = []): void
+            {
+                $this->messages[] = (string) $message;
+            }
+        };
+    }
+
+    /**
      * phlix-anidb-008 conviction: the ledger write leg is the reservation —
-     * a slot nobody persisted must not read as pacing. A symlink at the
-     * ledger path to /dev/full proves the arm: open, flock and the fresh-read
-     * all succeed, but fwrite fails (ENOSPC). The parent ignored the return
-     * values and returned 0.0 — every peer then reads the stale ledger and
-     * the shared 4 s pace evaporates with zero log lines, the exact ban
-     * pattern. Red at the parent on every assertion.
+     * a slot nobody persisted must not read as pacing. The arm is proven by
+     * flooring RLIMIT_FSIZE in-process: open, flock and the fresh-read all
+     * succeed, but fwrite fails (EFBIG) — the same shape the original
+     * /dev/full symlink drove, re-anchored by S-anidb-023 because the new
+     * read-side law refuses a symlink at the ledger path, and this fixture
+     * must convict the WRITE leg, not the open. The decline notice is
+     * captured through the PSR-3 seam (an error_log file cannot be written
+     * under the limit either). The parent ignored the return values and
+     * returned 0.0 — every peer then reads the stale ledger and the shared
+     * 4 s pace evaporates with zero log lines, the exact ban pattern.
+     * Red at the parent on every assertion.
      */
     public function test_write_leg_failure_declines_reservation(): void
     {
-        symlink('/dev/full', $this->dir . '/' . self::LEDGER_FILE);
-        $log = $this->dir . '/decline.log';
-        $coordinator = new FileUdpCoordinator($this->dir, static fn (): float => 1000.0);
+        if (!function_exists('posix_setrlimit') || !defined('SIGXFSZ')) {
+            $this->markTestSkipped('posix + SIGXFSZ required for the RLIMIT_FSIZE write-leg decoy');
+        }
 
-        $prev = ini_set('error_log', $log);
+        $limits = posix_getrlimit();
+        $toRlim = static fn (string $value): int => $value === 'unlimited' ? POSIX_RLIMIT_INFINITY : (int) $value;
+        $hardBefore = $toRlim($limits['hard filesize']);
+
+        $logger = self::captureLogger();
+        $coordinator = new FileUdpCoordinator($this->dir, static fn (): float => 1000.0, $logger);
+
+        // SIGXFSZ ignored so the EFBIG surfaces as a failed fwrite instead of
+        // killing the test process.
+        pcntl_signal(SIGXFSZ, SIG_IGN);
+        $this->assertTrue(
+            posix_setrlimit(POSIX_RLIMIT_FSIZE, 0, $hardBefore),
+            'could not floor RLIMIT_FSIZE for the write-leg decoy',
+        );
         try {
             $this->assertSame(4.0, $coordinator->reserveSendSlot(4.0), 'an unpersistable slot must pay the full interval');
 
             // Repeat decline pays again but names once (log-once, degraded idiom).
             $this->assertSame(4.0, $coordinator->reserveSendSlot(4.0));
-            $logged = (string) file_get_contents($log);
-            $this->assertStringContainsString('write leg', $logged);
-            $this->assertSame(1, substr_count($logged, 'write leg'), 'the write-leg decline is named once per process');
+            $this->assertSame(
+                '',
+                (string) file_get_contents($this->dir . '/' . self::LEDGER_FILE),
+                'a declined write leg stamps nothing into the shared ledger',
+            );
         } finally {
-            ini_set('error_log', (string) $prev);
+            posix_setrlimit(POSIX_RLIMIT_FSIZE, $toRlim($limits['soft filesize']), $hardBefore);
+            pcntl_signal(SIGXFSZ, SIG_DFL);
         }
+
+        $this->assertCount(1, $logger->messages, 'the write-leg decline is named once per process');
+        $this->assertStringContainsString('write leg', $logger->messages[0]);
     }
 
     /**
@@ -559,6 +607,103 @@ final class UdpSingleOwnerTest extends TestCase
             );
             $logged = (string) file_get_contents($log);
             $this->assertStringContainsString('corrupt', $logged);
+        } finally {
+            ini_set('error_log', (string) $prev);
+        }
+    }
+
+    /**
+     * S-anidb-023 read-side symmetry, election-lock side: the lock path is
+     * refused BEFORE it is opened when a peer plants a symlink. fopen('c')
+     * follows links, so the parent flocked (and chmod'ed 0600) whatever the
+     * link pointed at — the single-owner election pinned on an inode this
+     * process never created, in a target file it cannot even see. The refusal
+     * takes the fail-closed degraded arm (phlix-anidb-017): no ownership, no
+     * fan-out, cause named once, link and target untouched. Red at the
+     * parent on every assertion: the open silently followed the redirect.
+     */
+    public function test_symlinked_owner_lock_is_refused_not_followed(): void
+    {
+        $victim = $this->dir . '/victim';
+        file_put_contents($victim, 'ORIGINAL');
+        chmod($victim, 0o666);
+        symlink($victim, $this->dir . '/' . self::OWNER_FILE);
+        $log = $this->dir . '/refusal.log';
+        $c = new FileUdpCoordinator($this->dir, static fn (): float => 1000.0);
+
+        $prev = ini_set('error_log', $log);
+        try {
+            $this->assertFalse($c->tryBecomeOwner(), 'a symlinked election lock refuses ownership (fail closed)');
+            $this->assertFalse($c->isOwner(), 'the refusal never hands out ownership');
+            // Repeat attempts stay refused: the fixed clock sits inside the
+            // cached reprobe window (phlix-anidb-047 machinery intact).
+            $this->assertFalse($c->tryBecomeOwner());
+            $this->assertFalse($c->tryBecomeOwner());
+
+            $this->assertSame('ORIGINAL', file_get_contents($victim), 'the symlink target must be untouched');
+            clearstatcache();
+            $this->assertSame(
+                0o666,
+                fileperms($victim) & 0o777,
+                'the refusal must not chmod the target through the link',
+            );
+            $this->assertTrue(
+                is_link($this->dir . '/' . self::OWNER_FILE),
+                'the refusal must not consume or replace the link either',
+            );
+
+            $logged = (string) file_get_contents($log);
+            $this->assertStringContainsString('symbolic link', $logged);
+            $this->assertSame(1, substr_count($logged, 'symbolic link'), 'the symlink refusal is named once per process');
+        } finally {
+            ini_set('error_log', (string) $prev);
+        }
+    }
+
+    /**
+     * S-anidb-023 read-side symmetry, ledger side: the pacing ledger path is
+     * refused BEFORE it is opened when a peer plants a symlink. fopen('c+')
+     * follows links, so the parent flocked, chmod'ed 0600 and stamped
+     * whatever the link pointed at — re-modalling a peer's file and forging
+     * pacing through it (a planted "996.000000" stamp is within the 64-byte
+     * read cap, so it would be honoured as a real slot). The refusal pays the
+     * full interval alone, the same conservative arm as an unopenable ledger,
+     * and names the cause once. Red at the parent: the open followed the
+     * redirect and the stamp landed in the victim.
+     */
+    public function test_symlinked_ledger_is_refused_not_followed(): void
+    {
+        $victim = $this->dir . '/ledger-victim';
+        file_put_contents($victim, '996.000000');
+        chmod($victim, 0o666);
+        symlink($victim, $this->dir . '/' . self::LEDGER_FILE);
+        $log = $this->dir . '/decline.log';
+        $c = new FileUdpCoordinator($this->dir, static fn (): float => 1000.0);
+
+        $prev = ini_set('error_log', $log);
+        try {
+            $this->assertSame(4.0, $c->reserveSendSlot(4.0), 'a symlinked ledger must pay the full interval');
+            $this->assertSame(4.0, $c->reserveSendSlot(4.0));
+
+            $this->assertSame(
+                '996.000000',
+                (string) file_get_contents($victim),
+                'the refusal must not stamp a slot through the link',
+            );
+            clearstatcache();
+            $this->assertSame(
+                0o666,
+                fileperms($victim) & 0o777,
+                'the refusal must not chmod the target through the link',
+            );
+            $this->assertTrue(
+                is_link($this->dir . '/' . self::LEDGER_FILE),
+                'the refusal must not consume or replace the link either',
+            );
+
+            $logged = (string) file_get_contents($log);
+            $this->assertStringContainsString('symbolic link', $logged);
+            $this->assertSame(1, substr_count($logged, 'symbolic link'), 'the symlink decline is named once per process');
         } finally {
             ini_set('error_log', (string) $prev);
         }

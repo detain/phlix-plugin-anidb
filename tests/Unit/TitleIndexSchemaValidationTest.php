@@ -10,7 +10,9 @@ declare(strict_types=1);
 
 namespace Phlix\Anidb\Tests\Unit;
 
+use Phlix\Anidb\TitleDump\TitleDumpIndexer;
 use Phlix\Anidb\TitleDump\TitleDumpManager;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
 /**
@@ -393,5 +395,139 @@ final class TitleIndexSchemaValidationTest extends TestCase
         $this->assertNull($manager->search('Zero Aid'));
         $this->assertSame(10000000, $manager->search('At Ceiling'));
         $this->assertSame(12345, $manager->search('Valid'));
+    }
+
+    /**
+     * S-anidb-023 read-side symmetry: a planted symlink at the index path is
+     * refused BEFORE it is read, mirroring the TitleDumpIndexer write law
+     * (phlix-anidb-058 "REFUSING write"). file_exists()/is_readable() follow
+     * links, so the parent slurped whatever a peer aimed the cache path at —
+     * reading through the redirect serves an index this process never wrote.
+     * Red at the parent: the victim's titles resolved.
+     */
+    public function test_symlinked_index_path_is_refused_not_followed(): void
+    {
+        $victim = $this->tempDir . '/victim.json';
+        file_put_contents($victim, json_encode([
+            ['aid' => 12345, 'titles' => ['Linked Title']],
+        ]));
+
+        $indexFile = $this->tempDir . '/title_index.json';
+        symlink($victim, $indexFile);
+
+        $logFile = $this->tempDir . '/refusal.log';
+        $prev = ini_set('error_log', $logFile);
+        try {
+            $manager = $this->createManager($this->tempDir);
+            $manager->ensureLoaded();
+
+            $this->assertNull($manager->search('Linked Title'), 'a symlinked index must be refused, never served');
+            $this->assertSame(
+                json_encode([['aid' => 12345, 'titles' => ['Linked Title']]]),
+                file_get_contents($victim),
+                'the symlink target must be untouched',
+            );
+            $this->assertTrue(is_link($indexFile), 'the refusal must not consume or replace the link either');
+
+            $logged = (string) file_get_contents($logFile);
+            $this->assertStringContainsString('symbolic link', $logged);
+        } finally {
+            ini_set('error_log', (string) $prev);
+        }
+    }
+
+    /**
+     * S-anidb-023 schema re-ceiling, byte arm: the write side refuses any
+     * dump line over TitleDumpIndexer::MAX_LINE_BYTES bytes, so a per-title
+     * string that long (or longer) in a cached index is a plant — pre-fix
+     * build or hostile replacement. validateSchema re-applies the ceiling:
+     * an over-cap title condemns its whole AID entry (drop policy, item 6)
+     * while a clean neighbour survives. Exactly-at-ceiling is lawful (the
+     * write-side boundary) and must still load. Red at the parent: the
+     * violator was served. Exactly-at-ceiling stays lawful: the indexer's own
+     * cap is inclusive (test_parse_keeps_a_line_exactly_at_the_cap), so the
+     * re-check must convict at the same boundary and not one byte earlier.
+     */
+    public function test_per_title_byte_ceiling_is_reapplied_on_load(): void
+    {
+        $indexFile = $this->tempDir . '/title_index.json';
+        $overCap = str_repeat('A', TitleDumpIndexer::MAX_LINE_BYTES + 1);
+        $atCap = str_repeat('B', TitleDumpIndexer::MAX_LINE_BYTES);
+        file_put_contents($indexFile, json_encode([
+            ['aid' => 11, 'titles' => ['Short Sibling', $overCap]],
+            ['aid' => 12, 'titles' => ['Survivor']],
+            ['aid' => 13, 'titles' => [$atCap]],
+        ]));
+
+        $manager = $this->createManager($this->tempDir);
+        $manager->ensureLoaded();
+
+        $this->assertNull($manager->search($overCap), 'an over-cap title must not be served');
+        $this->assertNull($manager->search('Short Sibling'), 'one over-cap title condemns the whole entry');
+        $this->assertSame(12, $manager->search('Survivor'), 'clean neighbours survive the pass');
+        $this->assertSame(13, $manager->search($atCap), 'exactly at the ceiling is lawful and loads');
+    }
+
+    /**
+     * S-anidb-023 schema re-ceiling, control-byte arm: the write law strips
+     * every C0 control except TAB/LF (plus DEL) before the title ever
+     * reaches the index file (phlix-anidb-042), so a title carrying one of
+     * those bytes is a plant. validateSchema refuses the entry outright —
+     * refused, not silently sanitized, matching the drop-policy posture: a
+     * file that already contains what the writer would never produce is
+     * suspect data. Red at the parent: the violator was served.
+     */
+    #[DataProvider('plantedControlByteProvider')]
+    public function test_c0_control_byte_title_is_refused_on_load(string $dirtyByte): void
+    {
+        $indexFile = $this->tempDir . '/title_index.json';
+        file_put_contents($indexFile, json_encode([
+            ['aid' => 21, 'titles' => ['Bad' . $dirtyByte . 'Title']],
+            ['aid' => 22, 'titles' => ['Clean Title']],
+        ]));
+
+        $manager = $this->createManager($this->tempDir);
+        $manager->ensureLoaded();
+
+        $this->assertNull(
+            $manager->search('Bad' . $dirtyByte . 'Title'),
+            'a control byte the write law strips must convict the entry, not be served',
+        );
+        $this->assertSame(22, $manager->search('Clean Title'), 'clean neighbours survive the pass');
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function plantedControlByteProvider(): array
+    {
+        return [
+            'NUL' => ["\x00"],
+            'CR' => ["\x0d"],
+            'ESC' => ["\x1b"],
+            'BEL' => ["\x07"],
+            'DEL' => ["\x7f"],
+        ];
+    }
+
+    /**
+     * The mirror boundary of the control-byte arm: TAB and LF SURVIVE the
+     * write law (sanitizeTextField keeps them), so a title carrying them is
+     * something the indexer could legitimately persist and must still load.
+     * Pins the refusal class to exactly the bytes the writer strips.
+     */
+    public function test_tab_and_lf_titles_still_load(): void
+    {
+        $indexFile = $this->tempDir . '/title_index.json';
+        file_put_contents($indexFile, json_encode([
+            ['aid' => 31, 'titles' => ["Tab\there"]],
+            ['aid' => 32, 'titles' => ["LF\nhere"]],
+        ]));
+
+        $manager = $this->createManager($this->tempDir);
+        $manager->ensureLoaded();
+
+        $this->assertSame(31, $manager->search("Tab\there"));
+        $this->assertSame(32, $manager->search("LF\nhere"));
     }
 }

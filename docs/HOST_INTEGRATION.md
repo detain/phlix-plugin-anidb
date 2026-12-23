@@ -42,16 +42,26 @@ Consumption happens through the host metadata registry instead:
 1. **Enable.** `Phlix\Plugins\PluginLoader::enable()`
    (`phlix-server/src/Plugins/PluginLoader.php`) `require_once`'s the plugin's own
    `vendor/autoload.php`, resolves the entry class
-   `Phlix\Anidb\AnidbMetadataProvider` from the host PSR-11 container,
-   asserts it `instanceof Phlix\Shared\Plugin\LifecycleInterface`, then
-   calls `->onEnable($container)`.
+   `Phlix\Anidb\AnidbMetadataProvider` from the host PSR-11 container, asserts it
+   `instanceof Phlix\Shared\Plugin\LifecycleInterface`, **delivers the persisted
+   settings first** — `applyPersistedSettings()` calls `configure($settings)`,
+   which the entry class opts into by implementing
+   `Phlix\Shared\Plugin\ConfigurableInterface` — and only then calls
+   `->onEnable($container)`. So the flow is construct → `configure(persisted
+   settings)` → `onEnable`: by the time `onEnable()` runs, `username` /
+   `api_key` / `use_title_dump` / `title_dump_url` / `cache_dir` are already in
+   place (`configure()` → `applySettings()` in `src/AnidbMetadataProvider.php`),
+   and this is the ONLY channel by which the plugin receives them.
 
 2. **Host-side registration.** `AnidbMetadataProvider` implements
    `Phlix\Shared\Metadata\MetadataSourceInterface`, so the server's
    `PluginLoader::enable()` registers the provider instance into the
    `SourceRegistry` as a first-class plugin metadata source (see
    "Server-side consumption (landed)" below). The plugin's own `onEnable()`
-   does wiring only (title-dump seam) and never consults the container. The
+   does wiring only (title-dump seam): the container it is handed is consulted
+   once for the optional `LoggerInterface` binding (phlix-anidb-058), never
+   retained — a hit is adopted as the log sink, a miss silently keeps the
+   `error_log` fallback, exactly as on a pre-seam host. The
    interface triad on the provider (`search()` / `getDetails()` /
    `getImages()`) internally bridges through a thin
    `AnidbMetadataProviderAdapter` (`$this->adapter()`), and `supportedMediaTypes()`

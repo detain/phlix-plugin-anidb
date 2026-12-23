@@ -40,6 +40,10 @@ use Psr\Log\LoggerInterface;
  *   outlives the window is wedged (SIGSTOP, OOM freeze, NFS stall) and the
  *   reservation is DECLINED — the caller pays the full interval alone rather
  *   than parking every worker's send gate behind the holder's scheduler fate.
+ *   Reservations that had to retry bump a named per-process counter
+ *   ({@see self::getLedgerContentionCount()}, phlix-anidb-059) so a day-boundary
+ *   convoy is visible to operators instead of only inferable from slow
+ *   metadata consults; the decline notice quotes it.
  *
  * The directory must be writable by the plugin and not world-writable (the
  * provider passes its validated cache dir). Both control files it creates are
@@ -88,6 +92,16 @@ final class FileUdpCoordinator implements UdpCoordinatorInterface
 
     /** True once the ledger-decline notice has been logged (log-once, as for the degraded owner lock). */
     private bool $ledgerDeclineLogged = false;
+
+    /**
+     * Reservations whose first non-blocking ledger flock failed (phlix-anidb-059):
+     * the convoy counter. A holder that clears inside the retry window leaves no
+     * other trace, so day-boundary contention — every worker parking its send
+     * gate in the same ~160 ms window — is invisible without this bump. Read via
+     * {@see self::getLedgerContentionCount()} and named in the decline notice;
+     * no pacing behavior depends on it.
+     */
+    private int $ledgerContentionCount = 0;
 
     /**
      * True while the election lock could not be opened (phlix-anidb-017).
@@ -356,12 +370,31 @@ final class FileUdpCoordinator implements UdpCoordinatorInterface
                 return true;
             }
 
+            if ($attempt === 1) {
+                // phlix-anidb-059: this reservation had to retry — someone
+                // else held the ledger when we arrived. Count it once per
+                // contended reservation (not per sleep) so a day-boundary
+                // convoy is visible in the counter without a healthy trickle
+                // of single collisions reading as a wedge.
+                $this->ledgerContentionCount++;
+            }
+
             if ($attempt < self::LEDGER_LOCK_ATTEMPTS) {
                 usleep(self::LEDGER_LOCK_RETRY_US);
             }
         }
 
         return false;
+    }
+
+    /**
+     * Reservations in this process that hit ledger contention (phlix-anidb-059):
+     * the named convoy counter for the status/debug surface. Pure read — the
+     * pacing behavior never consults it.
+     */
+    public function getLedgerContentionCount(): int
+    {
+        return $this->ledgerContentionCount;
     }
 
     /**
@@ -379,7 +412,9 @@ final class FileUdpCoordinator implements UdpCoordinatorInterface
         $this->logNotice('AniDB UDP: pacing ledger stayed locked after '
             . self::LEDGER_LOCK_ATTEMPTS . ' non-blocking attempts; skipped the'
             . ' reservation and paid the full interval. A process is wedged'
-            . ' inside the AniDB ledger lock in "' . $this->dir . '".');
+            . ' inside the AniDB ledger lock in "' . $this->dir . '"'
+            . ' (ledger contention counter: ' . $this->ledgerContentionCount
+            . ' retried reservation(s) in this process).');
     }
 
     public function release(): void

@@ -399,6 +399,66 @@ final class UdpSingleOwnerTest extends TestCase
     }
 
     /**
+     * phlix-anidb-059: a reservation that had to retry bumps the named
+     * per-process convoy counter, and a reservation that clears the first
+     * try does not — the counter counts contended reservations, not sleeps.
+     * Red at the parent: the counter did not exist.
+     */
+    public function test_ledger_contention_counter_counts_retried_reservations(): void
+    {
+        $coordinator = new FileUdpCoordinator($this->dir, static fn (): float => 1000.0);
+        $this->assertSame(0, $coordinator->getLedgerContentionCount(), 'a fresh process has seen no contention');
+
+        // Uncontended: nobody holds the ledger, first LOCK_NB wins.
+        $this->assertSame(0.0, $coordinator->reserveSendSlot(4.0));
+        $this->assertSame(0, $coordinator->getLedgerContentionCount(), 'an uncontended reservation must not count');
+
+        // Contended but healthy: the decoy clears inside the retry window, so
+        // the reservation succeeds — yet the convoy it belongs to is now
+        // visible in the counter. 60 ms holds: wide enough that the first
+        // LOCK_NB lands inside the wedge (collision counted), short enough
+        // that the third attempt at ~80 ms wins (no decline).
+        $decoy = $this->hold_ledger_lock(60_000);
+        try {
+            $this->assertSame(4.0, $coordinator->reserveSendSlot(4.0), 'the contended reservation still pays its slot');
+            $this->assertSame(1, $coordinator->getLedgerContentionCount(), 'one retried reservation, one count');
+        } finally {
+            $this->release_ledger_decoy($decoy);
+        }
+
+        // Second uncontended press: counter is sticky, never reset by success.
+        $coordinator->reserveSendSlot(4.0);
+        $this->assertSame(1, $coordinator->getLedgerContentionCount(), 'the counter accumulates per process');
+    }
+
+    /**
+     * The decline notice names the counter: an operator reading the wedge
+     * report sees how many reservations this process fought over the ledger,
+     * not just that one declined. Existing substring + log-once pins stay
+     * intact (phlix-anidb-059).
+     */
+    public function test_decline_notice_reports_the_contention_counter(): void
+    {
+        $decoy = $this->hold_ledger_lock(5_000_000); // wedged: every attempt burns
+        $log = $this->dir . '/decline.log';
+        $coordinator = new FileUdpCoordinator($this->dir, static fn (): float => 1000.0);
+
+        $prev = ini_set('error_log', $log);
+        try {
+            $this->assertSame(4.0, $coordinator->reserveSendSlot(4.0));
+            $this->assertSame(1, $coordinator->getLedgerContentionCount(), 'the declined reservation counted as retried');
+
+            $logged = (string) file_get_contents($log);
+            $this->assertStringContainsString('pacing ledger stayed locked', $logged);
+            $this->assertStringContainsString('ledger contention counter: 1', $logged);
+            $this->assertSame(1, substr_count($logged, 'pacing ledger stayed locked'), 'log-once still holds');
+        } finally {
+            ini_set('error_log', (string) $prev);
+            $this->release_ledger_decoy($decoy);
+        }
+    }
+
+    /**
      * phlix-anidb-045: control files state their mode, they do not inherit it
      * from the process umask. fopen()'s birth mode is 0666 & ~umask, so a
      * loose umask in a shared cache dir would hand a peer write access to the

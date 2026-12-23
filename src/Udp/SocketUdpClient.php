@@ -431,14 +431,29 @@ final class SocketUdpClient implements UdpClientInterface, EncryptableTransportI
         // injects a small budget also gets small blocking-mode fallback
         // timeouts (phlix-anidb-033).
         $budgetSec = (int) floor($this->responseBudgetSeconds);
-        socket_set_option($this->socket, SOL_SOCKET, SO_RCVTIMEO, [
+        $timeout = [
             'sec' => $budgetSec,
             'usec' => (int) round(($this->responseBudgetSeconds - $budgetSec) * 1e6),
-        ]);
-        socket_set_option($this->socket, SOL_SOCKET, SO_SNDTIMEO, [
-            'sec' => $budgetSec,
-            'usec' => (int) round(($this->responseBudgetSeconds - $budgetSec) * 1e6),
-        ]);
+        ];
+
+        // phlix-anidb-045: the returns used to be discarded — a platform (or
+        // a malformed value) refusing the options silently cost the transport
+        // its blocking-socket timeout guard, the belt behind the select loop.
+        // Fail open() loudly instead, tearing the half-configured socket
+        // down first so a failed open never leaves a bound port behind (the
+        // same lifecycle law as the bind-window exhaustion arm above).
+        if (!@socket_set_option($this->socket, SOL_SOCKET, SO_RCVTIMEO, $timeout)) {
+            $err = socket_strerror(socket_last_error());
+            $this->close();
+
+            throw new \RuntimeException("SocketUdpClient: failed to set SO_RCVTIMEO on the bound UDP socket: {$err}");
+        }
+        if (!@socket_set_option($this->socket, SOL_SOCKET, SO_SNDTIMEO, $timeout)) {
+            $err = socket_strerror(socket_last_error());
+            $this->close();
+
+            throw new \RuntimeException("SocketUdpClient: failed to set SO_SNDTIMEO on the bound UDP socket: {$err}");
+        }
     }
 
     /**
@@ -579,6 +594,20 @@ final class SocketUdpClient implements UdpClientInterface, EncryptableTransportI
                 $this->lastReplyPort = $port !== 0 ? $port : null;
 
                 return trim($payload);
+            }
+
+            // phlix-anidb-048: a strlen-0 datagram is legal UDP (RFC 768)
+            // and can never be an AniDB reply — every genuine frame opens
+            // with a three-digit result code. The old read test (`!== false`)
+            // let one empty packet satisfy the wait and send() return '',
+            // which callers classify as an ANSWER (describeAnime's non-233
+            // rule negative-caches "no description" on it): a planted empty
+            // frame minted a false verdict. Skip zero-byte reads inside the
+            // same bounded budget and keep polling to the deadline. The 041
+            // origin law above still runs FIRST: a foreign frame — empty or
+            // not — is surfaced to the owner, never eaten by this skip.
+            if ($payload === '') {
+                continue;
             }
 
             // phlix-anidb-036: an oversize datagram is protocol-anomalous —
@@ -729,7 +758,10 @@ final class SocketUdpClient implements UdpClientInterface, EncryptableTransportI
      * sleeps in the kernel for the remaining budget instead.
      *
      * @param float $remaining Seconds left in the exchange budget.
-     * @return bool True when a datagram is readable; false on timeout/error.
+     * @return bool True when a datagram is readable; false on timeout or a
+     *              genuine socket fault. A signal-interrupted (EINTR) poll
+     *              is not a fault — it re-polls the remaining budget
+     *              (phlix-anidb-044).
      */
     private function awaitReadable(float $remaining): bool
     {
@@ -751,6 +783,24 @@ final class SocketUdpClient implements UdpClientInterface, EncryptableTransportI
             $selected = @socket_select($read, $write, $except, $wait, $waitUsec);
 
             if ($selected === false) {
+                // phlix-anidb-044: PHP folds EINTR — a signal arriving
+                // mid-poll — into the same false as a genuine socket fault,
+                // and the old arm returned on sight, truncating the exchange
+                // into a spurious null reply that callers then negative-
+                // cache. Re-poll the remaining budget while the interruption
+                // is benign — the except-set fired, or the last error is
+                // EINTR (the repo's own idiom, scripts/security-audit-check.
+                // php: the deadline above still bounds the loop, so this can
+                // never spin past the budget). Any other false is a real
+                // socket fault and ends the wait, as before.
+                $benign = ($except !== null && $except !== [])
+                    || socket_last_error() === SOCKET_EINTR;
+                if ($benign) {
+                    socket_clear_error();
+
+                    continue;
+                }
+
                 return false;
             }
             if ($selected > 0) {

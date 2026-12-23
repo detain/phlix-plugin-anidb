@@ -951,6 +951,118 @@ final class SocketUdpClientTest extends TestCase
         }
     }
 
+    // -----------------------------------------------------------------
+    // Receive-loop robustness (review anidb-044 / anidb-045 / anidb-048) —
+    // each arm proven red-first against the loopback fixture.
+    // -----------------------------------------------------------------
+
+    /**
+     * @requires extension sockets
+     * @requires extension pcntl
+     */
+    public function test_signal_interrupted_select_re_polls_the_remaining_budget(): void
+    {
+        // phlix-anidb-044: PHP folds EINTR into the same socket_select()
+        // false as a genuine socket fault, and the old arm returned false
+        // immediately — a signal arriving mid-wait truncated the exchange
+        // into a spurious null reply (the caller then negative-caches per
+        // anidb-040's shape). The repo's own idiom (scripts/
+        // security-audit-check.php: "signal-interrupted select; the deadline
+        // still bounds the loop") re-polls. Proof: the SIGALRM handler
+        // delivers the PONG from the fake endpoint DURING the interrupted
+        // wait — the old shape ends the exchange null even though the reply
+        // is already sitting in the receive buffer; the fixed shape re-polls
+        // the remaining budget and returns it.
+        [$server, $client] = $this->loopbackPair(19701, 19711, 5.0);
+        $boundPort = $client->boundPort();
+        $this->assertNotNull($boundPort);
+
+        $asyncWas = pcntl_async_signals(true);
+        $previous = pcntl_signal_get_handler(SIGALRM);
+
+        try {
+            pcntl_signal(SIGALRM, static function () use ($server, $boundPort): void {
+                @socket_sendto($server, '300 PONG', 8, 0, '127.0.0.1', $boundPort);
+            });
+
+            pcntl_alarm(1);
+            $reply = $client->send('PING s=K');
+            pcntl_alarm(0);
+
+            $this->assertSame('300 PONG', $reply, 'a signal-interrupted wait must re-poll the remaining budget (phlix-anidb-044)');
+        } finally {
+            pcntl_alarm(0);
+            pcntl_signal(SIGALRM, $previous);
+            pcntl_async_signals($asyncWas);
+            $this->closePair($server, $client);
+        }
+    }
+
+    /**
+     * @requires extension sockets
+     */
+    public function test_open_fails_loudly_when_the_kernel_refuses_the_socket_timeouts(): void
+    {
+        // phlix-anidb-045: open() applied SO_RCVTIMEO/SO_SNDTIMEO and threw
+        // the return values away — a platform refusal silently cost the
+        // transport its blocking-socket timeout guard. The kernel refusal is
+        // reachable through the budget seam: a sub-second remainder that
+        // rounds to a full second's worth of microseconds (usec = 1000000)
+        // is out of domain (EINVAL/EDOM) and socket_set_option() returns
+        // false. The law: open() fails loudly, and the loudly-failed open
+        // leaves nothing bound behind (same teardown as the bind-window
+        // exhaustion arm above).
+        $client = new SocketUdpClient('127.0.0.1', 19702, 19712, null, 0.9999999);
+        $thrown = null;
+
+        try {
+            try {
+                $client->open();
+            } catch (\RuntimeException $e) {
+                $thrown = $e;
+            }
+
+            $this->assertNotNull($thrown, 'open() must fail loudly when the kernel refuses SO_RCVTIMEO (phlix-anidb-045)');
+            $this->assertStringContainsString('SO_RCVTIMEO', $thrown->getMessage(), 'the loud failure must name the refused option');
+
+            $socketProp = (new \ReflectionClass($client))->getProperty('socket');
+            $this->assertNull($socketProp->getValue($client), 'a failed open() must not leave a bound socket behind');
+            $this->assertNull($client->boundPort(), 'a failed open() must not leave the bound-port memo standing');
+        } finally {
+            $client->close();
+        }
+    }
+
+    /**
+     * @requires extension sockets
+     */
+    public function test_zero_byte_datagram_never_satisfies_the_reply_wait(): void
+    {
+        // phlix-anidb-048: the receive loop tested the read with `!== false`,
+        // so a strlen-0 datagram — permitted by RFC 768, trivially planted
+        // on the wildcard port — satisfied the wait and send() returned ''.
+        // Callers classify '' as an ANSWER (describeAnime's non-233 rule
+        // negative-caches "no description"; fetchAnimeDetails reads a
+        // definite failure code), minting a false verdict from one empty
+        // packet. The law: skip zero-byte reads and keep polling to the
+        // deadline.
+        [$server, $client] = $this->loopbackPair(19703, 19713, 1.0);
+
+        try {
+            // Phase 1: an empty datagram ALONE must not answer the wait —
+            // the exchange ends as the bounded timeout (null), never ''.
+            $this->queueFromServer($server, $client, ['']);
+            $this->assertNull($client->send('PING s=K'), 'a strlen-0 datagram must never be returned as a reply (phlix-anidb-048)');
+
+            // Phase 2: an empty datagram ahead of the real reply is skipped
+            // inside the same budget — the genuine frame still arrives.
+            $this->queueFromServer($server, $client, ['', '300 PONG']);
+            $this->assertSame('300 PONG', $client->send('PING s=K'), 'the wait must skip zero-byte noise to the real reply (phlix-anidb-048)');
+        } finally {
+            $this->closePair($server, $client);
+        }
+    }
+
     /**
      * @requires extension sockets
      */

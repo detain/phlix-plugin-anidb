@@ -1,7 +1,7 @@
 <?php
 
 /**
- * Host-interface adapter exposing AnidbMetadataProvider through the server MetadataProviderInterface contract.
+ * Host-facing adapter exposing AnidbMetadataProvider through the shared metadata-source contract.
  *
  * @copyright 2026 Joe Huss <detain@interserver.net>
  * @license   MIT
@@ -10,11 +10,11 @@ declare(strict_types=1);
 
 namespace Phlix\Anidb;
 
-use Phlix\Media\Metadata\MetadataProviderInterface;
+use Phlix\Shared\Metadata\MetadataSourceInterface;
 
 /**
- * Host-interface adapter that exposes {@see AnidbMetadataProvider} through the
- * server's {@see \Phlix\Media\Metadata\MetadataProviderInterface} contract.
+ * Host-facing adapter that exposes {@see AnidbMetadataProvider} through the
+ * shared {@see \Phlix\Shared\Metadata\MetadataSourceInterface} contract.
  * The adapter is reached solely through the provider's
  * {@see \Phlix\Shared\Metadata\MetadataSourceInterface} triad: the provider's
  * `search()` / `getDetails()` / `getImages()` bridge here via
@@ -37,18 +37,28 @@ use Phlix\Media\Metadata\MetadataProviderInterface;
  * build a dedicated provider object and register THAT with their registry
  * (`AuthProviderRegistry`) rather than registering the lifecycle entry class.
  *
- * ## Reachability of `MetadataProviderInterface`
+ * ## Why the shared contract, not the server's private one (anidb-074)
  *
- * `Phlix\Media\Metadata\MetadataProviderInterface` lives in the `phlix-server`
- * repo (PSR-4 `Phlix\` => `src/`), NOT in `phlix-shared`. At runtime that is fine:
- * Phlix is a resident-memory Workerman process, so the server's Composer
+ * This class used to implement the metadata-provider interface that lives in
+ * the `phlix-server` repo (PSR-4 `Phlix\` => `src/`). That FQCN is not
+ * shippable to a plugin: it resolved at runtime only on an autoloader gamble
+ * (Phlix is a resident-memory Workerman process, so the server's Composer
  * autoloader is already registered when {@see \Phlix\Plugins\PluginLoader::enable()}
- * `require_once`'s the plugin's own `vendor/autoload.php`. Requiring the plugin
- * autoloader ADDS the `Phlix\Anidb\` prefix; it never unregisters the server's
- * `Phlix\` => `src/` mapping, so this interface resolves in production.
+ * `require_once`'s the plugin's own `vendor/autoload.php`; that adds the
+ * `Phlix\Anidb\` prefix without unregistering the server's `Phlix\` => `src/`
+ * mapping), and in CI only because the test bootstrap defines a byte-for-byte
+ * stub of the same FQCN. Both props are gone. `detain/phlix-shared` declares
+ * the same `search()` / `getDetails()` / `getImages()` triad the host registry
+ * drives as {@see \Phlix\Shared\Metadata\MetadataSourceInterface}, plus the
+ * identity leg (`sourceName()` / `supportedMediaTypes()`) the registry keys a
+ * source on, so riding that contract means this class loads from the plugin's
+ * own dependency graph alone — no server checkout, no stub, no
+ * autoloader-ordering assumption.
  *
- * For unit tests (where the server is absent) the test bootstrap defines a
- * minimal stub of the exact same FQCN — see `tests/bootstrap.php`.
+ * {@see self::getSourceName()} and {@see self::getProviders()} stay on the class
+ * as its own accessors (they predate this step and the suite pins that they
+ * keep answering once the wrapped provider has been reaped); they are no
+ * longer an interface obligation and delegate to {@see self::sourceName()}.
  *
  * ## External-id convention
  *
@@ -73,7 +83,7 @@ use Phlix\Media\Metadata\MetadataProviderInterface;
  * @package Phlix\Anidb
  * @since 0.2.0
  */
-final class AnidbMetadataProviderAdapter implements MetadataProviderInterface
+final class AnidbMetadataProviderAdapter implements MetadataSourceInterface
 {
     /**
      * Canonical source name advertised to the host registry.
@@ -125,7 +135,7 @@ final class AnidbMetadataProviderAdapter implements MetadataProviderInterface
      * @param array<string, mixed> $options Search options (year/language); unused
      *                                       by AniDB but accepted for contract parity.
      *
-     * @return array<int, array{id: string, title: string, overview?: string, poster_path?: string}>
+     * @return list<array{id: non-empty-string, title: string, overview?: string, poster_path?: string}>
      *         Zero or one search result.
      */
     public function search(string $query, array $options = []): array
@@ -140,18 +150,22 @@ final class AnidbMetadataProviderAdapter implements MetadataProviderInterface
             return [];
         }
 
+        // An AID is a positive int, so its decimal form is never the empty
+        // string the shared contract forbids as an external id.
+        $id = (string) $aid;
+
         $details = $provider->fetchAnimeMetadata($aid);
         if ($details === []) {
             // We have an AID but could not enrich it; still return a usable stub
             // so the host can call getDetails() with the id.
             return [[
-                'id'    => (string) $aid,
+                'id'    => $id,
                 'title' => $query,
             ]];
         }
 
         $result = [
-            'id'    => (string) $aid,
+            'id'    => $id,
             'title' => self::stringOr($details['title'] ?? null, $query),
         ];
 
@@ -200,7 +214,7 @@ final class AnidbMetadataProviderAdapter implements MetadataProviderInterface
      *
      * @param string $externalId AniDB AID as a decimal string.
      *
-     * @return array<string, array<int, array{url: string, width?: int, height?: int}>>
+     * @return array<string, list<array{url: non-empty-string, width?: int, height?: int}>>
      *         Images keyed by type (`poster`).
      */
     public function getImages(string $externalId): array
@@ -229,23 +243,56 @@ final class AnidbMetadataProviderAdapter implements MetadataProviderInterface
     }
 
     /**
+     * Canonical source name of this provider — the shared contract's identity
+     * leg, the name the host registry keys this source on.
+     *
+     * @return non-empty-string Always `'anidb'`.
+     */
+    public function sourceName(): string
+    {
+        return self::SOURCE_NAME;
+    }
+
+    /**
+     * Media types AniDB answers for.
+     *
+     * Mirrors {@see AnidbMetadataProvider::supportedMediaTypes()}: anime is
+     * treated as ordinary `series`/`movie` (plan_plugins.md §4 decision 1 — no
+     * `anime` media-type claim), so the registry indexes this source under
+     * those two types.
+     *
+     * @return list<non-empty-string> Always `['series', 'movie']`.
+     */
+    public function supportedMediaTypes(): array
+    {
+        return ['series', 'movie'];
+    }
+
+    /**
      * Provider-name aliases this implementation answers to.
+     *
+     * Retained accessor (anidb-074): it predates the shared-contract ride and
+     * is no longer an interface obligation — the suite pins that it keeps
+     * answering after the wrapped provider has been reaped.
      *
      * @return array<string> Always `['anidb']`.
      */
     public function getProviders(): array
     {
-        return [self::SOURCE_NAME];
+        return [$this->sourceName()];
     }
 
     /**
      * Canonical source name of this provider.
      *
+     * Retained accessor, as for {@see self::getProviders()}; the shared
+     * contract spells this {@see self::sourceName()}.
+     *
      * @return string Always `'anidb'`.
      */
     public function getSourceName(): string
     {
-        return self::SOURCE_NAME;
+        return $this->sourceName();
     }
 
     /**

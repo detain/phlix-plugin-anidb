@@ -12,7 +12,7 @@ namespace Phlix\Anidb\Tests\Unit;
 
 use Phlix\Anidb\AnidbMetadataProvider;
 use Phlix\Anidb\AnidbMetadataProviderAdapter;
-use Phlix\Media\Metadata\MetadataProviderInterface;
+use Phlix\Shared\Metadata\MetadataSourceInterface;
 use PHPUnit\Framework\TestCase;
 use Psr\Container\ContainerInterface;
 use Psr\Log\LoggerInterface;
@@ -21,8 +21,10 @@ use Psr\Log\LoggerInterface;
  * Tests for the host-interface bridge (Step Q1, Option A).
  *
  * Asserts that:
- *  - the adapter satisfies the host MetadataProviderInterface contract and
- *    advertises the correct source name / provider aliases;
+ *  - the adapter satisfies the shared MetadataSourceInterface contract (anidb-074:
+ *    the server-private Phlix\Media\Metadata\MetadataProviderInterface is no
+ *    longer referenced from src/) and advertises the correct source name,
+ *    media types and provider aliases;
  *  - onEnable() consults the host container ONLY for the PSR-3 logger seam
  *    (phlix-anidb-058): exactly one get(LoggerInterface::class) probe, nothing
  *    stored (M-ANIDB-20 posture). It still does NOT consult it for provider
@@ -49,11 +51,22 @@ final class AnidbMetadataProviderAdapterTest extends TestCase
         ]);
     }
 
-    public function test_adapter_implements_host_metadata_provider_interface(): void
+    public function test_adapter_implements_shared_metadata_source_interface(): void
     {
         $adapter = new AnidbMetadataProviderAdapter($this->makeProvider());
 
-        $this->assertInstanceOf(MetadataProviderInterface::class, $adapter);
+        $this->assertInstanceOf(MetadataSourceInterface::class, $adapter);
+    }
+
+    public function test_source_name_legs_agree_with_the_shared_contract(): void
+    {
+        $adapter = new AnidbMetadataProviderAdapter($this->makeProvider());
+
+        // The shared contract's identity legs and the retained accessors must
+        // answer the same canonical name (anidb-074).
+        $this->assertSame('anidb', $adapter->sourceName());
+        $this->assertSame($adapter->sourceName(), $adapter->getSourceName());
+        $this->assertSame(['series', 'movie'], $adapter->supportedMediaTypes());
     }
 
     public function test_get_source_name_returns_anidb(): void

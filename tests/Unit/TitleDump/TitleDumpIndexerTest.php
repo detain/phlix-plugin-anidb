@@ -1527,6 +1527,124 @@ DAT;
     }
 
     /**
+     * phlix-anidb-056 (S-anidb-031): a hard death between cacheDirAcceptsAFile()'s
+     * probe create and its unlink left `.marker-probe.<16-hex>` in the cache dir
+     * forever — the staging GC's sweep set covered only the temp-index shape.
+     * The sweep now reclaims probes older than an hour; fresher probes, probes
+     * past the 120 s marker TTL but inside the hour, and foreign names survive.
+     */
+    public function test_garbage_collect_sweeps_stale_marker_probe_files(): void
+    {
+        $tmpDir = sys_get_temp_dir() . '/title_dump_test_' . uniqid();
+        mkdir($tmpDir, 0755, true);
+
+        $logFile = $tmpDir . '/stderr.log';
+        $restoreLog = $this->sinkErrorLog($logFile);
+        $now = time();
+
+        try {
+            $staleProbe = $tmpDir . '/.marker-probe.' . str_repeat('a', 16);
+            $halfHourProbe = $tmpDir . '/.marker-probe.' . str_repeat('b', 16);
+            $freshProbe = $tmpDir . '/.marker-probe.' . str_repeat('c', 16);
+            $foreignProbe = $tmpDir . '/.marker-probe.NOTHEX';
+
+            file_put_contents($staleProbe, '');
+            touch($staleProbe, $now - 7200);
+            file_put_contents($halfHourProbe, '');
+            touch($halfHourProbe, $now - 1800);
+            file_put_contents($freshProbe, '');
+            file_put_contents($foreignProbe, '');
+            touch($foreignProbe, $now - 7200);
+
+            $indexer = new TitleDumpIndexer($tmpDir, 'https://example.test/anime-titles.dat.gz', static function (): void {
+            });
+
+            $method = new \ReflectionMethod(TitleDumpIndexer::class, 'garbageCollectStaleTempFiles');
+
+            $this->assertSame(1, $method->invoke($indexer), 'exactly the over-an-hour canonical probe must be swept');
+
+            $this->assertFileDoesNotExist($staleProbe, 'crash residue older than an hour must not accumulate');
+            $this->assertFileExists($halfHourProbe, 'the probe floor is an hour, not the 120 s marker TTL');
+            $this->assertFileExists($freshProbe, 'a probe of a live refusal path must survive');
+            $this->assertFileExists($foreignProbe, 'a non-hex name is not ours to touch');
+
+            $logged = (string) file_get_contents($logFile);
+            $this->assertStringContainsString('swept 1 stale marker-probe file(s)', $logged);
+            $this->assertStringNotContainsString($tmpDir, $logged, 'the sweep log carries counts, never paths');
+        } finally {
+            $restoreLog();
+            $this->recursiveDelete($tmpDir);
+        }
+    }
+
+    /**
+     * phlix-anidb-058 (S-anidb-031): writeIndex() must refuse loud when the
+     * landed index is not at 0644 — a chmod that cannot set the mode used to
+     * ship whatever umask left. The planted 0666 leaf is exactly that landed
+     * state; the verifier single-sources the law for the post-rename arm and
+     * must convict it, pass the clean leaf, and convict an unstatable path
+     * (a missing clock reading is never evidence of a clean mode).
+     */
+    public function test_index_mode_verifier_convicts_a_landed_mode_that_is_not_0644(): void
+    {
+        $tmpDir = sys_get_temp_dir() . '/title_dump_test_' . uniqid();
+        mkdir($tmpDir, 0755, true);
+
+        try {
+            $loose = $tmpDir . '/loose.json';
+            $clean = $tmpDir . '/clean.json';
+            file_put_contents($loose, '{}');
+            chmod($loose, 0666);
+            file_put_contents($clean, '{}');
+            chmod($clean, 0644);
+
+            $indexer = new TitleDumpIndexer($tmpDir, 'https://example.test/anime-titles.dat.gz', static function (): void {
+            });
+
+            $method = new \ReflectionMethod(TitleDumpIndexer::class, 'indexModeIsClean');
+
+            $this->assertFalse(
+                $method->invoke($indexer, $loose),
+                'a landed file at 0666 is the chmod-could-not-set-the-mode state and must be convicted',
+            );
+            $this->assertTrue($method->invoke($indexer, $clean), '0644 is the served-index law and must pass');
+            $this->assertFalse(
+                $method->invoke($indexer, $tmpDir . '/gone.json'),
+                'an unstatable path is never evidence of a verified-clean mode',
+            );
+        } finally {
+            $this->recursiveDelete($tmpDir);
+        }
+    }
+
+    /**
+     * phlix-anidb-058 (S-anidb-031): the post-rename arm must be WIRED into
+     * writeIndex(), not just exist beside it — a green write whose landed file
+     * reads 0644 proves the verify ran on the renamed inode (the temp was born
+     * 0666 under umask 0 and only the chmod+verify chain yields 0644).
+     */
+    public function test_write_index_verifies_the_landed_mode_under_loose_umask(): void
+    {
+        $tmpDir = sys_get_temp_dir() . '/title_dump_test_' . uniqid();
+        mkdir($tmpDir, 0755, true);
+
+        $previous = umask(0o000);
+        try {
+            $indexer = new TitleDumpIndexer($tmpDir, 'https://example.test/anime-titles.dat.gz', static function (): void {
+            });
+
+            $method = new \ReflectionMethod(TitleDumpIndexer::class, 'writeIndex');
+            $this->assertTrue($method->invoke($indexer, [['aid' => 1, 'titles' => ['X']]]));
+
+            clearstatcache();
+            $this->assertSame(0o644, fileperms($tmpDir . '/title_index.json') & 0o777);
+        } finally {
+            umask($previous);
+            $this->recursiveDelete($tmpDir);
+        }
+    }
+
+    /**
      * phlix-anidb-042: dump titles are untrusted text — control bytes are
      * stripped at parse time, before anything is indexed or echoed into a
      * later command. The strip is silent by design (loud refusal counts are

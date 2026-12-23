@@ -297,6 +297,45 @@ final class TitleDumpUrlMigrationTest extends TestCase
         $this->assertSame($marker, TitleDumpUrlMigration::migrationNoticeMarker($dir . '/', $first));
     }
 
+    /**
+     * phlix-anidb-057 (S-anidb-031): the marker set is content-hash-named and
+     * was never pruned — an admin cycling the hostile URL leaked one .flag
+     * file per value, forever. Claiming a new notice now prunes its sibling
+     * markers while keeping the fresh claim itself.
+     */
+    public function test_notice_marker_write_prunes_sibling_markers(): void
+    {
+        $dir = $this->scratchDir();
+        $logFile = $this->pointErrorLogSink($dir);
+
+        $first = 'http://anidb.net/api/anime-titles.dat.gz';
+        $second = 'http://api.anidb.net/api/anime-titles.dat.gz';
+
+        $firstMarker = TitleDumpUrlMigration::migrationNoticeMarker($dir, $first);
+        $secondMarker = TitleDumpUrlMigration::migrationNoticeMarker($dir, $second);
+
+        // First fossil claims its notice…
+        $this->assertTrue(TitleDumpUrlMigration::noticeMigrationOnce($dir, $first, TitleDumpUrlMigration::resolve($first)));
+        $this->assertFileExists($firstMarker);
+
+        // …and the second fossil's claim prunes the first marker — the notice
+        // log has already carried the earlier line, and each value still earns
+        // its own claim (both calls above and below return true).
+        $this->assertTrue(TitleDumpUrlMigration::noticeMigrationOnce($dir, $second, TitleDumpUrlMigration::resolve($second)));
+        $this->assertFileExists($secondMarker, 'the fresh claim must survive its own prune');
+        $this->assertFileDoesNotExist($firstMarker, 'a superseded notice marker must not accumulate');
+
+        // A foreign file in the cache dir is not a notice marker and stays.
+        $stray = $dir . '/unrelated.txt';
+        file_put_contents($stray, 'x');
+        $third = 'http://www.anidb.net/api/anime-titles.dat.gz';
+        $this->assertTrue(TitleDumpUrlMigration::noticeMigrationOnce($dir, $third, TitleDumpUrlMigration::resolve($third)));
+        $this->assertFileExists($stray, 'the prune touches only the notice-marker prefix');
+
+        $logged = (string) file_get_contents($logFile);
+        $this->assertSame(3, substr_count($logged, 'migrated stored title_dump_url'));
+    }
+
     public function test_notice_stays_silent_for_a_marker_left_by_an_earlier_boot(): void
     {
         $configured = 'http://anidb.net/api/anime-titles.dat.gz';

@@ -255,6 +255,14 @@ final class TitleDumpUrlMigration
         $handle = @fopen($marker, 'x');
         if (is_resource($handle)) {
             fclose($handle);
+            // phlix-anidb-057 (S-anidb-031): the marker set is
+            // content-hash-named, so an admin cycling the hostile URL used
+            // to leak one .flag per value, forever. A fresh claim prunes
+            // its siblings: the notice for a superseded fossil has already
+            // been given once, and the newest value is the one whose row
+            // still needs the admin-side save.
+            self::pruneSiblingNoticeMarkers($marker);
+
             return false;
         }
 
@@ -266,5 +274,42 @@ final class TitleDumpUrlMigration
 
         // Persistence impossible (unwritable dir): keep the diagnostic.
         return false;
+    }
+
+    /**
+     * Remove every notice marker except the freshly-claimed one.
+     *
+     * phlix-anidb-057 (S-anidb-031): conservative by construction, same
+     * posture as the indexer's staging GC — canonical names only (prefix +
+     * 64 lowercase hex + `.flag`), foreign files in the cache dir are never
+     * touched, and unlink() on a planted symlink removes the link itself
+     * rather than following it. Counts-only, never paths (M-ANIDB-19), and
+     * silence on failure: this is hygiene for a file we just replaced the
+     * claim of, and a leftover sibling must never swallow the notice the
+     * fresh claim exists to carry.
+     *
+     * @param string $claimed Absolute path of the marker just created; it
+     *                        survives, its siblings do not.
+     */
+    private static function pruneSiblingNoticeMarkers(string $claimed): void
+    {
+        $dir = dirname($claimed);
+        $candidates = glob($dir . '/' . self::NOTICE_MARKER_PREFIX . '*.flag');
+
+        foreach ($candidates === false ? [] : $candidates as $path) {
+            // The hash name is the identity: the freshly-claimed marker is
+            // kept by name (a realpath compare would resolve symlinked
+            // cache-dir components and convict the claim itself), and only
+            // canonical notice names are ever touched.
+            if (basename($path) === basename($claimed)) {
+                continue;
+            }
+
+            if (preg_match('/^' . preg_quote(self::NOTICE_MARKER_PREFIX, '/') . '[0-9a-f]{64}\.flag$/', basename($path)) !== 1) {
+                continue;
+            }
+
+            @unlink($path);
+        }
     }
 }

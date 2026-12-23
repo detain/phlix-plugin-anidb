@@ -311,6 +311,17 @@ final class TitleDumpIndexer
     private const IN_FLIGHT_MARKER = 'title_index.download.lock';
 
     /**
+     * phlix-anidb-056 (S-anidb-031): age floor for orphaned
+     * `.marker-probe.<16-hex>` files in {@see
+     * garbageCollectStaleTempFiles()}. A probe lives microseconds on every
+     * healthy path ({@see cacheDirAcceptsAFile()} creates, tests, unlinks in
+     * the same breath), so anything older than an hour is crash residue by
+     * any clock — deliberately far beyond the marker's 120 s TTL, which
+     * guards LIVE staging temps, not this one-shot diagnostic file.
+     */
+    private const MARKER_PROBE_GC_SECONDS = 3600;
+
+    /**
      * {@see acquireInFlightMarker()}: this instance owns the attempt.
      */
     private const ACQUIRE_OK = 0;
@@ -2203,7 +2214,7 @@ final class TitleDumpIndexer
         // Deterministic final mode (0666 & ~umask could leave the index
         // group- or world-writable on some hosts; the content is served
         // world-readable by design but must never be world-MUTABLE).
-        @chmod($tempFile, 0644);
+        @chmod($tempFile, self::INDEX_FILE_MODE);
 
         if (!@rename($tempFile, $indexFile)) {
             // The swap failed (directory raced into read-only, disk full at
@@ -2214,7 +2225,53 @@ final class TitleDumpIndexer
             return false;
         }
 
+        // phlix-anidb-058 (S-anidb-031): the @chmod above is silent when it
+        // cannot set the mode, and the sibling staging paths in this file
+        // already re-stat after chmod — the rename arm was the asymmetric
+        // oversight. On a shared host an alternate-writable index is exactly
+        // what the 0600-ledger posture elsewhere exists to deny, so the
+        // landed inode's mode is verified and a mismatch is refused loud
+        // rather than shipped. The file itself stays: its CONTENT is the
+        // fresh index (readers lose nothing by keeping it), and the next
+        // refresh re-tries the chmod and re-verifies — deleting would turn
+        // a mode defect into a data outage.
+        if (!$this->indexModeIsClean($indexFile)) {
+            $this->logNotice(sprintf(
+                'TitleDumpIndexer: REFUSING write — the index landed at a mode other than 0%o (chmod could not set it); '
+                . 'fix ownership of title_index.json to resume title-dump updates.',
+                self::INDEX_FILE_MODE,
+            ));
+
+            return false;
+        }
+
         return true;
+    }
+
+    /**
+     * The deterministic final mode of the served index file (phlix-anidb-058).
+     *
+     * Single source for both the {@see writeIndex()} chmod and its
+     * post-rename verification, so the law cannot drift between the two.
+     * World-readable by design (the content is served), never
+     * world-MUTABLE.
+     */
+    private const INDEX_FILE_MODE = 0644;
+
+    /**
+     * Is the landed file exactly at {@see self::INDEX_FILE_MODE}?
+     *
+     * phlix-anidb-058 (S-anidb-031): a missing clock/permission reading is
+     * never evidence of a clean mode — unstatable paths convict, mirroring
+     * the GC's "a missing mtime is not staleness" posture inverted to
+     * fail-closed.
+     */
+    private function indexModeIsClean(string $path): bool
+    {
+        clearstatcache(true, $path);
+        $perms = @fileperms($path);
+
+        return is_int($perms) && (($perms & 0777) === self::INDEX_FILE_MODE);
     }
 
     /**
@@ -2226,13 +2283,20 @@ final class TitleDumpIndexer
     }
 
     /**
-     * Reclaim orphaned temporary index files (phlix-anidb-043).
+     * Reclaim orphaned temporary index files (phlix-anidb-043) and stale
+     * crash-residue probe files (phlix-anidb-056).
      *
      * A hard death between the temp write and the rename in
      * {@see writeIndex()} leaves `title_index.json.<16-hex>.tmp` in the cache
      * directory forever — nothing ever swept them. This runs on every
      * {@see downloadAndIndex()} entry: boot seeding, each throttled refresh
      * window, and CLI calls.
+     *
+     * phlix-anidb-056 (S-anidb-031): the same sweep set now covers
+     * `.marker-probe.<16-hex>` — a crash between the probe create and its
+     * unlink in {@see cacheDirAcceptsAFile()} left one file per crash, and
+     * nothing reclaimed them. Probe candidates use their own age floor
+     * ({@see MARKER_PROBE_GC_SECONDS}, an hour) rather than the marker TTL.
      *
      * Conservative by construction:
      *  - only files whose basename is EXACTLY the writeIndex temp shape (16
@@ -2283,7 +2347,39 @@ final class TitleDumpIndexer
             ));
         }
 
-        return $removed;
+        // phlix-anidb-056 (S-anidb-031): crash residue from the probe arm of
+        // cacheDirAcceptsAFile(). Same conservative shape as the temp sweep:
+        // canonical names only (16 lowercase hex — foreign `.marker-probe.*`
+        // is not ours to touch), age floor of MARKER_PROBE_GC_SECONDS, an
+        // unstatable or future-dated file is kept, unlink never follows a
+        // planted symlink, and the log stays counts-only (M-ANIDB-19).
+        $probesSwept = 0;
+        $probes = glob($this->cacheDir . '/.marker-probe.*');
+
+        foreach ($probes === false ? [] : $probes as $path) {
+            if (preg_match('/^\.marker-probe\.[0-9a-f]{16}$/', basename($path)) !== 1) {
+                continue;
+            }
+
+            $mtime = @filemtime($path);
+            if (!is_int($mtime) || ($now - $mtime) <= self::MARKER_PROBE_GC_SECONDS) {
+                continue;
+            }
+
+            if (@unlink($path)) {
+                ++$probesSwept;
+            }
+        }
+
+        if ($probesSwept > 0) {
+            $this->logNotice(sprintf(
+                'TitleDumpIndexer: swept %d stale marker-probe file(s) older than %d seconds.',
+                $probesSwept,
+                self::MARKER_PROBE_GC_SECONDS,
+            ));
+        }
+
+        return $removed + $probesSwept;
     }
 
     /**

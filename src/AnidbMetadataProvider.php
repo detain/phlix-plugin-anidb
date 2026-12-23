@@ -93,6 +93,27 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
      */
     private const METADATA_MEMO_EVICT_DIVISOR = 10;
 
+    /** Seconds a memoised findAidByTitle() positive (title → AID) is served. */
+    private const TITLE_AID_MEMO_TTL_SECONDS = 60;
+
+    /**
+     * Seconds a memoised findAidByTitle() CONFIDENT NEGATIVE is served
+     * (S-anidb-013): strictly shorter than the positive TTL. The server
+     * answering "no match for this title" is the weaker claim — AniDB
+     * registers new anime daily — so a miss re-checks sooner than a hit
+     * re-reads.
+     */
+    private const TITLE_AID_MEMO_NEG_TTL_SECONDS = 15;
+
+    /** Upper bound on memoised titles; on overflow the oldest entries are evicted. */
+    private const TITLE_AID_MEMO_MAX_ENTRIES = 256;
+
+    /**
+     * Insertion-order eviction step on overflow — same anidb-060 law as
+     * {@see METADATA_MEMO_EVICT_DIVISOR}, applied to the title→AID memo.
+     */
+    private const TITLE_AID_MEMO_EVICT_DIVISOR = 10;
+
     /**
      * Sane ceiling on ANIMEDESC part packets (phlix-anidb-037). Real AniDB
      * synopses split into a handful of parts at most; a larger count column
@@ -286,6 +307,25 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
      * @var array<int, array{expires: float, data: array<string, mixed>}>
      */
     private array $metadataMemo = [];
+
+    /**
+     * Per-instance, per-title memo of findAidByTitle() bridge results
+     * (S-anidb-013 / review anidb-015).
+     *
+     * Every file in a folder resolves the SAME extracted title, and each
+     * miss on the title-dump leg used to pay a fresh paced `ANIME aname=`
+     * round trip. A hit carries its AID; a CONFIDENT negative (the server
+     * answered and no match followed) carries null under a strictly shorter
+     * TTL — "no match today" is the weaker claim. Transport failures (a
+     * null reply, a malformed 230 column) never enter the memo, so the next
+     * call retries: the same failures-are-retried law the per-AID metadata
+     * memo follows. Bounded with insertion-order eviction (anidb-060) and
+     * aged on the same {@see self::$clock} seam (phlix-anidb-033), so a
+     * resident worker never keeps a permanent title table.
+     *
+     * @var array<array-key, array{expires: float, aid: int|null}>
+     */
+    private array $titleAidMemo = [];
 
     /**
      * Clock seam for the process-local metadata memo TTL (phlix-anidb-033).
@@ -1529,16 +1569,34 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
     /**
      * Find an anime AID by title, using the title dump first then API fallback.
      *
+     * S-anidb-013 (review anidb-015): the whole bridge result rides a
+     * per-instance, bounded TTL memo on the existing clock seam (see
+     * {@see self::$titleAidMemo}). N files sharing one title cost at most one
+     * `ANIME aname=` exchange per TTL window. Positives (a dump hit or a
+     * parsed 230 match) live TITLE_AID_MEMO_TTL_SECONDS; a confident
+     * negative — the server answered and no match followed — lives the
+     * strictly shorter TITLE_AID_MEMO_NEG_TTL_SECONDS. Failures are never
+     * memoised, so the next call retries.
+     *
      * @param string $title Anime title to search for.
      *
      * @return int|null AniDB AID or null if not found.
      */
     private function findAidByTitle(string $title): ?int
     {
+        $now = ($this->clock)();
+        $memo = $this->titleAidMemo[$title] ?? null;
+        if ($memo !== null && $memo['expires'] > $now) {
+            return $memo['aid'];
+        }
+        unset($this->titleAidMemo[$title]);
+
         // Try title dump first (fast, no API quota cost)
         if ($this->settings['use_title_dump'] && $this->titleDumpManager !== null) {
             $aid = $this->titleDumpManager->search($title);
             if ($aid !== null) {
+                $this->memoizeTitleAid($title, $aid, self::TITLE_AID_MEMO_TTL_SECONDS, $now);
+
                 return $aid;
             }
         }
@@ -1547,6 +1605,8 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
         $response = $this->sendCommand('ANIME aname=' . urlencode($title) . '&amask=' . self::DEFAULT_ANIME_MASK);
 
         if ($response === null) {
+            // Timeout / cooldown decline: not a verdict — never memoised, so
+            // the next call retries (the failures-are-retried law).
             return null;
         }
 
@@ -1556,10 +1616,47 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
             // shared M-ANIDB-16 boundary law (digit + length + ceiling) before
             // becoming the aid echoed into the next `ANIME aid=` — a spoofed
             // 230 frame can never overflow or inject that command leg.
-            return AnimeResponseParser::aidFromDigitColumn($matches[1]);
+            $aid = AnimeResponseParser::aidFromDigitColumn($matches[1]);
+            if ($aid !== null) {
+                $this->memoizeTitleAid($title, $aid, self::TITLE_AID_MEMO_TTL_SECONDS, $now);
+
+                return $aid;
+            }
+
+            // A 230 whose column fails the boundary law is malformed data,
+            // not a confident "no match": pinning a negative for a TTL
+            // window on the strength of a spoofed reply is not earned.
+            return null;
         }
 
+        // The server answered and no match followed — a CONFIDENT negative,
+        // memoised on the shorter TTL so a newly registered anime heals
+        // sooner than a stale positive would.
+        $this->memoizeTitleAid($title, null, self::TITLE_AID_MEMO_NEG_TTL_SECONDS, $now);
+
         return null;
+    }
+
+    /**
+     * Bounded write into the title→AID memo (S-anidb-013): on overflow the
+     * oldest 1/TITLE_AID_MEMO_EVICT_DIVISOR is dropped — the same anidb-060
+     * law the per-AID metadata memo follows, because a flush-all at the cap
+     * makes every fresh entry re-pay the paced exchange it had just saved.
+     *
+     * @param int|null $aid        The resolved AID, or null for a confident negative.
+     * @param int      $ttlSeconds Positive or negative TTL, per the caller's claim.
+     * @param float    $now        The caller's clock-seam reading.
+     */
+    private function memoizeTitleAid(string $title, ?int $aid, int $ttlSeconds, float $now): void
+    {
+        if (count($this->titleAidMemo) >= self::TITLE_AID_MEMO_MAX_ENTRIES) {
+            $evict = max(1, (int) ceil(self::TITLE_AID_MEMO_MAX_ENTRIES / self::TITLE_AID_MEMO_EVICT_DIVISOR));
+            $this->titleAidMemo = array_slice($this->titleAidMemo, $evict, null, true);
+        }
+        $this->titleAidMemo[$title] = [
+            'expires' => $now + $ttlSeconds,
+            'aid'     => $aid,
+        ];
     }
 
     // -------------------------------------------------------------------------

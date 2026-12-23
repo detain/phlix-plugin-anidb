@@ -365,6 +365,70 @@ DAT;
     }
 
     // -------------------------------------------------------------------------
+    // mebibytes() — locale-independent float rendering (review anidb-042)
+    // -------------------------------------------------------------------------
+
+    /**
+     * S-anidb-039 r1 [minor]: the %.1F fix was invisible to the suite —
+     * under the C locale '%.1f' and '%.1F' render byte-identically, so a
+     * revert kept everything green. Two arms guard it: a source pin that
+     * catches a revert on ANY host, and a behavioral arm proving the dot
+     * separator survives a comma-decimal LC_NUMERIC where such a locale is
+     * installed (skipped silently where none is — the source pin covers).
+     */
+    public function test_mebibytes_float_arm_is_locale_independent(): void
+    {
+        $method = new \ReflectionMethod(TitleDumpIndexer::class, 'mebibytes');
+
+        // Arm 1 (source pin): the float branch must use the uppercase-F
+        // (locale-independent) conversion; no lowercase-f float format may
+        // appear anywhere in the method body.
+        $lines = file((string) $method->getFileName());
+        $this->assertIsArray($lines, 'cannot read the TitleDumpIndexer source for the format pin');
+        $body = implode('', array_slice(
+            $lines,
+            $method->getStartLine() - 1,
+            $method->getEndLine() - $method->getStartLine() + 1,
+        ));
+        $this->assertStringContainsString(
+            '%.1F',
+            $body,
+            'mebibytes() float arm no longer uses the locale-independent %.1F format (anidb-042)',
+        );
+        $this->assertDoesNotMatchRegularExpression(
+            '/%[0-9]*\.?[0-9]*f/',
+            $body,
+            'mebibytes() must carry no machine-facing lowercase-f float format (anidb-042 census)',
+        );
+
+        // Arm 2 (behavioral): under a comma-decimal locale the rendered
+        // separator must stay a dot. Only assertable where such a locale
+        // exists on the host; arm 1 guards everywhere else.
+        $previous = setlocale(LC_NUMERIC, '0');
+        $applied = null;
+        foreach (['de_DE.UTF-8', 'de_DE', 'de_DE@euro', 'fr_FR.UTF-8', 'nl_NL.UTF-8', 'German_Germany.1252'] as $candidate) {
+            if (setlocale(LC_NUMERIC, $candidate) !== false) {
+                $applied = $candidate;
+                break;
+            }
+        }
+
+        try {
+            if ($applied !== null) {
+                $this->assertSame(
+                    '16.0 MiB',
+                    $method->invoke(null, TitleDumpIndexer::MAX_DOWNLOAD_BYTES + 1),
+                    "mebibytes() rendered a locale-dependent separator under $applied",
+                );
+            }
+        } finally {
+            if ($previous !== false) {
+                setlocale(LC_NUMERIC, $previous);
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
     // downloadAndIndex() — integration via mocked HTTP client
     // -------------------------------------------------------------------------
 

@@ -1688,10 +1688,12 @@ final class TitleDumpIndexer
 
         return $bytes % $mib === 0
             ? sprintf('%d MiB', intdiv($bytes, $mib))
-            // Review anidb-042: %.1F, not %.1f — the uppercase F is the
-            // locale-independent float format, so the cap-refusal line prints
-            // "16.0 MiB" on a de_DE host too (lowercase %f would render the
-            // locale decimal comma and break log-stable parsing).
+            // Review anidb-042 / S-anidb-039: uppercase-F conversion, never
+            // the lowercase form — the uppercase one is locale-independent,
+            // so the cap-refusal line prints "16.0 MiB" on a de_DE host too
+            // (the lowercase form renders the locale decimal comma and
+            // breaks log-stable parsing). Pinned by
+            // test_mebibytes_float_arm_is_locale_independent().
             : sprintf('%.1F MiB', $bytes / $mib);
     }
 
@@ -2287,8 +2289,11 @@ final class TitleDumpIndexer
                 // (phlix-anidb-040): hrtime, not time().
                 $elapsedSeconds = (hrtime(true) - $startNs) / 1_000_000_000;
 
+                // Census anidb-042 (S-anidb-039): uppercase-F, the locale-
+                // independent float conversion — this deadline line is log
+                // output and must keep a dot separator on comma-locale hosts.
                 self::notice(sprintf(
-                    'TitleDumpIndexer: dump fetch over %s hit its %d s wall-clock deadline after %.3f s — no response; settling the attempt as failed.',
+                    'TitleDumpIndexer: dump fetch over %s hit its %d s wall-clock deadline after %.3F s — no response; settling the attempt as failed.',
                     self::hostForLog($url),
                     self::HTTP_TIMEOUT_SECONDS,
                     $elapsedSeconds,

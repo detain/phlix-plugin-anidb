@@ -975,8 +975,12 @@ final class UdpClient
 
         $this->authRetryNotBefore = $now + $window;
 
+        // Census anidb-042 (S-anidb-039): uppercase-F float format. With
+        // zero decimals the rendering is byte-identical to the lowercase
+        // form for any finite window (min() caps it at AUTH_COOLDOWN_MAX_SEC),
+        // but the machine-facing float-format census must return zero for src/.
         $this->logNotice(sprintf(
-            'AniDB: %s — sends suspended for %.0f s (do not retry within cooldown).',
+            'AniDB: %s — sends suspended for %.0F s (do not retry within cooldown).',
             $reason,
             $window
         ));

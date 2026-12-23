@@ -248,6 +248,12 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
      * state must not shadow what the admin just typed. The pair stamp forces
      * a rebuild whenever the resolved credentials change — the cooldown
      * ledger then belongs to the credential context that earned it.
+     *
+     * A press that SETTLES on success closes it on the spot (phlix-anidb-052):
+     * the outcome is captured, so its second source port must not idle bound
+     * until a credential change or {@see onDisable()}. An AUTH refusal is the
+     * deliberate exception — the cooldown armed inside the client has to
+     * survive to the next press on this instance.
      */
     private ?UdpClient $credentialTestSession = null;
 
@@ -1309,9 +1315,13 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
      * AUTH refusals deliberately keep the ladder client alive so its
      * cooldown window covers the NEXT press arriving at the same provider
      * instance (the retry-within-cooldown refusal applies to the button
-     * exactly as to automated traffic); only an unexpected Throwable resets
-     * it, because its socket state is then unknowable. Hosts that rebuild
-     * the provider per press miss that per-instance cooldown — the shared
+     * exactly as to automated traffic); an unexpected Throwable resets it,
+     * because its socket state is then unknowable, and a press that SETTLES
+     * on success closes it on the spot (phlix-anidb-052) — the outcome is
+     * captured and a success arms no cooldown, so nothing is left to
+     * persist: the ladder's second source port is released instead of
+     * idling bound until a credential change or onDisable(). Hosts that
+     * rebuild the provider per press miss the refusal cooldown — the shared
      * ledger is what protects the wire there, because every rebuilt
      * ladder's packet reserves its spacing against every other AniDB
      * datagram this host sends.
@@ -1321,10 +1331,11 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
      *     empty (and fall back) with the ctor's standard error_log line.
      * @param UdpClientInterface|null $transport Seam for tests: a fake raw
      *     transport to run the ladder on. Read when the ladder client is
-     *     BUILT (first press, or a press whose resolved credentials differ
-     *     from the last press's) and carried by the ladder client persisted
-     *     within this provider instance after that — pass it on every press
-     *     for clarity. Null in production.
+     *     BUILT (first press, a press whose resolved credentials differ
+     *     from the last press's, or any press after a previous one settled
+     *     on success — that closes the client) and carried by the ladder
+     *     client persisted within this provider instance after that — pass
+     *     it on every press for clarity. Null in production.
      * @param WaiterInterface|null $waiter Seam for tests; production builds
      *     the ladder on the provider's own waiter.
      * @param (callable(): float)|null $clock Seam for tests: drives the
@@ -1475,6 +1486,16 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
                 $logoutFailure->getMessage(),
             ));
         }
+
+        // phlix-anidb-052: the press has SETTLED and its outcome is captured,
+        // so the ladder's second source port is released here rather than
+        // idling bound until a credential change or onDisable(). close() is
+        // the belt for a failed LOGOUT above (sessionKey still live → it
+        // retries the courtesy packet and swallows any throw), and clearing
+        // the credential stamp means the next press rebuilds — the cooldown
+        // ledger only ever matters after a REFUSAL, and a settled success
+        // armed none.
+        $this->closeCredentialTestSession();
 
         return [
             'success' => true,

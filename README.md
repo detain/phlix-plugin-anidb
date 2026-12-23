@@ -124,6 +124,18 @@ one here, and forwards the form's settings map to
   press per 4 s — repeated clicks there are answered with a throttled or
   `AUTH suppressed: … do not retry within cooldown` refusal instead of more
   datagrams.
+- **Owns a second source port only while a press is open.** The live lookup
+  session binds local UDP port 9001 (sliding forward across an 8-port bind
+  window if that exact port is taken); the ladder asks for the same
+  preference, so while the live session holds 9001 the ladder binds 9002 —
+  AniDB sees two source ports for one client, the ban-attribution hazard the
+  protocol notes below warn about. The window's exact bounds: it **opens**
+  when a press builds the ladder client and **closes** the moment the press
+  settles — a success closes the transport (port unbound) before the result
+  is returned. The one retained window is an AUTH **refusal**: the ladder
+  stays bound so its cooldown ledger survives to the next press on the same
+  provider instance, and is released on the next settled press, when the
+  credentials change, or on disable (phlix-anidb-052).
 - **Costs 2–3 paced packets**: the `ENCRYPT` handshake plus `AUTH`, and on
   success a closing `LOGOUT` (the session would otherwise age out after idle).
 - **Reports a structured outcome, never an exception**: success reads `AniDB
@@ -347,7 +359,7 @@ operator should plan around (all of it is pinned by the constants in
 - **Client registration**: the shipped `client=phlix` identity is not registered with AniDB, so `AUTH` is refused with `504 CLIENT BANNED` — live UDP lookup does not work until registration lands (see "Upstream status")
 - **Flood protection**: minimum 4 seconds between EVERY packet — commands, `AUTH`, `PING` and `LOGOUT` alike; AniDB's short-term "first 5 packets" allowance is deliberately unused (no burst counter). With the shared pacing ledger wired the slot is reserved host-wide, not per process
 - **Session**: valid 35 minutes; keep-alive via a lazy `PING` before the next command once idle ~30 min (never on a timer; the server answers a bare `PING` with `300 PONG`)
-- **Flood ban**: reusing the same local UDP port is critical to avoid IP-level bans
+- **Flood ban**: reusing the same local UDP port is critical to avoid IP-level bans; the admin credential test is the one deliberate second-port window, bounded in "Testing credentials" above
 - **Field coverage**: the ANIME amask in use (`00f0f0f0000000`) returns titles, episode/date and rating fields only — AniDB's category/genre tags are not part of that response, so `genres` is structurally always empty (deriving real genres would additionally require vote/weight filtering over the tag cloud)
 
 ### Network egress

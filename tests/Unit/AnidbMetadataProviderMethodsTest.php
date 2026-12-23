@@ -921,12 +921,17 @@ final class AnidbMetadataProviderMethodsTest extends TestCase
      * leave in the same second, so the 4 s gate reserves more than the
      * 1 s budget allows and the packet (and its session cleanup) is
      * skipped locally. The gate-open arm of LOGOUT is pinned by
-     * {@see AnidbUdpRetryAndOriginTest}.
+     * {@see AnidbUdpRetryAndOriginTest}. phlix-anidb-052: settling closes
+     * the ladder — the transport is released (port unbound) as the outcome
+     * is captured, not retained until a credential change or onDisable().
      */
     public function test_test_credentials_round_trips_auth_and_declines_the_budgeted_logout(): void
     {
         $ladder = self::credentialTestScaffold(
-            ['200 SESSIONKEY LOGIN ACCEPTED', '203 LOGGED OUT'],
+            // The '203 LOGGED OUT' era of the pre-phlix-anidb-050 ladder is
+            // gone: the courtesy LOGOUT is budget-declined, so every scripted
+            // reply here is an AUTH answer — one per press.
+            ['200 SESSIONKEY LOGIN ACCEPTED', '200 SESSIONKEY LOGIN ACCEPTED'],
         );
 
         $provider = new AnidbMetadataProvider(
@@ -951,7 +956,24 @@ final class AnidbMetadataProviderMethodsTest extends TestCase
         $this->assertStringNotContainsString('stored.key', $ladder['transport']->sent[0]);
         // phlix-anidb-050: the LOGOUT courtesy packet is declined before
         // the wire and before the ledger, but the session is cleared.
-        $this->assertFalse($ladder['transport']->closed);
+        // phlix-anidb-052: the settled press closes the transport anyway —
+        // close() is the belt for the locally-cleared session, so the
+        // ladder's second source port never outlives the outcome capture.
+        $this->assertTrue($ladder['transport']->closed);
+
+        // The credential stamp cleared with the client: a repeat press of
+        // the SAME pair rebuilds (a fresh open) instead of resurrecting the
+        // closed ladder. Past the per-press floor so the throttle arm stays
+        // out of the way.
+        $ladder['state']->t = 1005.0;
+        $repeat = $provider->testCredentials(
+            ['username' => 'typed.user', 'api_key' => 'typed.key'],
+            $ladder['transport'],
+            $ladder['waiter'],
+            $ladder['clock'],
+        );
+        $this->assertTrue($repeat['success']);
+        $this->assertSame(2, $ladder['transport']->openCount, 'the settled close forces a rebuild on the next press');
     }
 
     /**
@@ -1121,14 +1143,17 @@ final class AnidbMetadataProviderMethodsTest extends TestCase
 
     /**
      * Disabling the plugin tears down BOTH sockets — the live session and the
-     * credential ladder — so no bound UDP port outlives the plugin.
+     * credential ladder — so no bound UDP port outlives the plugin. The press
+     * here is a REFUSAL: that is the one window in which the ladder is
+     * deliberately retained (its cooldown must survive to the next press),
+     * so this is the arm onDisable() still has to close. A settled success
+     * closes the ladder on the spot (phlix-anidb-052) and is pinned in
+     * {@see test_test_credentials_round_trips_auth_and_declines_the_budgeted_logout}.
      */
     public function test_on_disable_closes_the_credential_test_ladder(): void
     {
         $live = self::credentialTestScaffold([]);
-        $ladder = self::credentialTestScaffold(
-            ['200 SESSIONKEY LOGIN ACCEPTED', '203 LOGGED OUT'],
-        );
+        $ladder = self::credentialTestScaffold(['500 LOGIN FAILED']);
 
         $provider = new AnidbMetadataProvider(
             ['username' => 'stored.user', 'api_key' => 'stored.key', 'use_title_dump' => false, 'title_dump_url' => 'http://example.com/anime-titles.dat.gz'],
@@ -1137,12 +1162,13 @@ final class AnidbMetadataProviderMethodsTest extends TestCase
         );
 
         $result = $provider->testCredentials([], $ladder['transport'], $ladder['waiter'], $ladder['clock']);
-        $this->assertTrue($result['success']);
+        $this->assertFalse($result['success']);
+        $this->assertFalse($ladder['transport']->closed, 'a refused press keeps the ladder alive for its cooldown');
 
         $provider->onDisable();
 
         $this->assertTrue($live['transport']->closed, 'the live session socket is closed on disable');
-        $this->assertTrue($ladder['transport']->closed, 'the credential ladder is closed on disable too');
+        $this->assertTrue($ladder['transport']->closed, 'the retained credential ladder is closed on disable too');
     }
 
     /**

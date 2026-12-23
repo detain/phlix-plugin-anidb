@@ -631,10 +631,15 @@ PHP;
         $this->assertNotFalse($proc, 'could not start the ledger decoy');
 
         $deadline = microtime(true) + 5.0;
-        while (!file_exists($readyPath)) {
-            $this->assertLessThan($deadline, microtime(true), 'decoy never acquired the ledger lock');
+        $acquired = file_exists($readyPath);
+        while (!$acquired) {
+            if (microtime(true) >= $deadline) {
+                break;
+            }
             usleep(5_000);
+            $acquired = file_exists($readyPath);
         }
+        $this->assertTrue($acquired, 'decoy never acquired the ledger lock before the deadline');
 
         return ['proc' => $proc, 'files' => [$scriptPath, $readyPath]];
     }

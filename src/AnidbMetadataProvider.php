@@ -506,7 +506,19 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
             // A live re-delivery replaced the default-path session while the
             // old one was connected: retire it and let the next lookup
             // reconnect lazily under the newly delivered settings.
-            $previousSession->close();
+            // S-anidb-015 (review phlix-anidb-017): the retire is best-effort
+            // — a half-dead transport surfacing through close() must not
+            // abort the intake with the lazy-connect stamp still true, which
+            // would send the next lookup into the replaced session. Same law
+            // closeCredentialTestSession() honors (phlix-anidb-053).
+            try {
+                $previousSession->close();
+            } catch (\Throwable $failure) {
+                $this->logNotice(sprintf(
+                    'AnidbMetadataProvider::applySettings: retired session close failed: %s — reconnecting lazily under the delivered settings.',
+                    $failure->getMessage(),
+                ));
+            }
             $this->connected = false;
         }
     }
@@ -1066,7 +1078,20 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
         // clock. Same law the neighbouring comment states for the ladder:
         // it must not outlive the plugin it belongs to.
         TitleDumpIndexer::cancelDeferredDownloads();
-        $this->udpSession->close();
+        // S-anidb-015 (review phlix-anidb-017): the main-session close is
+        // belt-wrapped like the ladder's — a half-dead transport surfacing
+        // through close() must never abort onDisable() with the lazy-connect
+        // stamp set, the ladder alive, and the deregistered adapter still
+        // memoized. The failure is reported once; the rest of the teardown
+        // runs regardless (the phlix-anidb-053 law stated above).
+        try {
+            $this->udpSession->close();
+        } catch (\Throwable $failure) {
+            $this->logNotice(sprintf(
+                'AnidbMetadataProvider::onDisable: session close failed: %s — remaining teardown steps still run.',
+                $failure->getMessage(),
+            ));
+        }
         // phlix-anidb-029: the credential-test ladder is a socket too — it
         // must not outlive the plugin it belongs to.
         $this->closeCredentialTestSession();

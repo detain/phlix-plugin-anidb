@@ -480,16 +480,39 @@ final class UdpClient
     /**
      * Close the UDP transport and clear session.
      *
+     * S-anidb-015 (review phlix-anidb-017): exception-safe teardown. LOGOUT
+     * is a courtesy packet (phlix-anidb-050), so a throw from it is swallowed
+     * with one degradation notice and the session state is cleared by the
+     * belt — a half-dead transport must never strand the socket or keep the
+     * ANI-S23 election lock held past close(). A transport->close() failure
+     * still propagates (the provider call sites belt-wrap this method), but
+     * the finally belt guarantees the stamp clears and the coordinator is
+     * released before it does. Mirrors the law the sibling
+     * AnidbMetadataProvider::closeCredentialTestSession() already honors.
+     *
      * @return void
      */
     public function close(): void
     {
         if ($this->sessionKey !== null) {
-            $this->logout();
+            try {
+                $this->logout();
+            } catch (\Throwable $failure) {
+                $this->sessionKey = null;
+                $this->lastActivityTime = null;
+                $this->logNotice(sprintf(
+                    'AniDB: UdpClient::close: LOGOUT failed: %s — session cleared locally, transport closed anyway.',
+                    $failure->getMessage(),
+                ));
+            }
         }
-        $this->transport->close();
-        $this->transportOpen = false;
-        $this->coordinator?->release();
+
+        try {
+            $this->transport->close();
+        } finally {
+            $this->transportOpen = false;
+            $this->coordinator?->release();
+        }
     }
 
     /**

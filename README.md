@@ -39,18 +39,21 @@ expectation; the title dump is currently the whole working surface.
 
 ## Install
 
-The plugin is unsigned by design. Install via the Phlix admin UI:
+Install **AniDB from the plugin catalog** — the supported default path. The
+official [`detain/phlix-plugins`](https://github.com/detain/phlix-plugins)
+catalog (the default source on a stock Phlix server) carries a verified
+`phlix-plugin-anidb` entry — release `0.4.1`, pinned by commit `ref` +
+`artifactSha256` — so the install clears the host's default-deny supply-chain
+gate with no override. The plugin ships unsigned; the catalog pin is what
+stands in for a signature.
 
 1. Log in to your Phlix server as an admin user (`users.is_admin = 1`).
-2. Browse to `/admin/plugins`.
-3. Paste this URL into the **Install from URL** form:
-
-   ```
-   https://raw.githubusercontent.com/detain/phlix-plugin-anidb/master/plugin.json
-   ```
-
-4. The server downloads and validates the manifest, runs `composer install --no-dev`, and stores a row in the `plugins` table.
-5. Configure your AniDB credentials in the plugin settings form:
+2. Browse to `/admin/plugins` (Settings → Plugins) and find the **AniDB** card
+   in the catalog list.
+3. Click **Install**. The server downloads the digest-pinned artifact,
+   verifies it against the catalog's `artifactSha256`, validates the manifest,
+   runs `composer install --no-dev`, and stores a row in the `plugins` table.
+4. Configure your AniDB credentials in the plugin settings form:
    - **AniDB Username**: your AniDB username
    - **AniDB UDP API Key**: the API password you set in your AniDB profile
      (Settings → Account → API), NOT your login password
@@ -60,7 +63,21 @@ The plugin is unsigned by design. Install via the Phlix admin UI:
    required (missing or empty: …)`, naming each unusable field by its form
    label. A server-side `500 LOGIN FAILED` surfaces as `AniDB AUTH failed:
    invalid "AniDB Username" or "AniDB UDP API Key" …`.
-6. Enable the plugin.
+5. Enable the plugin.
+
+**Caveat — the raw-URL door.** Pasting this repo's raw manifest URL
+(`https://raw.githubusercontent.com/detain/phlix-plugin-anidb/master/plugin.json`)
+into the **Install from URL** form is the non-default path. The host resolves
+an install URL's supply-chain pin by matching the pasted URL against a catalog
+entry's verbatim `repo` (or manifest `name`), and a raw manifest URL matches
+neither — so it arrives un-pinned and the loader refuses it by default with
+`Refusing to install unverified plugin source …`. Set
+`PHLIX_PLUGINS_ALLOW_UNVERIFIED=1` in the server process environment only when
+you deliberately want un-pinned bytes (each such install logs a warning) —
+e.g. to track this repo's master tip ahead of a catalog release. Pasting the
+repo URL itself (`https://github.com/detain/phlix-plugin-anidb`) does resolve
+the catalog pin and installs through the default gate, exactly like the
+catalog click.
 
 ### First enable without credentials
 
@@ -332,6 +349,26 @@ operator should plan around (all of it is pinned by the constants in
 - **Session**: valid 35 minutes; keep-alive via a lazy `PING` before the next command once idle ~30 min (never on a timer; the server answers a bare `PING` with `300 PONG`)
 - **Flood ban**: reusing the same local UDP port is critical to avoid IP-level bans
 - **Field coverage**: the ANIME amask in use (`00f0f0f0000000`) returns titles, episode/date and rating fields only — AniDB's category/genre tags are not part of that response, so `genres` is structurally always empty (deriving real genres would additionally require vote/weight filtering over the tag cloud)
+
+### Network egress
+
+Two literals leave the host, and neither can be proxied:
+
+- **UDP `api.anidb.net:9000`** — the AniDB API session: the `ENCRYPT`/`AUTH`
+  ladder, every command, and keep-alive `PING`.
+- **HTTPS `https://anidb.net/api/anime-titles.dat.gz`** (TCP 443) — the daily
+  title dump, or whatever `title_dump_url` names; cleartext mirrors are
+  refused by default (see "Protocol & credential posture").
+
+Name resolution is **IPv4-only**: the UDP stack sends to A records from
+`gethostbynamel()` over an `AF_INET` socket, so a host whose egress is IPv6
+only cannot reach AniDB at all. There is **no proxy support** — the plugin
+reads no `HTTP_PROXY`/`ALL_PROXY`/SOCKS setting for either path; datagrams and
+the dump fetch go straight out. Firewall and egress policy must therefore
+allow both literals from the server process: where corporate egress blocks
+outbound UDP :9000, the UDP surface degrades as "Upstream status" describes
+(title-dump-only operation), and where it blocks the HTTPS fetch, the offline
+index stays stale or empty.
 
 ### Protocol & credential posture
 

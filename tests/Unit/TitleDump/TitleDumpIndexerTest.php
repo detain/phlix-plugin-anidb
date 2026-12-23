@@ -1149,6 +1149,93 @@ DAT;
         }
     }
 
+    public function test_parse_refuses_a_line_bomb_before_materializing_the_line_array(): void
+    {
+        // phlix-anidb-012: the in-loop record ceiling convicts a bloated dump
+        // only AFTER explode() has already materialized every line — the very
+        // memory the ceiling exists to protect. A line count over the
+        // pre-parse cap (LINE_CEILING_MULTIPLIER x the record ceiling) must
+        // refuse the dump wholesale on substr_count alone. The in-loop seam
+        // returns the same [] for this shape, so the LOG DISCRIMINATES which
+        // arm convicted: the pre-parse message must appear and the in-loop
+        // 'ceiling breached at record' message must not.
+        $tmpDir = sys_get_temp_dir() . '/title_dump_test_' . uniqid();
+        mkdir($tmpDir, 0755, true);
+        $logFile = $tmpDir . '/stderr.log';
+        $restoreLog = $this->sinkErrorLog($logFile);
+
+        try {
+            $indexer = new TitleDumpIndexer('/tmp/cache', 'https://example.com/anime-titles.dat.gz');
+            $method = new \ReflectionMethod(TitleDumpIndexer::class, 'parseWithRecordCeiling');
+
+            // 9 legal-shape lines against ceiling 2: pre-parse cap 2 x 4 = 8,
+            // so the line count alone convicts; without the guard the in-loop
+            // ceiling would convict instead, at record 3, after the explode.
+            $result = $method->invoke($indexer, str_repeat("1|main|en|Zaphod\n", 9), 2);
+
+            $this->assertSame([], $result, 'a line count over the pre-parse cap must refuse the dump WHOLE');
+
+            $logged = (string) file_get_contents($logFile);
+            $this->assertStringContainsString('pre-parse cap of 8', $logged, 'the substr_count guard did not convict');
+            $this->assertStringNotContainsString(
+                'ceiling breached at record',
+                $logged,
+                'the in-loop ceiling ran, so the line array was materialized anyway'
+            );
+            $this->assertStringNotContainsString(
+                'Zaphod',
+                $logged,
+                'dump line content must not reach the log'
+            );
+        } finally {
+            $restoreLog();
+            $this->recursiveDelete($tmpDir);
+        }
+    }
+
+    public function test_parse_refuses_a_64_mib_line_bomb_without_exploding_it(): void
+    {
+        // phlix-anidb-012 acceptance, at the real ceiling: 64 MiB of short
+        // junk lines — the maximal body MAX_DECOMPRESSED_BYTES admits — is
+        // ~13.4M lines against the 4 x MAX_RECORDS pre-parse cap, and must
+        // refuse wholesale WITHOUT materializing the array. The peak-memory
+        // pin rides on that claim: explode() of this fixture adds >1 GB of
+        // emalloc working set; the substr_count guard adds kilobytes.
+        $tmpDir = sys_get_temp_dir() . '/title_dump_test_' . uniqid();
+        mkdir($tmpDir, 0755, true);
+        $logFile = $tmpDir . '/stderr.log';
+        $restoreLog = $this->sinkErrorLog($logFile);
+
+        try {
+            $indexer = new TitleDumpIndexer('/tmp/cache', 'https://example.com/anime-titles.dat.gz');
+
+            $junk = str_repeat("junk\n", intdiv(TitleDumpIndexer::MAX_DECOMPRESSED_BYTES, 5));
+            $this->assertLessThanOrEqual(
+                TitleDumpIndexer::MAX_DECOMPRESSED_BYTES,
+                strlen($junk),
+                'fixture must sit inside the byte caps so the line ceiling is the sole convict'
+            );
+
+            $peakBefore = memory_get_peak_usage();
+            $result = $indexer->parse($junk);
+            $peakGrowth = memory_get_peak_usage() - $peakBefore;
+
+            $this->assertSame([], $result);
+            $this->assertLessThan(
+                16 * 1024 * 1024,
+                $peakGrowth,
+                'the refusal must come from the pre-parse line count, not from an exploded array'
+            );
+
+            $logged = (string) file_get_contents($logFile);
+            $this->assertStringContainsString('pre-parse cap', $logged);
+            $this->assertStringNotContainsString('junk', $logged, 'dump line content must not reach the log');
+        } finally {
+            $restoreLog();
+            $this->recursiveDelete($tmpDir);
+        }
+    }
+
     public function test_download_refuses_a_dump_breaching_the_record_ceiling_end_to_end(): void
     {
         // Full chain under the REAL ceiling: valid gzip, every byte cap

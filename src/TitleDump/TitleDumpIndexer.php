@@ -118,6 +118,22 @@ final class TitleDumpIndexer
     public const MAX_RECORDS = 1_000_000;
 
     /**
+     * Headroom factor of the pre-parse line-count guard (phlix-anidb-012).
+     *
+     * The {@see self::MAX_RECORDS} ceiling lives INSIDE the parse loop, so it
+     * convicts only after explode() has already materialized every line of
+     * the bomb — the very memory the ceiling exists to protect (64 MiB of
+     * short junk lines is ~13.4M zvals). A legal record is always one line,
+     * so a body whose raw line count exceeds the record ceiling times this
+     * multiplier can never become a legitimate index: refuse it wholesale on
+     * a substr_count over the raw string, before the split. The multiplier
+     * keeps the guard strictly LOOSER than the in-loop ceiling (which counts
+     * accepted records, not lines, and the loop also drops comments, blanks
+     * and malformed rows), so nothing the loop would accept is refused here.
+     */
+    public const LINE_CEILING_MULTIPLIER = 4;
+
+    /**
      * Wall-clock budget handed to the dump HTTP client, in seconds.
      */
     public const HTTP_TIMEOUT_SECONDS = 60;
@@ -1795,6 +1811,29 @@ final class TitleDumpIndexer
      */
     private function parseWithRecordCeiling(string $content, int $recordCeiling): array
     {
+        // phlix-anidb-012: count the lines BEFORE splitting them. The in-loop
+        // ceiling below is the acceptance law, but it convicts only after
+        // explode() has already paid for the whole line array — which is the
+        // exact memory this step exists to protect. A legal record is one
+        // line, so a raw line count past the ceiling times the headroom
+        // multiplier cannot become a legitimate index: refuse wholesale,
+        // loudly, on substr_count alone. The content itself never reaches the
+        // log (untrusted dump data, same law as the per-line refusals).
+        $lineCeiling = $recordCeiling * self::LINE_CEILING_MULTIPLIER;
+        $lineCount = substr_count($content, "\n");
+
+        if ($lineCount > $lineCeiling) {
+            $this->logNotice(sprintf(
+                'TitleDumpIndexer: REFUSING the dump before parse — it carries %d lines over the pre-parse cap of %d (%d records x %d headroom); the line array is never materialized and nothing is written.',
+                $lineCount,
+                $lineCeiling,
+                $recordCeiling,
+                self::LINE_CEILING_MULTIPLIER,
+            ));
+
+            return [];
+        }
+
         $lines = explode("\n", trim($content));
         $grouped = [];
         $refusedAidLines = 0;

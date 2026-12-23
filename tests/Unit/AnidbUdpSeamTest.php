@@ -369,6 +369,93 @@ final class AnidbUdpSeamTest extends TestCase
         $this->assertFalse($method->invoke($client));
     }
 
+    /**
+     * phlix-anidb-047: the flood gate's "never sent" state must be an
+     * explicit null, not the 0.0 sentinel. The sentinel was a
+     * boot-relative lie: elapsed was measured against the clock's zero
+     * point (monotonic uptime), so the first send passed the gate by
+     * accident on long-lived hosts — the claim was untestable in either
+     * direction, and on a host younger than one flood interval it would
+     * have paid a phantom wait.
+     */
+    public function test_last_send_stamp_is_null_until_the_first_packet_leaves(): void
+    {
+        $client = $this->makeUdpClient(new FakeUdpClient([]), new NoOpWaiter());
+
+        $value = (new \ReflectionProperty(UdpClient::class, 'lastSendTimestamp'))->getValue($client);
+
+        $this->assertNull($value, 'never-sent must be null, not a 0.0 sentinel (phlix-anidb-047)');
+    }
+
+    /**
+     * phlix-anidb-047: the first send skips the pacing gate explicitly at
+     * ANY clock reading — including a monotonic clock younger than one
+     * flood interval (host uptime < 4 s), where the old 0.0 sentinel
+     * computed `4.0 - (1.0 - 0.0)` = a 3 s phantom wait behind the boot
+     * AUTH. The second packet still pays the full interval: skipping the
+     * gate is about "never sent", not about the first packet being free.
+     */
+    public function test_boot_send_skips_the_flood_gate_explicitly_on_a_young_clock(): void
+    {
+        $udp = new FakeUdpClient([
+            '200 K1 LOGIN ACCEPTED',   // AUTH reply
+            "230 ANIME\n1|data",       // ANIME reply
+        ]);
+        $clock = new FakePacingClock(1.0); // uptime shorter than one flood interval
+        $waiter = new NoOpWaiter();
+
+        $client = $this->makeUdpClient($udp, $waiter, [$clock, 'read']);
+        $client->sendCommand('ANIME aid=1');
+
+        // AUTH (first send, never-sent stamp) pays nothing; ANIME pays the
+        // full interval behind it. The old sentinel would have produced
+        // [3.0, 4.0] — a phantom wait for a packet with no predecessor.
+        $this->assertSame([4.0], $waiter->waits, 'only the second packet may wait (phlix-anidb-047)');
+    }
+
+    /**
+     * phlix-anidb-049: a PING that gets no reply must not stamp session
+     * activity. The old code stamped unconditionally after attempting the
+     * send, so one dropped keep-alive packet suppressed the next ping for
+     * a full interval on a possibly-dead session — converting a single
+     * lost datagram into a long unverified window that the 506 re-auth
+     * ladder then paid for mid-lookup. needsKeepAlive() is the
+     * observable: it stays true until a PING actually hears back.
+     */
+    public function test_ping_stamps_activity_only_when_the_reply_arrives(): void
+    {
+        $udp = new FakeUdpClient([
+            '200 K1 LOGIN ACCEPTED', // AUTH
+            null,                    // first PING: dropped, no reply
+            '300 PONG',              // second PING: answered
+        ]);
+        $clock = new FakePacingClock(100_000.0);
+        $client = $this->makeUdpClient($udp, new NoOpWaiter(), [$clock, 'read']);
+        $client->authenticate();
+
+        $reflection = new \ReflectionClass($client);
+        $needsKeepAlive = $reflection->getMethod('needsKeepAlive');
+        $ping = $reflection->getMethod('ping');
+
+        $this->assertFalse($needsKeepAlive->invoke($client), 'fresh session: no keep-alive due');
+
+        // Age the session exactly one PING interval (PING_INTERVAL_SEC = 1800).
+        $clock->advance(1800.0);
+        $this->assertTrue($needsKeepAlive->invoke($client), 'interval elapsed: keep-alive due');
+
+        $ping->invoke($client); // dropped PING — udpSend returns null
+        $this->assertTrue(
+            $needsKeepAlive->invoke($client),
+            'a PING with no reply must not stamp activity (phlix-anidb-049)'
+        );
+
+        $ping->invoke($client); // answered PING — "300 PONG"
+        $this->assertFalse(
+            $needsKeepAlive->invoke($client),
+            'a PING that got a reply refreshes the activity stamp (phlix-anidb-049)'
+        );
+    }
+
     public function test_is_valid_reply_origin_accepts_correct_origin(): void
     {
         $udp = new FakeUdpClientWithOrigin(

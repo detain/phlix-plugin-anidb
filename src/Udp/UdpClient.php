@@ -185,8 +185,14 @@ final class UdpClient
 
     /**
      * Timestamp of last API command (for flood protection).
+     *
+     * phlix-anidb-047: null means "never sent". The old 0.0 sentinel was a
+     * boot-relative lie — elapsed measured against the clock's zero point
+     * (monotonic uptime), so the first send passed the gate by accident on
+     * long-lived hosts and would have paid a phantom wait on a young one.
+     * The gate now skips explicitly when no packet has ever left.
      */
-    private float $lastSendTimestamp = 0.0;
+    private ?float $lastSendTimestamp = null;
 
     /**
      * Clock-seam reading of last session activity (phlix-anidb-033).
@@ -790,6 +796,12 @@ final class UdpClient
     /**
      * Send a PING to keep the session alive.
      *
+     * phlix-anidb-049: the activity stamp moves only when the PING
+     * actually heard back. Stamping on an unanswered PING suppressed the
+     * next keep-alive for a full interval on a possibly-dead session —
+     * one dropped datagram became a long unverified window that the 506
+     * re-auth ladder then paid for mid-lookup.
+     *
      * @return void
      */
     private function ping(): void
@@ -802,11 +814,15 @@ final class UdpClient
         // PING is answered by a real result frame, "300 PONG" — not a 001
         // ACK-only overhead frame — so SocketUdpClient's result wait returns
         // promptly and the 10 s budget does not burn on keep-alives. The
-        // reply is still deliberately ignored here and never alters session
-        // state. (A session-bearing "PING s=<key>" was not capturable
-        // without a password; the bare form is what was observed.)
-        $this->udpSend('PING s=' . $this->sessionKey);
-        $this->lastActivityTime = ($this->clock)();
+        // reply's CONTENT is still deliberately ignored here and never
+        // alters session state; its mere arrival is what refreshes the
+        // activity stamp. (A session-bearing "PING s=<key>" was not
+        // capturable without a password; the bare form is what was
+        // observed.)
+        $reply = $this->udpSend('PING s=' . $this->sessionKey);
+        if ($reply !== null) {
+            $this->lastActivityTime = ($this->clock)();
+        }
     }
 
     /**
@@ -992,7 +1008,8 @@ final class UdpClient
      * The single choke point every packet leaves through — the flood gate
      * runs here so commands, PING, AUTH and LOGOUT all pay the minimum
      * interval. The boot AUTH is still immediate: with no previous send
-     * (lastSendTimestamp 0.0) the gate has nothing to space behind.
+     * (lastSendTimestamp null, phlix-anidb-047) the gate is skipped
+     * explicitly — nothing to space behind, at any clock reading.
      *
      * @param string $data Command string to send.
      * @param float|null $floodBudget phlix-anidb-050: when set, the gate is
@@ -1194,9 +1211,15 @@ final class UdpClient
     private function enforceFloodProtection(?float $maxWait = null): bool
     {
         $now = ($this->clock)();
-        $elapsed = $now - $this->lastSendTimestamp;
 
-        $reserved = self::FLOOD_PROTECTION_INTERVAL_SEC - $elapsed;
+        // phlix-anidb-047: null = never sent — skip the gate explicitly.
+        // The retired 0.0 sentinel measured elapsed against the clock's
+        // zero point (boot-relative uptime), so the first send passed the
+        // gate by accident on long-lived hosts and paid a phantom wait on
+        // a host younger than one interval.
+        $reserved = $this->lastSendTimestamp === null
+            ? 0.0
+            : self::FLOOD_PROTECTION_INTERVAL_SEC - ($now - $this->lastSendTimestamp);
         if ($maxWait !== null && $reserved > $maxWait) {
             // Purely-local decline: the shared ledger is never touched, so a
             // skipped courtesy packet costs other processes nothing.

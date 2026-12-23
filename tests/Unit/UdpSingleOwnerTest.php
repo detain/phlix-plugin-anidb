@@ -459,6 +459,112 @@ final class UdpSingleOwnerTest extends TestCase
     }
 
     /**
+     * phlix-anidb-008 conviction: the ledger write leg is the reservation —
+     * a slot nobody persisted must not read as pacing. A symlink at the
+     * ledger path to /dev/full proves the arm: open, flock and the fresh-read
+     * all succeed, but fwrite fails (ENOSPC). The parent ignored the return
+     * values and returned 0.0 — every peer then reads the stale ledger and
+     * the shared 4 s pace evaporates with zero log lines, the exact ban
+     * pattern. Red at the parent on every assertion.
+     */
+    public function test_write_leg_failure_declines_reservation(): void
+    {
+        symlink('/dev/full', $this->dir . '/' . self::LEDGER_FILE);
+        $log = $this->dir . '/decline.log';
+        $coordinator = new FileUdpCoordinator($this->dir, static fn (): float => 1000.0);
+
+        $prev = ini_set('error_log', $log);
+        try {
+            $this->assertSame(4.0, $coordinator->reserveSendSlot(4.0), 'an unpersistable slot must pay the full interval');
+
+            // Repeat decline pays again but names once (log-once, degraded idiom).
+            $this->assertSame(4.0, $coordinator->reserveSendSlot(4.0));
+            $logged = (string) file_get_contents($log);
+            $this->assertStringContainsString('write leg', $logged);
+            $this->assertSame(1, substr_count($logged, 'write leg'), 'the write-leg decline is named once per process');
+        } finally {
+            ini_set('error_log', (string) $prev);
+        }
+    }
+
+    /**
+     * phlix-anidb-008's other side: zero size is PROVEN fresh, not corrupt.
+     * An empty ledger must still admit immediately and take its stamp. Green
+     * at the parent (the '' fallback did this by accident); this pin convicts
+     * any decline-on-empty regression the corrupt-arm fix could introduce.
+     */
+    public function test_zero_size_ledger_still_admits(): void
+    {
+        file_put_contents($this->dir . '/' . self::LEDGER_FILE, '');
+        $coordinator = new FileUdpCoordinator($this->dir, static fn (): float => 1000.0);
+
+        $this->assertSame(0.0, $coordinator->reserveSendSlot(4.0), 'a zero-size ledger is proven fresh and admits');
+        $this->assertSame(
+            '1000.000000',
+            (string) file_get_contents($this->dir . '/' . self::LEDGER_FILE),
+            'the fresh admit stamps its slot',
+        );
+    }
+
+    /**
+     * phlix-anidb-008 conviction: a non-empty ledger that is not one parsable
+     * stamp is damage, not a fresh start. The parent fell through to
+     * $last = 0.0, silently granted slot=now, and stamped over the evidence —
+     * under-pace plus an unreported corrupt control file. Decline pays the
+     * full interval, names the cause, and writes nothing over the damage.
+     */
+    public function test_corrupt_ledger_content_declines_reservation(): void
+    {
+        file_put_contents($this->dir . '/' . self::LEDGER_FILE, 'not-a-stamp');
+        $log = $this->dir . '/decline.log';
+        $coordinator = new FileUdpCoordinator($this->dir, static fn (): float => 1000.0);
+
+        $prev = ini_set('error_log', $log);
+        try {
+            $this->assertSame(4.0, $coordinator->reserveSendSlot(4.0), 'corrupt content must pay the full interval');
+            $this->assertSame(
+                'not-a-stamp',
+                (string) file_get_contents($this->dir . '/' . self::LEDGER_FILE),
+                'a declined reservation must not stamp over the damage',
+            );
+            $logged = (string) file_get_contents($log);
+            $this->assertStringContainsString('corrupt', $logged);
+            $this->assertSame(1, substr_count($logged, 'corrupt'), 'the corrupt-content decline is named once per process');
+        } finally {
+            ini_set('error_log', (string) $prev);
+        }
+    }
+
+    /**
+     * phlix-anidb-039 conviction: the ledger read is capped at 64 bytes — a
+     * valid stamp is a few dozen bytes, so anything longer is already
+     * invalid. The parent slurped a planted 200 KB file whole, trim()ed the
+     * padding away, admitted the forged slot and re-stamped it — unbounded
+     * memory on every reservation attempt. Red at the parent on all three
+     * assertions.
+     */
+    public function test_bloated_ledger_declines_reservation(): void
+    {
+        file_put_contents($this->dir . '/' . self::LEDGER_FILE, '996.000000' . str_repeat(' ', 200_000));
+        $log = $this->dir . '/decline.log';
+        $coordinator = new FileUdpCoordinator($this->dir, static fn (): float => 1000.0);
+
+        $prev = ini_set('error_log', $log);
+        try {
+            $this->assertSame(4.0, $coordinator->reserveSendSlot(4.0), 'an over-cap ledger is corrupt: pay the full interval');
+            $this->assertSame(
+                200_010,
+                strlen((string) file_get_contents($this->dir . '/' . self::LEDGER_FILE)),
+                'a declined reservation reads nothing past the cap and writes no slot',
+            );
+            $logged = (string) file_get_contents($log);
+            $this->assertStringContainsString('corrupt', $logged);
+        } finally {
+            ini_set('error_log', (string) $prev);
+        }
+    }
+
+    /**
      * phlix-anidb-045: control files state their mode, they do not inherit it
      * from the process umask. fopen()'s birth mode is 0666 & ~umask, so a
      * loose umask in a shared cache dir would hand a peer write access to the

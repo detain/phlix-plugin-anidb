@@ -44,6 +44,15 @@ use Psr\Log\LoggerInterface;
  *   ({@see self::getLedgerContentionCount()}, phlix-anidb-059) so a day-boundary
  *   convoy is visible to operators instead of only inferable from slow
  *   metadata consults; the decline notice quotes it.
+ *   Both legs of the read-modify-write are verified (phlix-anidb-008,
+ *   phlix-anidb-039): the read is capped at {@see self::LEDGER_MAX_BYTES}
+ *   bytes — a zero-size ledger is proven-fresh and admits, a non-empty one
+ *   that is not a single parsable stamp declines — and the write must persist
+ *   the full stamp (fwrite length + fflush), or the reservation is declined
+ *   the same way. A slot nobody persisted must not read as pacing: every peer
+ *   would re-read the stale ledger and the shared interval would silently
+ *   evaporate. Declines never stamp over corrupt content; the damage stays
+ *   visible for the operator the decline notice names the directory to.
  *
  * The directory must be writable by the plugin and not world-writable (the
  * provider passes its validated cache dir). Both control files it creates are
@@ -75,6 +84,15 @@ final class FileUdpCoordinator implements UdpCoordinatorInterface
      */
     private const LEDGER_LOCK_ATTEMPTS = 5;
     private const LEDGER_LOCK_RETRY_US = 40_000;
+
+    /**
+     * Hard ceiling on bytes read from the pacing ledger (phlix-anidb-039). A
+     * valid stamp is a handful of ASCII digits (`%.6F` of a wall-clock float,
+     * ~10-16 bytes), so anything past this is already invalid content. The cap
+     * bounds the read leg: a planted or corrupt multi-megabyte ledger can no
+     * longer be slurped into memory on every reservation attempt.
+     */
+    private const LEDGER_MAX_BYTES = 64;
 
     /** @var resource|null */
     private $ownerHandle = null;
@@ -236,13 +254,38 @@ final class FileUdpCoordinator implements UdpCoordinatorInterface
                 // this replaces handed every worker's send gate to the
                 // holder's scheduler fate and stalled the estate-wide flood
                 // gate indefinitely.
-                $this->logLedgerDeclineOnce();
+                $this->logLedgerDeclineOnce($this->wedgeDeclineMessage());
 
                 return $intervalSec;
             }
 
-            $raw = stream_get_contents($handle);
-            $last = is_string($raw) && is_numeric(trim($raw)) ? (float) trim($raw) : 0.0;
+            // phlix-anidb-008 + phlix-anidb-039: the read leg is bounded and
+            // its content classified. A zero-size ledger is PROVEN fresh and
+            // admits immediately; anything larger than the byte cap is already
+            // invalid (a valid stamp never is); a non-empty file that is not
+            // one parsable stamp is damage. Only the fresh and parsable arms
+            // continue — corrupt content declines WITHOUT stamping over the
+            // evidence, so an operator can still see what was planted.
+            $stat = fstat($handle);
+            $size = $stat !== false && array_key_exists('size', $stat) ? (int) $stat['size'] : -1;
+
+            if ($size === 0) {
+                $last = 0.0; // proven-fresh: no prior slot to wait behind
+            } elseif ($size > self::LEDGER_MAX_BYTES) {
+                $this->logLedgerDeclineOnce($this->corruptLedgerMessage());
+
+                return $intervalSec;
+            } else {
+                $raw = stream_get_contents($handle, self::LEDGER_MAX_BYTES);
+                $trimmed = is_string($raw) ? trim($raw) : '';
+                if ($trimmed === '' || !is_numeric($trimmed)) {
+                    $this->logLedgerDeclineOnce($this->corruptLedgerMessage());
+
+                    return $intervalSec;
+                }
+
+                $last = (float) $trimmed;
+            }
 
             $now = ($this->clock)();
             // A ledger stamped in the future beyond one interval is corrupt
@@ -252,11 +295,25 @@ final class FileUdpCoordinator implements UdpCoordinatorInterface
             }
             $slot = max($now, $last + $intervalSec);
 
-            ftruncate($handle, 0);
+            // phlix-anidb-008: the write leg IS the reservation. A stamp that
+            // never reached the shared file must not read as pacing — every
+            // peer would re-read the stale ledger and the fleet-wide interval
+            // would silently evaporate (the multi-port ban pattern the ledger
+            // exists to prevent). fwrite returning short or false, or a failed
+            // fflush, declines the reservation: pay the full interval alone,
+            // the same conservative arm as the wedge and the corrupt read.
+            $stamp = sprintf('%.6F', $slot);
+            @ftruncate($handle, 0);
             rewind($handle);
-            fwrite($handle, sprintf('%.6F', $slot));
-            fflush($handle);
+            $written = @fwrite($handle, $stamp);
+            $flushed = @fflush($handle);
             flock($handle, LOCK_UN);
+
+            if ($written !== strlen($stamp) || $flushed === false) {
+                $this->logLedgerDeclineOnce($this->writeLegMessage());
+
+                return $intervalSec;
+            }
 
             return max(0.0, $slot - $now);
         } finally {
@@ -400,21 +457,59 @@ final class FileUdpCoordinator implements UdpCoordinatorInterface
     /**
      * Name the declined reservation once per process: the pacing window is
      * no longer shared host-wide, and an operator diagnosing a stalled
-     * neighbour needs the directory to look at.
+     * neighbour needs the directory to look at. One log-once sink serves all
+     * three decline arms — the wedge (phlix-anidb-018), the corrupt read and
+     * the failed write leg (phlix-anidb-008) — so a worker that declines for
+     * any reason names its first cause exactly once.
      */
-    private function logLedgerDeclineOnce(): void
+    private function logLedgerDeclineOnce(string $message): void
     {
         if ($this->ledgerDeclineLogged) {
             return;
         }
         $this->ledgerDeclineLogged = true;
 
-        $this->logNotice('AniDB UDP: pacing ledger stayed locked after '
+        $this->logNotice($message);
+    }
+
+    /**
+     * Wedge decline (phlix-anidb-018): the bounded LOCK_NB window expired with
+     * the ledger still held. Message kept byte-ident to the pre-008 original.
+     */
+    private function wedgeDeclineMessage(): string
+    {
+        return 'AniDB UDP: pacing ledger stayed locked after '
             . self::LEDGER_LOCK_ATTEMPTS . ' non-blocking attempts; skipped the'
             . ' reservation and paid the full interval. A process is wedged'
             . ' inside the AniDB ledger lock in "' . $this->dir . '"'
             . ' (ledger contention counter: ' . $this->ledgerContentionCount
-            . ' retried reservation(s) in this process).');
+            . ' retried reservation(s) in this process).';
+    }
+
+    /**
+     * Corrupt-read decline (phlix-anidb-008, phlix-anidb-039): the ledger is
+     * non-empty yet not one parsable stamp within the byte cap. Declining
+     * without writing leaves the damage in place for an operator to see.
+     */
+    private function corruptLedgerMessage(): string
+    {
+        return 'AniDB UDP: pacing ledger in "' . $this->dir . '" is corrupt — non-empty'
+            . ' content past ' . self::LEDGER_MAX_BYTES . ' bytes or not a single numeric'
+            . ' stamp; skipped the reservation and paid the full interval without'
+            . ' stamping over the damage.';
+    }
+
+    /**
+     * Write-leg decline (phlix-anidb-008): fwrite/fflush mismatch — the slot
+     * was computed but never persisted, so it must not be honoured locally
+     * either (an unpersisted reservation read as pacing is the under-pace the
+     * ledger exists to prevent).
+     */
+    private function writeLegMessage(): string
+    {
+        return 'AniDB UDP: pacing ledger in "' . $this->dir . '" refused the write leg'
+            . ' of the reservation (fwrite/fflush mismatch); skipped the reservation and'
+            . ' paid the full interval — an unpersisted slot must not read as pacing.';
     }
 
     public function release(): void

@@ -80,8 +80,18 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
     /** Seconds a memoised fetchAnimeMetadata() result is served (resident-worker staleness bound). */
     private const METADATA_MEMO_TTL_SECONDS = 60;
 
-    /** Upper bound on memoised AIDs; the memo is flushed when reached. */
+    /** Upper bound on memoised AIDs; on overflow the oldest entries are evicted. */
     private const METADATA_MEMO_MAX_ENTRIES = 256;
+
+    /**
+     * Insertion-order eviction step on overflow (review anidb-060): when the
+     * memo reaches the cap, the oldest 1/METADATA_MEMO_EVICT_DIVISOR of it is
+     * dropped instead of the whole set. Flush-all discarded every still-fresh
+     * entry at the cap, so the next repeat of any memoised AID re-bought its
+     * paced UDP round trip; evicting the oldest ~10% keeps the bound while
+     * sparing the hot tail of the memo.
+     */
+    private const METADATA_MEMO_EVICT_DIVISOR = 10;
 
     /**
      * Sane ceiling on ANIMEDESC part packets (phlix-anidb-037). Real AniDB
@@ -1025,7 +1035,13 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
             $mapped = $this->mapToMetadataReturn($anime);
 
             if (count($this->metadataMemo) >= self::METADATA_MEMO_MAX_ENTRIES) {
-                $this->metadataMemo = [];
+                // anidb-060: evict the oldest ~10% by insertion order (PHP
+                // arrays are write-ordered and entries are only ever appended
+                // or unset here) instead of wiping the set — a flush-all made
+                // every fresh entry re-pay the paced round trip it had just
+                // saved. preserve_keys keeps the AID keys intact.
+                $evict = max(1, (int) ceil(self::METADATA_MEMO_MAX_ENTRIES / self::METADATA_MEMO_EVICT_DIVISOR));
+                $this->metadataMemo = array_slice($this->metadataMemo, $evict, null, true);
             }
             $this->metadataMemo[$aid] = [
                 'expires' => $now + self::METADATA_MEMO_TTL_SECONDS,

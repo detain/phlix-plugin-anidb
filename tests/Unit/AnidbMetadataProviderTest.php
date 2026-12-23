@@ -486,6 +486,54 @@ final class AnidbMetadataProviderTest extends TestCase
     }
 
     /**
+     * phlix-plugin-anidb::S-anidb-033 (finding anidb-060): on overflow the
+     * memo must evict the oldest ~10% by insertion order, not wipe the set.
+     * Flush-all threw every still-fresh entry away the moment the cap was
+     * reached, so the next repeat of any AID re-bought its paced UDP round
+     * trip. Red-first pins: the newest entries written before the overflow
+     * still serve from the memo afterwards (zero commands), the evicted
+     * oldest ones honestly re-fetch, and the cap still bounds the memo.
+     */
+    public function test_metadata_memo_evicts_oldest_on_overflow_instead_of_flushing_all(): void
+    {
+        [$provider, $transport, $tempDir] = $this->createMemoTestProvider([]);
+
+        $cap = (new \ReflectionClass(AnidbMetadataProvider::class))
+            ->getConstant('METADATA_MEMO_MAX_ENTRIES');
+        $this->assertIsInt($cap);
+        $this->assertGreaterThan(10, $cap, 'the cap is large enough for a ~10% eviction to be observable');
+
+        // Fill the memo to exactly the cap: AIDs 1..cap, each paying its own
+        // round trip (no eviction fires while the memo is below the bound).
+        for ($aid = 1; $aid <= $cap; $aid++) {
+            $this->assertNotSame([], $provider->fetchAnimeMetadata($aid));
+        }
+
+        // One more write overflows the cap — the eviction point.
+        $provider->fetchAnimeMetadata($cap + 1);
+
+        // The newest entry written BEFORE the overflow still serves from the
+        // memo: zero commands. Flush-all made exactly this re-buy the trip.
+        $before = count($transport->commands);
+        $this->assertNotSame([], $provider->fetchAnimeMetadata($cap));
+        $this->assertCount($before, $transport->commands, 'an overflow survivor serves from the memo — no re-bought UDP');
+
+        // The oldest entries really were evicted, not kept: AID 1 re-fetches.
+        $before = count($transport->commands);
+        $this->assertNotSame([], $provider->fetchAnimeMetadata(1));
+        $this->assertGreaterThan($before, count($transport->commands), 'the evicted oldest entry re-fetches — the cap still holds');
+
+        // And the memo kept ~90% of itself across the overflow instead of wiping.
+        $memo = new \ReflectionProperty(AnidbMetadataProvider::class, 'metadataMemo');
+        $memo->setAccessible(true);
+        $size = count($memo->getValue($provider));
+        $this->assertGreaterThanOrEqual((int) floor($cap * 0.9), $size, 'overflow evicts ~10%, not the whole set');
+        $this->assertLessThanOrEqual($cap, $size, 'the memo stays bounded by the cap');
+
+        @rmdir($tempDir);
+    }
+
+    /**
      * phlix-anidb-021 (socket-bind arm): an open() failure must not skip the
      * title-dump half scheduled in the same ensureConnected() pass — review
      * anidb__srphp M4's "a provider that cannot open degrades to a

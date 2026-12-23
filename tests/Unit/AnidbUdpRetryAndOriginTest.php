@@ -1009,9 +1009,12 @@ final class AnidbUdpRetryAndOriginTest extends TestCase
      * own memo arm never fires — originHostsFromMemo stays false) and the
      * transport is a REAL SocketUdpClient dialing through the DNS seam, so
      * the only code that can drop the dial stamp is the new transport arm in
-     * udpSend(). The proof is behavioral: the second refused exchange
-     * re-resolves (resolver call count climbs to 2) even though no TTL
-     * elapsed — one refused packet rotated both sides, mirroring the
+     * udpSend(). The proof is behavioral, under the phlix-anidb-054 law:
+     * expiry is a pure MARK — the next refused exchange fails closed on the
+     * expired memo WITHOUT entering the seam (the old shape re-entered the
+     * resolver from inside send(), the loop-parking burst the finding
+     * named), and the owner's connect-boundary prime re-resolves exactly
+     * once — one refused packet rotated both sides, mirroring the
      * phlix-anidb-035 law to the dial the transport actually uses.
      *
      * @requires extension sockets
@@ -1069,9 +1072,10 @@ final class AnidbUdpRetryAndOriginTest extends TestCase
             $this->assertSame(1, $calls, 'the destination resolved exactly once for the first ladder');
             $this->assertSame(0.0, $property->getValue($transport), 'the rejection arm must expire the transport dial memo');
 
-            // Exchange 2: the healed memo forces a re-resolution even though
-            // the TTL never elapsed (the flood gate pays no real wait under
-            // NoOpWaiter — established precedent in this file).
+            // Exchange 2: the marked memo fails the exchange closed — and
+            // crucially WITHOUT re-entering the seam from the send path
+            // (phlix-anidb-054). The flood gate pays no real wait under
+            // NoOpWaiter — established precedent in this file.
             $this->assertNotFalse(@socket_sendto($stranger, $forged, strlen($forged), 0, '127.0.0.1', $boundPort));
 
             $thrown = null;
@@ -1081,7 +1085,13 @@ final class AnidbUdpRetryAndOriginTest extends TestCase
                 $thrown = $e;
             }
             $this->assertNotNull($thrown);
-            $this->assertSame(2, $calls, 'the healed memo must force exactly one re-resolution');
+            $this->assertSame(1, $calls, 'the expired dial must fail the exchange closed without a synchronous lookup (phlix-anidb-054)');
+
+            // The owner's connect-boundary prime (AnidbMetadataProvider::
+            // ensureConnected runs this arm on every lookup) heals the marked
+            // memo: exactly one re-resolution even though no TTL elapsed.
+            $transport->primeDestination();
+            $this->assertSame(2, $calls, 'the healed memo must force exactly one re-resolution, at the prime');
         } finally {
             $client->close();
             @socket_close($server);
@@ -1105,8 +1115,9 @@ final class AnidbUdpRetryAndOriginTest extends TestCase
      * so only the transport arm can fire) and the transport is a REAL
      * SocketUdpClient dialing through the DNS seam with the datagram
      * ceiling seammed down to 16 bytes. The refused exchange must expire
-     * the dial memo (stamp 0.0) and the next exchange must re-resolve
-     * (resolver call count climbs) even though no TTL elapsed.
+     * the dial memo (stamp 0.0); under the phlix-anidb-054 law the next
+     * exchange then fails closed WITHOUT entering the seam, and the
+     * owner's connect-boundary prime re-resolves exactly once.
      *
      * @requires extension sockets
      */
@@ -1164,10 +1175,12 @@ final class AnidbUdpRetryAndOriginTest extends TestCase
                 'the foreign OVERSIZE frame must expire the transport dial memo (phlix-anidb-046)'
             );
 
-            // Exchange 2: the healed memo forces a re-resolution even
-            // though the TTL never elapsed — one refused oversize packet
-            // rotated both sides, the same law the ordinary forged reply
-            // already honored.
+            // Exchange 2: the marked memo fails the exchange closed without
+            // a synchronous lookup — the send path never enters the seam
+            // (phlix-anidb-054), the same law the ordinary forged reply
+            // already honors. The boundary prime then re-resolves once even
+            // though no TTL elapsed — one refused oversize packet rotated
+            // both sides.
             $this->assertNotFalse(@socket_sendto($stranger, $forged, strlen($forged), 0, '127.0.0.1', $boundPort));
 
             $thrown = null;
@@ -1177,7 +1190,10 @@ final class AnidbUdpRetryAndOriginTest extends TestCase
                 $thrown = $e;
             }
             $this->assertNotNull($thrown);
-            $this->assertSame(2, $calls, 'the healed memo must force exactly one re-resolution');
+            $this->assertSame(1, $calls, 'the expired dial must fail the exchange closed without a synchronous lookup (phlix-anidb-054)');
+
+            $transport->primeDestination();
+            $this->assertSame(2, $calls, 'the healed memo must force exactly one re-resolution, at the prime');
         } finally {
             $client->close();
             @socket_close($server);

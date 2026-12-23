@@ -469,6 +469,19 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
     public function configure(array $settings): void
     {
         $this->applySettings($settings);
+
+        // phlix-anidb-054 (finding anidb-054): warm the destination memo at
+        // the settings intake — the host loader's boot context — instead of
+        // letting the first datagram of the session discover it needs DNS.
+        // This is the plugin's connect-pool idiom applied to the UDP dial:
+        // primeDestination() is TTL-aware and failure-silent (a DNS outage
+        // costs nothing here; open() and the per-lookup refresh arm retry),
+        // and it only speaks for the transport the provider built itself —
+        // an injected seam's owner keeps its own dial posture, so the guard
+        // is the concrete transport type, not just the interface.
+        if ($this->udpClient instanceof SocketUdpClient) {
+            $this->udpClient->primeDestination();
+        }
     }
 
     /**
@@ -766,6 +779,21 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
     private function ensureConnected(): void
     {
         if ($this->connected) {
+            // phlix-anidb-054 (finding anidb-054): the TTL refresh arm, moved
+            // off the send path. The dial memo's hourly lapse used to be
+            // discovered by socket_sendto's own destination read — the first
+            // datagram after the lapse paid a synchronous A lookup inside the
+            // resident worker, and a rejected-origin burst re-entered the
+            // resolver about every flood interval. Now send() only READS the
+            // memo and fails fast on a lapsed one; this arm — the provider's
+            // per-lookup connection-maintenance boundary — re-primes it. The
+            // call is TTL-aware, so a fresh memo costs a comparison, not a
+            // lookup: at most one DNS per TTL per worker, and never from
+            // inside an exchange.
+            if ($this->udpClient instanceof SocketUdpClient) {
+                $this->udpClient->primeDestination();
+            }
+
             return;
         }
 

@@ -105,7 +105,18 @@ final class SocketUdpClientTest extends TestCase
 
     public function test_close_twice_is_safe(): void
     {
-        $client = new SocketUdpClient();
+        // phlix-anidb-054: open() now primes the destination, so the default
+        // host needs the resolver seam injected — the unit suite never hits
+        // real DNS (repo convention: inject the seams).
+        $client = new SocketUdpClient(
+            'api.anidb.net',
+            9000,
+            9001,
+            null,
+            null,
+            null,
+            static fn (string $host): array => ['127.0.0.1'],
+        );
         $client->open();
         $client->close();
 
@@ -123,7 +134,7 @@ final class SocketUdpClientTest extends TestCase
      */
     public function test_open_creates_socket_and_binds(): void
     {
-        $client = new SocketUdpClient('api.anidb.net', 9000, 19001);
+        $client = new SocketUdpClient('api.anidb.net', 9000, 19001, null, null, null, static fn (string $host): array => ['127.0.0.1']);
 
         try {
             $client->open();
@@ -146,7 +157,7 @@ final class SocketUdpClientTest extends TestCase
      */
     public function test_open_and_close_cycle(): void
     {
-        $client = new SocketUdpClient('api.anidb.net', 9000, 19002);
+        $client = new SocketUdpClient('api.anidb.net', 9000, 19002, null, null, null, static fn (string $host): array => ['127.0.0.1']);
         $socketProp = (new \ReflectionClass($client))->getProperty('socket');
 
         try {
@@ -171,7 +182,7 @@ final class SocketUdpClientTest extends TestCase
      */
     public function test_open_and_close_clears_socket(): void
     {
-        $client = new SocketUdpClient('api.anidb.net', 9000, 19004);
+        $client = new SocketUdpClient('api.anidb.net', 9000, 19004, null, null, null, static fn (string $host): array => ['127.0.0.1']);
 
         try {
             $client->open();
@@ -217,7 +228,7 @@ final class SocketUdpClientTest extends TestCase
         $bound = @socket_bind($blocker, '0.0.0.0', 19201);
         $this->assertTrue($bound, 'blocker failed to bind 19201');
 
-        $client = new SocketUdpClient('api.anidb.net', 9000, 19201);
+        $client = new SocketUdpClient('api.anidb.net', 9000, 19201, null, null, null, static fn (string $host): array => ['127.0.0.1']);
 
         try {
             $client->open();
@@ -234,7 +245,7 @@ final class SocketUdpClientTest extends TestCase
      */
     public function test_bound_port_is_null_after_close(): void
     {
-        $client = new SocketUdpClient('api.anidb.net', 9000, 19211);
+        $client = new SocketUdpClient('api.anidb.net', 9000, 19211, null, null, null, static fn (string $host): array => ['127.0.0.1']);
 
         try {
             $client->open();
@@ -808,7 +819,7 @@ final class SocketUdpClientTest extends TestCase
             $this->queueFromServer($server, $client, ['300 PONG']);
             $this->assertSame('300 PONG', $client->send('PING s=K'));
             $this->assertSame('127.0.0.1', $client->lastReplyHost());
-            $this->assertTrue($resolverCalled, 'a named destination must consult the DNS seam once');
+            $this->assertTrue($resolverCalled, 'a named destination must consult the DNS seam at the connect boundary (phlix-anidb-054)');
         } finally {
             $this->closePair($server, $client);
         }
@@ -874,12 +885,12 @@ final class SocketUdpClientTest extends TestCase
      */
     public function test_unresolvable_destination_returns_null_without_paying_the_reply_wait(): void
     {
-        // Fail-closed arm: a DNS outage makes the seam return false — send()
-        // must refuse BEFORE the kernel sees anything, surfacing null fast so
-        // the owner's flood gate paces the retry. The 30 s budget with a sub-
-        // 5 s elapsed pins that no reply wait is paid; the memo stays
-        // expired, so the next send retries resolution (pinning no
-        // last-known-good stale fallback).
+        // Fail-closed arm: a DNS outage makes the seam return false — open()
+        // primes nothing, and send() must refuse BEFORE the kernel sees
+        // anything, surfacing null fast so the owner's flood gate paces the
+        // retry. The 30 s budget with a sub-5 s elapsed pins that no reply
+        // wait is paid; the memo stays expired, so the next boundary prime
+        // retries resolution (pinning no last-known-good stale fallback).
         $resolver = static fn (string $host): array|false => false;
 
         $client = new SocketUdpClient('api.anidb.test.invalid', 19699, 19607, null, 30.0, null, $resolver);
@@ -901,14 +912,17 @@ final class SocketUdpClientTest extends TestCase
     /**
      * @requires extension sockets
      */
-    public function test_expired_destination_memo_dials_the_rotated_ip(): void
+    public function test_lapsed_destination_memo_refreshes_at_the_prime_not_the_send_path(): void
     {
         // Simulated DNS rotation (the finding's production scenario): two
         // fake AniDB endpoints live on the loopback /8 — 127.0.0.1 and
         // 127.0.0.2 — and the seam serves the old IP first, the new one once
-        // the injected clock reports the TTL elapsed. The second exchange
-        // arriving from 127.0.0.2 is only explainable by a re-resolved
-        // numeric dial: no real environment lets an A-record flip on demand.
+        // the injected clock reports the TTL elapsed. phlix-anidb-054 law:
+        // the send that FINDS the memo lapsed must not pay for the lookup —
+        // it fails closed fast (the seam counter stays at one), and the next
+        // boundary prime re-resolves. The exchange after the prime arriving
+        // from 127.0.0.2 is only explainable by the refreshed numeric dial:
+        // no real environment lets an A-record flip on demand.
         $now = 100000.0;
         $clock = static function () use (&$now): float {
             return $now;
@@ -936,14 +950,26 @@ final class SocketUdpClientTest extends TestCase
             $this->queueFromServer($serverOld, $client, ['300 PONG-OLD']);
             $this->assertSame('300 PONG-OLD', $client->send('PING s=1'));
             $this->assertSame('127.0.0.1', $client->lastReplyHost());
-            $this->assertSame(1, $calls);
+            $this->assertSame(1, $calls, 'open() primed the memo once — no per-packet resolution');
 
             $now += 3601.0; // the TTL lapses between exchanges, as in production
 
-            $this->queueFromServer($serverNew, $client, ['300 PONG-NEW']);
-            $this->assertSame('300 PONG-NEW', $client->send('PING s=2'));
-            $this->assertSame('127.0.0.2', $client->lastReplyHost(), 'the rotated numeric dial is the only endpoint that can answer');
+            // The send that finds the memo lapsed fails CLOSED and fast: no
+            // datagram leaves, no reply wait is paid, and the seam is not
+            // entered — the hot-path law itself. Against the pre-054 shape
+            // this leg is red: the old send() resolved inline here.
+            $this->assertNull($client->send('PING s=2'), 'a lapsed dial memo must fail the exchange, not trigger a synchronous lookup');
+            $this->assertSame(1, $calls, 'send() must never enter the DNS seam, even to refresh (phlix-anidb-054)');
+
+            // The connect-boundary prime (open() / the owner's per-lookup
+            // refresh arm) pays for the rotation once...
+            $this->assertTrue($client->primeDestination());
             $this->assertSame(2, $calls);
+
+            // ...and the exchange after it dials the rotated numeric IP.
+            $this->queueFromServer($serverNew, $client, ['300 PONG-NEW']);
+            $this->assertSame('300 PONG-NEW', $client->send('PING s=3'));
+            $this->assertSame('127.0.0.2', $client->lastReplyHost(), 'the rotated numeric dial is the only endpoint that can answer');
         } finally {
             $client->close();
             @socket_close($serverOld);
@@ -1070,8 +1096,12 @@ final class SocketUdpClientTest extends TestCase
     {
         // The heal seam itself (phlix-anidb-035 law mirrored to the dial
         // side): expireDestinationMemo() parks the stamp on the 0.0 expired
-        // sentinel and the next send re-resolves even though no TTL elapsed —
-        // a refused reply origin must never leave a stale destination dialed.
+        // sentinel — a refused reply origin must never leave a stale
+        // destination dialed. phlix-anidb-054 narrowed what "heal" costs:
+        // expiry is a pure MARK. The next send must fail closed WITHOUT
+        // touching the seam (the finding's burst-re-entry cost — the old
+        // shape made that send pay a synchronous lookup on the hot path),
+        // and the next prime re-resolves exactly once.
         $calls = 0;
         $resolver = function (string $host) use (&$calls): array {
             $calls++;
@@ -1084,6 +1114,7 @@ final class SocketUdpClientTest extends TestCase
         try {
             $this->queueFromServer($server, $client, ['300 PONG-1']);
             $this->assertSame('300 PONG-1', $client->send('PING s=1'));
+            $this->assertSame(1, $calls, 'open() primed the memo once');
 
             $property = (new \ReflectionClass($client))->getProperty('destinationIpResolvedAt');
             $this->assertGreaterThan(0.0, $property->getValue($client), 'a resolved destination must stamp the clock');
@@ -1092,8 +1123,89 @@ final class SocketUdpClientTest extends TestCase
             $this->assertSame(0.0, $property->getValue($client), 'the heal must park the stamp on the expired sentinel');
 
             $this->queueFromServer($server, $client, ['300 PONG-2']);
+            $this->assertNull($client->send('PING s=2'), 'an expired dial memo must fail the exchange closed');
+            $this->assertSame(1, $calls, 'the failing send must not enter the DNS seam (phlix-anidb-054)');
+
+            // The boundary prime heals: exactly one re-resolution, not a
+            // stale fallback — and the frame still queued from the failed
+            // exchange answers the next send on the refreshed dial.
+            $this->assertTrue($client->primeDestination());
+            $this->assertSame(2, $calls, 'expiry must force exactly one re-resolution, at the prime');
             $this->assertSame('300 PONG-2', $client->send('PING s=2'));
-            $this->assertSame(2, $calls, 'expiry must force exactly one re-resolution, not a stale fallback');
+        } finally {
+            $this->closePair($server, $client);
+        }
+    }
+
+    /**
+     * @requires extension sockets
+     */
+    public function test_send_performs_no_synchronous_dns_lookup(): void
+    {
+        // phlix-anidb-054 acceptance, two shapes:
+        //
+        // (1) Red-first fake-resolver proof: a counting seam DISARMED before
+        // the connect-boundary primes and armed after them. Every exchange
+        // that under the old law could still resolve — fresh memo, expired
+        // memo, never-resolved memo — must leave the armed counter at zero.
+        // Against the pre-054 send path the expired-memo leg is red: the old
+        // destinationAddress() entered the seam from inside send().
+        //
+        // (2) Grep pin: the send path — send() itself plus the memo read it
+        // performs — contains neither gethostbynamel nor a dnsResolver call,
+        // and the seam's only call site in the whole file is inside
+        // primeDestination().
+        $calls = 0;
+        $armed = false;
+        $resolver = function (string $host) use (&$calls, &$armed): array {
+            if ($armed) {
+                $calls++;
+            }
+
+            return ['127.0.0.1'];
+        };
+
+        [$server, $client] = $this->dialThroughResolver(19617, 19618, 'api.anidb.test.invalid', $resolver);
+        $armed = true;
+
+        try {
+            // Fresh memo: the exchange rides it, seam untouched.
+            $this->queueFromServer($server, $client, ['300 PONG-1']);
+            $this->assertSame('300 PONG-1', $client->send('PING s=1'));
+            $this->assertSame(0, $calls, 'a send on a fresh memo must not enter the seam');
+
+            // Expired memo (the heal mark): the exchange fails closed, seam
+            // still untouched — this is the leg the finding named.
+            $client->expireDestinationMemo();
+            $this->queueFromServer($server, $client, ['300 PONG-2']);
+            $this->assertNull($client->send('PING s=2'));
+            $this->assertSame(0, $calls, 'a send on an expired memo must not enter the seam (phlix-anidb-054)');
+
+            // Never-resolved memo (cold DNS at prime): still fails closed on
+            // the send path; only the prime may enter the seam.
+            $this->assertNull($client->send('PING s=3'));
+            $this->assertSame(0, $calls);
+            $this->assertTrue($client->primeDestination());
+            $this->assertSame(1, $calls, 'the prime is the only seam reader');
+
+            // (2) Grep pin over the real source.
+            $ref = new \ReflectionClass($client);
+            $file = file_get_contents((string) $ref->getFileName());
+            $this->assertIsString($file);
+
+            foreach (['send', 'dialedDestination'] as $hotPath) {
+                $method = $ref->getMethod($hotPath);
+                $lines = explode("\n", $file);
+                $body = implode("\n", array_slice($lines, (int) $method->getStartLine() - 1, (int) $method->getEndLine() - (int) $method->getStartLine() + 1));
+                $this->assertStringNotContainsString('gethostbynamel', $body, "{$hotPath}() must not contain a synchronous DNS lookup");
+                $this->assertStringNotContainsString('dnsResolver', $body, "{$hotPath}() must not enter the DNS seam");
+            }
+
+            $prime = $ref->getMethod('primeDestination');
+            $primeLines = explode("\n", $file);
+            $primeBody = implode("\n", array_slice($primeLines, (int) $prime->getStartLine() - 1, (int) $prime->getEndLine() - (int) $prime->getStartLine() + 1));
+            $this->assertStringContainsString('($this->dnsResolver)', $primeBody, 'primeDestination() is the seam reader');
+            $this->assertSame(1, substr_count($file, '($this->dnsResolver)'), 'the seam has exactly one call site — the prime');
         } finally {
             $this->closePair($server, $client);
         }

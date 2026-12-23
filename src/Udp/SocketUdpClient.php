@@ -43,6 +43,14 @@ use Socket;
  *   worker paid a potentially blocking A lookup on every datagram. An
  *   unresolved destination returns null before the kernel sees anything
  *   (the owner's flood gate paces the retry);
+ * - phlix-anidb-054 (S-anidb-030): that once-per-TTL resolution moved off the
+ *   send path entirely. {@see primeDestination()} is the only code that ever
+ *   enters the DNS seam and it runs at the connect boundary — {@see open()} /
+ *   the owner's `AnidbMetadataProvider::ensureConnected()` refresh arm — so
+ *   neither the cold first datagram nor the packet that finds the memo lapsed
+ *   can park the event loop on a synchronous A lookup. {@see send()} READS the
+ *   memo; an absent or expired one fails the exchange fast, exactly as an
+ *   unresolved one always did, and the next prime heals it;
  * - {@see close()} closes the socket if open and clears the bound port
  *   and the last-reply origin memo (phlix-anidb-043: nothing that
  *   describes a closed session survives into the next one).
@@ -103,7 +111,10 @@ final class SocketUdpClient implements UdpClientInterface, EncryptableTransportI
      *
      * Matches UdpClient::ORIGIN_HOSTS_TTL_SEC: the dial-side memo and the
      * reply-origin memo describe the SAME rotating A-record set, so one TTL
-     * governs both healing paths.
+     * governs both healing paths. Since phlix-anidb-054 the TTL is consulted
+     * only by {@see primeDestination()} (may the memo be re-resolved?) and
+     * {@see dialedDestination()} (is what we hold still dialable?) — never by
+     * the send loop, which cannot afford to be the one that finds out.
      */
     private const DESTINATION_DNS_TTL_SEC = 3600;
 
@@ -244,7 +255,9 @@ final class SocketUdpClient implements UdpClientInterface, EncryptableTransportI
      *                          contract). Injectable for framing tests (phlix-anidb-033).
      * @param callable|null $dnsResolver Destination DNS seam:
      *                          callable(string $host): (list<string>|false),
-     *                          default @gethostbynamel(). The numeric-destination
+     *                          default @gethostbynamel(), entered ONLY by
+     *                          {@see primeDestination()} (phlix-anidb-054).
+     *                          The numeric-destination
      *                          law (phlix-anidb-020): socket_sendto() is only ever
      *                          handed a pre-resolved IP — Swoole does not hook its
      *                          implicit per-call resolution, so a hostname argument
@@ -298,13 +311,22 @@ final class SocketUdpClient implements UdpClientInterface, EncryptableTransportI
     }
 
     /**
-     * Force the next {@see send()} to re-resolve the destination (phlix-anidb-020).
+     * Park the destination memo on the expired sentinel (phlix-anidb-020).
      *
      * {@see UdpClient::udpSend()} calls this from its rejected-origin heal arm:
      * the dialed IP and the reply-origin allowlist describe the SAME rotating
      * A-record set, so one refused packet expires both memos and a vendor
-     * rotation heals within a single rejection instead of up to a TTL of
-     * silent timeouts (the phlix-anidb-035 law, mirrored onto the dial side).
+     * rotation heals instead of running out a TTL of silent timeouts (the
+     * phlix-anidb-035 law, mirrored onto the dial side).
+     *
+     * phlix-anidb-054 narrowed what "heals" means here: expiring is a pure
+     * mark, never a re-resolution. The old shape made the NEXT datagram pay
+     * the lookup, so a rejected-origin burst re-entered the resolver on the
+     * send path about as often as the flood gate let packets out — precisely
+     * the loop-parking cost the memo was built to avoid. Now the mark makes
+     * the next exchange fail closed fast and the next
+     * {@see primeDestination()} (connect boundary, or the owner's per-lookup
+     * refresh arm) re-resolves once.
      */
     public function expireDestinationMemo(): void
     {
@@ -312,34 +334,78 @@ final class SocketUdpClient implements UdpClientInterface, EncryptableTransportI
     }
 
     /**
-     * The numeric datagram destination — memoized one TTL per name (phlix-anidb-020).
+     * Resolve the destination and refresh the dial memo — the ONLY reader of
+     * the DNS seam, and the only thing that may run it (phlix-anidb-054).
+     *
+     * Runs at the connect boundary: {@see open()} primes before the transport
+     * is handed to the owner, and {@see \Phlix\Anidb\AnidbMetadataProvider::ensureConnected()}
+     * re-primes each lookup so a resident worker whose memo lapses mid-session
+     * heals at the next request instead of an hour of fast-null exchanges.
+     * The call is TTL-aware and cheap when the memo is fresh, so callers do
+     * not need to age it themselves.
      *
      * A literal IPv4 host bypasses DNS entirely (the loopback test seam and
-     * any IP-valued configuration); a named host resolves through the seam at
-     * most once per {@see DESTINATION_DNS_TTL_SEC} seconds.
+     * any IP-valued configuration) and never expires; a named host resolves
+     * through the seam at most once per {@see DESTINATION_DNS_TTL_SEC} seconds.
+     * Resolution failure is NOT an error: the memo keeps whatever it held and
+     * the stamp parks on the expired sentinel, so the exchange fails closed
+     * and the next prime retries — the same "owner's flood gate paces the
+     * retry" posture {@see send()} has always had for an unresolved dial.
      *
-     * @return string|null The pre-resolved IP for socket_sendto(), or null when
-     *                     resolution refused — the caller fails the exchange
-     *                     before the kernel sees anything.
+     * @return bool True when a numeric destination is dialable afterwards.
      */
-    private function destinationAddress(): ?string
+    public function primeDestination(): bool
+    {
+        if (filter_var($this->host, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) !== false) {
+            return true;
+        }
+
+        $now = ($this->destinationClock)();
+        // 0.0 is the expired sentinel and always means expired, whatever the
+        // clock's magnitude (the phlix-anidb-040 law UdpClient applies to the
+        // origin memo: on a low-uptime host a bare `now - 0.0 < TTL` would
+        // read a deliberately-expired memo as fresh and silently no-op the
+        // phlix-anidb-035 heal arm — mirrored onto the dial side here).
+        if ($this->destinationIpResolvedAt > 0.0 && $this->destinationIp !== null && ($now - $this->destinationIpResolvedAt) < self::DESTINATION_DNS_TTL_SEC) {
+            return true;
+        }
+
+        $records = ($this->dnsResolver)($this->host);
+        if ($records === false || count($records) === 0) {
+            $this->destinationIpResolvedAt = 0.0;
+
+            return false;
+        }
+
+        $this->destinationIp = $records[0];
+        $this->destinationIpResolvedAt = $now;
+
+        return true;
+    }
+
+    /**
+     * The datagram destination {@see send()} may dial, or null when there is
+     * no dialable one — a pure memo READ that never enters the DNS seam
+     * (phlix-anidb-054: the hot path is not allowed to discover it is stale
+     * by blocking on a lookup).
+     *
+     * @return string|null The numeric IP for socket_sendto(), or null when the
+     *                     destination is absent or expired — the caller fails
+     *                     the exchange before the kernel sees anything.
+     */
+    private function dialedDestination(): ?string
     {
         if (filter_var($this->host, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) !== false) {
             return $this->host;
         }
 
-        $now = ($this->destinationClock)();
-        if ($this->destinationIp !== null && ($now - $this->destinationIpResolvedAt) < self::DESTINATION_DNS_TTL_SEC) {
-            return $this->destinationIp;
-        }
-
-        $records = ($this->dnsResolver)($this->host);
-        if ($records === false || count($records) === 0) {
+        if ($this->destinationIp === null || $this->destinationIpResolvedAt === 0.0) {
             return null;
         }
 
-        $this->destinationIp = $records[0];
-        $this->destinationIpResolvedAt = $now;
+        if ((($this->destinationClock)() - $this->destinationIpResolvedAt) >= self::DESTINATION_DNS_TTL_SEC) {
+            return null;
+        }
 
         return $this->destinationIp;
     }
@@ -347,8 +413,8 @@ final class SocketUdpClient implements UdpClientInterface, EncryptableTransportI
     /**
      * Default DNS seam: the A records of the API host.
      *
-     * @return list<string>|false False when resolution fails — {@see destinationAddress()}
-     *                            treats it as unresolved and retries on the next send.
+     * @return list<string>|false False when resolution fails — {@see primeDestination()}
+     *                            treats it as unresolved and the next prime retries.
      */
     private static function resolveDestinationHost(string $host): array|false
     {
@@ -360,8 +426,12 @@ final class SocketUdpClient implements UdpClientInterface, EncryptableTransportI
      *
      * Creates the datagram socket (no SO_REUSEADDR), binds to a local port
      * above 1024 (the preferred port, sliding forward across a small window if
-     * it is already claimed), and applies send/receive timeouts matching the
-     * framed response budget.
+     * it is already claimed), applies send/receive timeouts matching the
+     * framed response budget, and PRE-RESOLVES the destination
+     * ({@see primeDestination()}, phlix-anidb-054) so the first datagram of a
+     * session never pays for DNS. The prime is best effort: an unresolvable
+     * name does not fail the open — {@see send()} fails closed on the missing
+     * memo exactly as it always did, and the next prime retries.
      */
     public function open(): void
     {
@@ -454,6 +524,12 @@ final class SocketUdpClient implements UdpClientInterface, EncryptableTransportI
 
             throw new \RuntimeException("SocketUdpClient: failed to set SO_SNDTIMEO on the bound UDP socket: {$err}");
         }
+
+        // phlix-anidb-054: the connect boundary is where the destination is
+        // learned. Deliberately LAST so a refused bind/option never leaves a
+        // memo standing for a socket that does not exist, and deliberately
+        // not fatal: a DNS outage costs the exchange, not the open().
+        $this->primeDestination();
     }
 
     /**
@@ -487,15 +563,17 @@ final class SocketUdpClient implements UdpClientInterface, EncryptableTransportI
         $expected = self::expectedResultCodes($data);
         $wire = $this->cipherKey !== null ? AnidbCipher::encrypt($data, $this->cipherKey) : $data;
 
-        // phlix-anidb-020: the kernel must NEVER see a hostname here. The
-        // destination resolves once per TTL on the DNS seam below and only a
-        // numeric IP reaches socket_sendto() — Swoole does not hook the
-        // implicit per-call resolution, so passing $this->host meant every
-        // packet paid a blocking A lookup on the resident worker. An
-        // unresolved destination early-exits as a null exchange BEFORE any
-        // datagram leaves (nothing was sent, so there is nothing to wait on);
-        // the owner's flood gate paces the retry.
-        $destination = $this->destinationAddress();
+        // phlix-anidb-020: the kernel must NEVER see a hostname here — only a
+        // numeric IP reaches socket_sendto(), because Swoole does not hook the
+        // implicit per-call resolution and a hostname argument would stall the
+        // resident worker on a blocking A lookup for every datagram.
+        // phlix-anidb-054 tightens that to: this method must never RESOLVE at
+        // all. It reads the memo {@see primeDestination()} filled at the
+        // connect boundary; an absent or lapsed destination early-exits as a
+        // null exchange BEFORE any datagram leaves (nothing was sent, so there
+        // is nothing to wait on), and the next prime — open() or the owner's
+        // per-lookup refresh arm — pays for DNS off this path.
+        $destination = $this->dialedDestination();
         if ($destination === null) {
             return null;
         }

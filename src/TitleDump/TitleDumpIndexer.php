@@ -1688,7 +1688,11 @@ final class TitleDumpIndexer
 
         return $bytes % $mib === 0
             ? sprintf('%d MiB', intdiv($bytes, $mib))
-            : sprintf('%.1f MiB', $bytes / $mib);
+            // Review anidb-042: %.1F, not %.1f — the uppercase F is the
+            // locale-independent float format, so the cap-refusal line prints
+            // "16.0 MiB" on a de_DE host too (lowercase %f would render the
+            // locale decimal comma and break log-stable parsing).
+            : sprintf('%.1F MiB', $bytes / $mib);
     }
 
     /**

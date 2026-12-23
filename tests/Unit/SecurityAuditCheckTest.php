@@ -73,6 +73,14 @@ use PHPUnit\Framework\TestCase;
  *     honest. All three run under an EXTERNAL wall-clock bound
  *     ({@see runGateBounded()}) so a regression reddens the suite instead of
  *     hanging CI — the harness must never inherit the deadlock it tests for.
+ * 10. **The kill escalates.** phlix-anidb-062: SIGTERM is ignorable, so a
+ *     child that traps it would survive the grace window and proc_close()
+ *     would then wait on it unbounded — the hang back through the timeout.
+ *     A still-running child now gets posix_kill() SIGKILL before
+ *     proc_close(): {@see testASigtermIgnoringChildIsEscalatedAndFailsLoudly()}
+ *     proves bounded exit with a SIGTERM-ignoring stub, and
+ *     {@see testTheKillEscalatesToSigkillBeforeProcClose()} pins the
+ *     structure.
  *
  * ## 2026-10-07 hardening port (owner-ratified, S440 census closure)
  *
@@ -791,6 +799,39 @@ final class SecurityAuditCheckTest extends TestCase
         self::assertLessThan(25.0, $result['wall'], 'a bounded timeout must finish well inside the external harness bound');
     }
 
+    public function testASigtermIgnoringChildIsEscalatedAndFailsLoudly(): void
+    {
+        $composer = $this->fakeComposer(ignoreSigtermOnAudit: true);
+        $lock     = $this->lock(self::MIN_PACKAGES, self::MIN_DEV_PACKAGES);
+
+        $result = $this->runGateBounded(30.0, null, $lock, [
+            'COMPOSER_BIN'                  => $composer,
+            'AUDIT_PROCESS_TIMEOUT_SECONDS' => '1',
+        ]);
+
+        self::assertNotSame(
+            -1,
+            $result['exit'],
+            'exit -1 means the gate itself was killed by the external harness bound: the child '
+            . 'trapped SIGTERM, outlived the grace window, and proc_close() then waited on it '
+            . 'forever — the SIGKILL escalation is not wired (phlix-anidb-062). Output:' . $result['output'],
+        );
+        self::assertSame(1, $result['exit'], $result['output']);
+        self::assertStringContainsString('::error::composer audit produced no output', $result['output']);
+        self::assertStringContainsString('exit=124', $result['output']);
+        self::assertGreaterThanOrEqual(
+            5.5,
+            $result['wall'],
+            'the 5-second SIGTERM grace window must be waited out in full before the kill escalates',
+        );
+        self::assertLessThan(
+            25.0,
+            $result['wall'],
+            'a SIGKILLed child must let the gate exit promptly after the grace window instead of '
+            . 'hanging to the harness bound — that hang is exactly the phlix-anidb-062 defect',
+        );
+    }
+
     public function testTheDrainIsInterleavedAndBounded(): void
     {
         $source = (string) file_get_contents(self::SCRIPT);
@@ -819,6 +860,40 @@ final class SecurityAuditCheckTest extends TestCase
             '/const PROCESS_TIMEOUT_SECONDS = 300;/',
             $source,
             'Raising or deleting the default bound re-opens the hang; pin it like the corpus floors.',
+        );
+    }
+
+    public function testTheKillEscalatesToSigkillBeforeProcClose(): void
+    {
+        $source = (string) file_get_contents(self::SCRIPT);
+        $body   = $this->functionBody($source, 'runProcess');
+
+        self::assertMatchesRegularExpression(
+            '/posix_kill\s*\(\s*\$status\[.pid.\]\s*,\s*SIGKILL\s*\)/',
+            $body,
+            'phlix-anidb-062: a child still running when the SIGTERM grace window closes must be '
+            . 'escalated with posix_kill() SIGKILL. SIGTERM is catchable, blockable and ignorable, '
+            . 'so a trapping child survives it and the old code fell through to an unbounded '
+            . 'proc_close() wait — the hang back in through the timeout.',
+        );
+
+        $killPos  = strpos($body, 'posix_kill');
+        $closePos = strpos($body, 'proc_close');
+
+        self::assertNotFalse($killPos, 'runProcess() must contain the posix_kill() escalation.');
+        self::assertNotFalse($closePos, 'runProcess() must still reap the child with proc_close().');
+        self::assertLessThan(
+            $closePos,
+            $killPos,
+            'The SIGKILL escalation must sit BEFORE proc_close(): proc_close() waits on the child '
+            . 'unbounded, so an escalation placed after it is a kill that can never arrive.',
+        );
+
+        self::assertMatchesRegularExpression(
+            '/proc_terminate\s*\(\s*\$process\s*,\s*9\s*\)/',
+            $body,
+            'The no-ext-posix fallback must carry the same uncatchable kill: proc_terminate() '
+            . 'with the raw SIGKILL number 9 keeps the bound honest without posix_kill().',
         );
     }
 
@@ -876,11 +951,21 @@ final class SecurityAuditCheckTest extends TestCase
      * set it floods STDERR with that many bytes BEFORE writing the audit JSON to
      * STDOUT — the exact phlix-anidb-052 deadlock shape for a parent that reads
      * stdout to EOF first. When $stallOnAudit it answers nothing and sleeps.
+     * When $ignoreSigtermOnAudit it traps SIGTERM and loops forever, so only
+     * the grace-window SIGKILL escalation (phlix-anidb-062) can end it.
      */
-    private function fakeComposer(int $stderrChatterBytes = 0, bool $stallOnAudit = false): string
+    private function fakeComposer(int $stderrChatterBytes = 0, bool $stallOnAudit = false, bool $ignoreSigtermOnAudit = false): string
     {
         if ($stallOnAudit) {
             $auditBody = 'sleep(600);';
+        } elseif ($ignoreSigtermOnAudit) {
+            $auditBody = <<<'PHP'
+                pcntl_signal(SIGTERM, static function (): void {});
+                while (true) {
+                    pcntl_signal_dispatch();
+                    usleep(50_000);
+                }
+                PHP;
         } elseif ($stderrChatterBytes > 0) {
             $auditBody = <<<PHP
                 fwrite(STDERR, str_repeat('x', {$stderrChatterBytes}));

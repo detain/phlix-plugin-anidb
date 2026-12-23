@@ -212,6 +212,17 @@ function annotate(string $level, string $headline, string ...$detail): void
  * reported as 124. Callers treat non-zero exit plus empty stdout as "the audit
  * did not run", which is the correct, loud verdict for a timeout.
  *
+ * ## Why the kill escalates (phlix-anidb-062)
+ *
+ * The first kill is SIGTERM, and SIGTERM is catchable, blockable and
+ * ignorable — a dependency that traps it walks out of the grace window still
+ * alive, and the old code then fell through to proc_close(), which waits on
+ * the child UNBOUNDED: the very hang the deadline exists to prevent, smuggled
+ * past the timeout by the kill signal itself. A child still running when the
+ * grace window closes is now escalated with a posix_kill() SIGKILL — a signal
+ * no process can catch or ignore — before proc_close() is reached, so the
+ * whole spawn stays bounded even against a child that fights the kill.
+ *
  * @param list<string> $command
  *
  * @return array{stdout: string, stderr: string, exit: int}
@@ -305,10 +316,28 @@ function runProcess(array $command): array
     if ($timedOut) {
         proc_terminate($process);
 
-        $grace = microtime(true) + 5.0;
+        $grace  = microtime(true) + 5.0;
+        $status = proc_get_status($process);
 
-        while (proc_get_status($process)['running'] === true && microtime(true) < $grace) {
+        while ($status['running'] === true && microtime(true) < $grace) {
             usleep(10_000);
+            $status = proc_get_status($process);
+        }
+
+        if ($status['running'] === true) {
+            // phlix-anidb-062: SIGTERM is catchable, blockable and ignorable.
+            // A child that traps it walks out of the grace window still
+            // running, and the proc_close() below would then wait on it
+            // UNBOUNDED — smuggling the very hang the bound exists to
+            // prevent past the timeout, by the kill signal itself. Escalate
+            // to SIGKILL, which no process can catch or ignore.
+            if (function_exists('posix_kill') && defined('SIGKILL')) {
+                posix_kill($status['pid'], SIGKILL);
+            } else {
+                // Same uncatchable kill without ext-posix: proc_terminate()
+                // takes the raw signal number.
+                proc_terminate($process, 9);
+            }
         }
 
         $stderr .= sprintf(

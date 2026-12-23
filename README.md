@@ -159,7 +159,9 @@ line prefix `AnidbMetadataProvider::testCredentials`.
 
 The UDP path is async-native by default. `CooperativeWaiter` (the default
 `WaiterInterface`) suspends the current Fiber and resumes it from the host event
-loop (`Revolt\EventLoop`, else a one-shot `Workerman\Timer`), and
+loop, preferring the loop actually pumping this process: a running Workerman
+worker's one-shot `Workerman\Timer` first, else `Revolt\EventLoop` when present
+(a loop merely installed is not a loop that runs), and
 `SocketUdpClient` waits for AniDB replies with non-blocking `socket_select()`
 polls that yield between polls. A silent AniDB therefore never parks the worker
 for the 10 s budget or the flood-protection reservation when the lookup runs inside

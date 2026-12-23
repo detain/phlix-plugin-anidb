@@ -21,7 +21,7 @@ cooperative and pinned by seam tests.
 | Piece | Behaviour |
 |-------|-----------|
 | `Udp\CooperativeWaiter` (default) | Inside a Fiber, suspends the Fiber and resumes it from the event loop; the worker serves other requests meanwhile |
-| Loop discovery | Never a declared dependency. `Revolt\EventLoop` (`getSuspension()` + `delay()`) when present; else `Workerman\Timer::add($s, $resume, [], false)` (one-shot: the 4th argument defaults to persistent = true) + `Fiber::suspend()`; else none |
+| Loop discovery | Never a declared dependency. Prefers the loop actually pumping this process (phlix-anidb-038): a running Workerman worker first (`Workerman\Worker::$globalEvent` set), using `Workerman\Timer::add($s, $resume, [], false)` (one-shot: the 4th argument defaults to persistent = true) + `Fiber::suspend()`; else `Revolt\EventLoop` (`getSuspension()` + `delay()`) when present; else none. The old "`Workerman\Timer` class exists" arm is retired (S-anidb-11): `Timer::add` throws outside a running Workerman environment, and a loop merely installed is not a loop that runs |
 | Host injection | `new CooperativeWaiter($closure)` accepts a host-supplied "suspend the current Fiber for N seconds" closure, bypassing discovery |
 | No loop reachable (CLI, tests, a dedicated blocking worker, or outside a Fiber) | Bounded `usleep` (<= 5 s) and `canYield()` reports `false` |
 | `Udp\SocketUdpClient::send()` | Polls the reply with non-blocking `socket_select()` and yields to the waiter between empty polls, instead of one 10 s blocking select; when `canYield()` is false it keeps the blocking-select path |
@@ -41,10 +41,12 @@ non-blocking seams (breaks every host that has not been taught to inject), and
   themselves, against process-isolated doubles
   (`tests/Fixture/RevoltEventLoopSpy.php`, `tests/Fixture/WorkermanTimerSpy.php`,
   which declare the real FQCNs and so must never load in the shared PHPUnit
-  process): Revolt is detected and parks the Fiber until its delay fires;
-  `Workerman\Timer` is detected and armed one-shot; Revolt wins when both exist;
-  the Workerman closure is a no-op outside a Fiber; with neither present the
-  waiter degrades to the bounded blocking fallback.
+  process): Revolt is detected and parks the Fiber until its delay fires; a
+  pumping Workerman worker is detected and arms `Workerman\Timer` one-shot;
+  a pumping Workerman wins over Revolt when both exist (phlix-anidb-038),
+  while Revolt wins when both classes exist but Workerman is not pumping
+  (S-anidb-11); the Workerman closure is a no-op outside a Fiber; with neither
+  present the waiter degrades to the bounded blocking fallback.
 
 ## Interaction with ANI-S23
 

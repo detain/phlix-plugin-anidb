@@ -1195,14 +1195,15 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
      *     genres: array<int, string>,
      *     rating: float|null,
      *     vote_count: int|null,
+     *     ratings: list<array{source: string, score: float, votes?: int}>,
      *     poster_url: string|null,
      *     fanart_url: string|null,
      *     episodes: int|null,
      *     type: string|null,
      *     anidb_id: int,
+     *     external_ids: array{anidb: string},
      *     titles: array<int, string>,
      *     status: string|null,
-     *     runtime_ticks: int|null,
      *     studio: string|null,
      *     studios: list<string>,
      *     source: string|null,
@@ -1215,8 +1216,8 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
      * `episode_number` is the ONE optional key: it is present only when the
      * filename yielded an episode number — when absent it is ABSENT, never
      * present-as-null. Consumers must treat it as `?? null`, not assume a
-     * fixed 22-key set. (`mapToMetadataReturn()` — the adapter path too —
-     * always returns exactly the 21 fixed keys without it.)
+     * fixed 23-key set. (`mapToMetadataReturn()` — the adapter path too —
+     * always returns exactly the 22 fixed keys without it.)
      */
     public function lookup(string $filePath): array
     {
@@ -1246,7 +1247,7 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
             // per-AID TTL memo, so a 24-episode folder pays ONE paced
             // ANIME(+ANIMEDESC) round-trip per AID per TTL window instead of one
             // per file. ensureConnected() already ran above; a memo hit skips the
-            // transport entirely. The mapped 21-key shape — including the
+            // transport entirely. The mapped 22-key shape — including the
             // description_fetch_failed law — is byte-identical to the previous
             // raw fetch + map pair, and empty result means "not found" exactly as
             // the old null check did.
@@ -1898,6 +1899,23 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
 
         $type = $this->mapType($dto->type);
 
+        // S-anidb-022 (anidb-033): the host's PluginSourceConsultation::
+        // extractRatings() reads ONLY a `ratings` LIST of
+        // array{source, score, votes?} — a bare scalar was structurally
+        // unreachable. A zero AniDB rating is the ABSENCE of one (the parser
+        // nulls it), so no entry is fabricated. The scalar keys stay for the
+        // titles contract and existing consumers.
+        $ratings = [];
+        if ($dto->rating !== null) {
+            $entry = ['source' => 'anidb', 'score' => $dto->rating];
+            // DTO vote_count is a non-nullable int: 0 is the parser's "absent"
+            // answer, and the host carries `votes` only when present.
+            if ($dto->vote_count > 0) {
+                $entry['votes'] = $dto->vote_count;
+            }
+            $ratings[] = $entry;
+        }
+
         return [
             'title'         => $dto->romaji,
             'original_name' => $dto->english !== '' ? $dto->english : ($dto->kanji !== '' ? $dto->kanji : null),
@@ -1906,14 +1924,26 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
             'genres'        => $dto->categories, // honest empty: amask excludes AniDB categories
             'rating'        => $dto->rating,
             'vote_count'    => $dto->vote_count,
+            'ratings'       => $ratings,
             'poster_url'    => $posterUrl,
             'fanart_url'    => null,
             'episodes'      => $dto->episodes ?: null,
             'type'          => $type,
             'anidb_id'      => $dto->aid,
+            // S-anidb-022 (anidb-034): FieldMappers consumes only
+            // `external_ids` (stringMap) — the AID must ride it as a string.
+            // anidb_id is KEPT: the titles contract reads it.
+            'external_ids'  => ['anidb' => (string) $dto->aid],
             'titles'        => array_values(array_unique($allTitles)),
             'status'        => $this->mapAnimeStatus($dto),
-            'runtime_ticks' => null, // AniDB doesn't provide episode length in basic response
+            // S-anidb-022 (anidb-073): the always-null `runtime_ticks` key is
+            // DROPPED. The host's runtime contract is 100ns ticks (TmdbProvider
+            // 600_000_000/min) while AniDB's unit is 1/256 s — filling the old
+            // key in AniDB units would inflate runtimes 23×. AniDB's basic
+            // response carries no episode length, so there is nothing to
+            // convert; a future runtime leg must emit `runtime` (minutes) or
+            // document the 1/256 s → 100 ns conversion (×390_625) at the site
+            // that fills it.
             'studio'        => null, // AniDB has no studio field; its studio data lives in categories (unfetched)
             // P9-S5: Extended anime-specific fields
             'studios'       => $dto->studios,

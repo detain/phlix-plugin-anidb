@@ -91,8 +91,11 @@ final class AnidbMapperDtoTest extends TestCase
 
     /**
      * A wire-shaped 230 ANIME response (27 fields, amask 00f0f0f0000000).
+     *
+     * $rating/$votes default to the canned 8.7/21000 pair; pass '0' to model
+     * an anime AniDB has no rating for (the parser nulls a zero rating).
      */
-    private static function animeResponse(string $type = 'TV Series'): string
+    private static function animeResponse(string $type = 'TV Series', string $rating = '870', string $votes = '21000'): string
     {
         return "230 ANIME\n" . implode('|', [
             '42',        // 0: aid
@@ -113,8 +116,8 @@ final class AnidbMapperDtoTest extends TestCase
             '1009843200', // 16: end_date
             '',          // 17: url (parser derives it from aid)
             '42.jpg',    // 18: picname
-            '870',       // 19: rating
-            '21000',     // 20: vote_count
+            $rating,     // 19: rating
+            $votes,      // 20: vote_count
             '0',         // 21: temp_rating
             '0',         // 22: temp_vote_count
             '0', '0',    // 23-24: avg_review, review_count
@@ -247,6 +250,100 @@ final class AnidbMapperDtoTest extends TestCase
 
         $this->assertTrue($mapped['is_movie']);
         $this->assertSame('movie', $mapped['type']);
+    }
+
+    // -------------------------------------------------------------------------
+    // S-anidb-022 (findings anidb-033 / anidb-034 / anidb-073): the details
+    // array must conform to the shapes the HOST mappers actually read —
+    // PluginSourceConsultation::extractRatings() reads only a `ratings` LIST,
+    // FieldMappers consumes only `external_ids` (stringMap), and the host's
+    // `runtime` tick contract is 100ns while AniDB's unit is 1/256 s, so the
+    // always-null `runtime_ticks` key is a name-collision waiting to inflate
+    // runtimes 23×.
+    // -------------------------------------------------------------------------
+
+    public function test_mapped_output_emits_host_ratings_list_alongside_scalar(): void
+    {
+        [$provider, $transport] = $this->makeProvider();
+        $transport->responses = [
+            '200 SESSIONKEY LOGIN ACCEPTED',
+            self::animeResponse('TV Series'),
+            "233 ANIMEDESC\n0|1|Blurb.",
+        ];
+
+        $anime = self::invokePrivate($provider, 'fetchAnimeDetails', 42);
+        $this->assertIsArray($anime);
+
+        $mapped = self::invokePrivate($provider, 'mapToMetadataReturn', $anime);
+
+        // anidb-033: the host extractRatings() leg — a LIST of
+        // array{source: string, score: float, votes?: int}.
+        $this->assertSame([['source' => 'anidb', 'score' => 8.7, 'votes' => 21000]], $mapped['ratings']);
+        // The scalar keys stay: the titles contract and existing consumers
+        // (README, lookup() docs) read them.
+        $this->assertSame(8.7, $mapped['rating']);
+        $this->assertSame(21000, $mapped['vote_count']);
+    }
+
+    public function test_mapped_ratings_list_is_empty_when_anidb_has_no_rating(): void
+    {
+        [$provider, $transport] = $this->makeProvider();
+        $transport->responses = [
+            '200 SESSIONKEY LOGIN ACCEPTED',
+            self::animeResponse('TV Series', '0', '0'),
+            "233 ANIMEDESC\n0|1|Blurb.",
+        ];
+
+        $anime = self::invokePrivate($provider, 'fetchAnimeDetails', 42);
+        $this->assertIsArray($anime);
+
+        $mapped = self::invokePrivate($provider, 'mapToMetadataReturn', $anime);
+
+        // A zero AniDB rating is the ABSENCE of a rating (parser nulls it):
+        // the list must be empty, never a fabricated score-0 entry.
+        $this->assertSame([], $mapped['ratings']);
+        $this->assertNull($mapped['rating']);
+    }
+
+    public function test_mapped_output_emits_external_ids_with_anidb_aid(): void
+    {
+        [$provider, $transport] = $this->makeProvider();
+        $transport->responses = [
+            '200 SESSIONKEY LOGIN ACCEPTED',
+            self::animeResponse('TV Series'),
+            "233 ANIMEDESC\n0|1|Blurb.",
+        ];
+
+        $anime = self::invokePrivate($provider, 'fetchAnimeDetails', 42);
+        $this->assertIsArray($anime);
+
+        $mapped = self::invokePrivate($provider, 'mapToMetadataReturn', $anime);
+
+        // anidb-034: FieldMappers::externalIds() takes a string map — the AID
+        // must land as the STRING '42'.
+        $this->assertSame(['anidb' => '42'], $mapped['external_ids']);
+        // anidb_id is KEPT for the titles contract (README / lookup() shape).
+        $this->assertSame(42, $mapped['anidb_id']);
+    }
+
+    public function test_mapped_output_drops_dead_runtime_ticks_key(): void
+    {
+        [$provider, $transport] = $this->makeProvider();
+        $transport->responses = [
+            '200 SESSIONKEY LOGIN ACCEPTED',
+            self::animeResponse('TV Series'),
+            "233 ANIMEDESC\n0|1|Blurb.",
+        ];
+
+        $anime = self::invokePrivate($provider, 'fetchAnimeDetails', 42);
+        $this->assertIsArray($anime);
+
+        $mapped = self::invokePrivate($provider, 'mapToMetadataReturn', $anime);
+
+        // anidb-073: the key was always-null and its name collides with the
+        // host's 100ns-tick contract (AniDB's unit is 1/256 s) — dropped
+        // rather than left as a 23× inflation trap.
+        $this->assertArrayNotHasKey('runtime_ticks', $mapped);
     }
 
     /**

@@ -450,14 +450,15 @@ See the [AniDB UDP API docs](https://wiki.anidb.net/UDP_API_Definition) for full
     'genres'        => [],                       // Always empty — categories not in the fetched amask
     'rating'        => 8.53,                     // AniDB rating (0-10)
     'vote_count'    => 3225,                     // Number of votes
+    'ratings'       => [['source' => 'anidb', 'score' => 8.53, 'votes' => 3225]],  // Host ratings-list shape (PluginSourceConsultation::extractRatings); empty when AniDB has no rating
     'poster_url'    => 'https://cdn-eu.anidb.net/images/main/1.jpg',  // null if no picname
     'fanart_url'    => null,                     // Not provided by AniDB
     'episodes'      => 13,                       // Episode count (null if unknown)
     'type'          => 'tv',                     // Normalized type (tv, movie, ova, etc.)
     'anidb_id'      => 1,                        // AniDB AID
+    'external_ids'  => ['anidb' => '1'],         // Host FieldMappers external_ids map (string values); anidb_id kept for the titles contract
     'titles'        => ['Seikai no Monshou', 'Crest of the Stars', '星界の紋章'],
     'status'        => 'Finished',               // Finished / Currently Airing / Upcoming
-    'runtime_ticks' => null,                     // Not provided by AniDB
     'studio'        => null,                     // No studio field; AniDB's studio data lives in categories (not fetched)
     'studios'       => [],                       // Same, as a list
     'source'        => null,                     // Source material, when known

@@ -43,7 +43,9 @@ use Socket;
  *   worker paid a potentially blocking A lookup on every datagram. An
  *   unresolved destination returns null before the kernel sees anything
  *   (the owner's flood gate paces the retry);
- * - {@see close()} closes the socket if open and clears the bound port.
+ * - {@see close()} closes the socket if open and clears the bound port
+ *   and the last-reply origin memo (phlix-anidb-043: nothing that
+ *   describes a closed session survives into the next one).
  *
  * The reply's source host/port are captured by {@see send()} for the caller —
  * {@see UdpClient} validates them against the expected AniDB endpoint
@@ -549,6 +551,20 @@ final class SocketUdpClient implements UdpClientInterface, EncryptableTransportI
                 return null;
             }
 
+            // MSG_TRUNC makes the recvfrom RETURN the datagram's true wire
+            // length, and PHP sizes the buffer string to that return — but
+            // the kernel only ever wrote maxDatagramBytes into it, so the
+            // tail of an oversize read is uninitialized memory. Every use
+            // of the payload below is therefore clamped to the bytes the
+            // kernel actually wrote. Inert on every non-oversize read (and
+            // where MSG_TRUNC is unavailable, $recvResult is the byte count
+            // itself), so the wire contract is unchanged — phlix-anidb-046
+            // makes the clamp load-bearing because a foreign oversize frame
+            // is now surfaced to the owner instead of dying as a null.
+            $payload = $recvResult > $this->maxDatagramBytes
+                ? substr($recvBuf, 0, $this->maxDatagramBytes)
+                : $recvBuf;
+
             // phlix-anidb-041: origin BEFORE any skip arm. A datagram the
             // owner's law rejects ends the exchange now — it must never be
             // decrypted, classified, or absorbed as protocol overhead,
@@ -562,7 +578,7 @@ final class SocketUdpClient implements UdpClientInterface, EncryptableTransportI
                 $this->lastReplyHost = $recvFrom !== '' ? $recvFrom : null;
                 $this->lastReplyPort = $port !== 0 ? $port : null;
 
-                return trim($recvBuf);
+                return trim($payload);
             }
 
             // phlix-anidb-036: an oversize datagram is protocol-anomalous —
@@ -570,6 +586,16 @@ final class SocketUdpClient implements UdpClientInterface, EncryptableTransportI
             // ceiling — so refuse it explicitly (origin captured for
             // diagnostics) rather than act on a truncated body. Inert where
             // MSG_TRUNC is unavailable (see $truncationFlag).
+            //
+            // phlix-anidb-046: this null return is reserved for a RIGHT-
+            // origin oversize refusal. A WRONG-origin oversize frame never
+            // reaches this arm while the owner's validator is wired — the
+            // 041 arm above surfaces it (origin carried up with the body),
+            // so udpSend's 035 origin-memo and 020 dial-memo expiry arms
+            // fire for oversized frames exactly as they do for ordinary
+            // rejected frames. Reordering the two arms would silently
+            // swallow the spoof's origin and stall the heal; pinned by
+            // test_oversized_datagram_from_a_foreign_origin_carries_the_origin_up_to_the_owner().
             if ($recvResult > $this->maxDatagramBytes) {
                 $this->lastReplyHost = $recvFrom !== '' ? $recvFrom : null;
                 $this->lastReplyPort = $port !== 0 ? $port : null;
@@ -581,14 +607,14 @@ final class SocketUdpClient implements UdpClientInterface, EncryptableTransportI
                 // Encrypted session: every genuine reply is ciphertext.
                 // Anything that does not decrypt is not from the peer we
                 // negotiated with — skip it inside the same bounded budget.
-                $plain = AnidbCipher::decrypt($recvBuf, $this->cipherKey);
+                $plain = AnidbCipher::decrypt($payload, $this->cipherKey);
                 if ($plain === null) {
                     continue;
                 }
-                $recvBuf = $plain;
+                $payload = $plain;
             }
 
-            $frame = trim($recvBuf);
+            $frame = trim($payload);
 
             if (self::isFramingFrame($frame)) {
                 // Protocol overhead (001 ACK / 002 fragment / 005 RELEASE):
@@ -749,6 +775,16 @@ final class SocketUdpClient implements UdpClientInterface, EncryptableTransportI
             $this->socket = null;
         }
         $this->boundPort = null;
+
+        // phlix-anidb-043: the reply-origin memo describes the session that
+        // just ended. Left standing, the first rejected-origin beat of a NEW
+        // session compares against the OLD session's remembered origin, and
+        // the owner's heal arm (phlix-anidb-035) self-corrects only after
+        // burning one origin-validation window on a truth that no longer
+        // exists. Same lifecycle law as the cipher key and bound port above:
+        // nothing that describes a closed socket survives close().
+        $this->lastReplyHost = null;
+        $this->lastReplyPort = null;
     }
 
     /**

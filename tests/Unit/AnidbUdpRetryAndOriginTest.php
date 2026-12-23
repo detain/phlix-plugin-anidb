@@ -1088,6 +1088,102 @@ final class AnidbUdpRetryAndOriginTest extends TestCase
             @socket_close($stranger);
         }
     }
+
+    /**
+     * phlix-anidb-046 owner-side acceptance: the memo-expiry handling of
+     * udpSend (the 035 origin-memo arm and the 020 dial-memo arm) must fire
+     * for OVERSIZED frames too. A spoof that exceeds the MTU contract used
+     * to be refused inside the transport with null and no origin surfaced —
+     * origin accounting skipped entirely, so a real DNS rotation hiding
+     * behind oversize traffic never healed. With the 041 validator arm
+     * preceding the 036 oversize refusal, the foreign oversize frame
+     * surfaces through the same rejection path as an ordinary forged reply.
+     *
+     * The proof is behavioral, mirroring
+     * {@see self::test_rejected_origin_expires_the_dialed_destination_memo()}:
+     * the trusted origin list is injected (originHostsFromMemo stays false,
+     * so only the transport arm can fire) and the transport is a REAL
+     * SocketUdpClient dialing through the DNS seam with the datagram
+     * ceiling seammed down to 16 bytes. The refused exchange must expire
+     * the dial memo (stamp 0.0) and the next exchange must re-resolve
+     * (resolver call count climbs) even though no TTL elapsed.
+     *
+     * @requires extension sockets
+     */
+    public function test_oversize_frame_from_a_foreign_origin_expires_the_memos(): void
+    {
+        $calls = 0;
+        $resolver = function (string $host) use (&$calls): array {
+            $calls++;
+
+            return ['127.0.0.1'];
+        };
+
+        $transport = new SocketUdpClient('api.anidb.test.invalid', 19621, 19622, null, 2.0, 16, $resolver);
+
+        $server = @socket_create(AF_INET, SOCK_DGRAM, SOL_UDP);
+        $this->assertNotFalse($server, 'socket_create for soak server failed');
+        $this->assertTrue(@socket_bind($server, '127.0.0.1', 19621), 'soak server bind 19621 failed');
+
+        $stranger = @socket_create(AF_INET, SOCK_DGRAM, SOL_UDP);
+        $this->assertNotFalse($stranger, 'socket_create for stranger failed');
+        $this->assertTrue(@socket_bind($stranger, '127.0.0.1', 19623), 'stranger bind 19623 failed');
+
+        $client = new UdpClient(
+            ['username' => 'testuser', 'api_key' => 'testkey'],
+            $transport,
+            new NoOpWaiter(),
+            ['10.0.0.1'],
+        );
+        $client->open();
+
+        $dialStamp = (new \ReflectionClass($transport))->getProperty('destinationIpResolvedAt');
+        $boundPort = $transport->boundPort();
+        $this->assertNotNull($boundPort);
+
+        // Oversized under the seammed ceiling — the shape that under the
+        // pre-046 transport died as a silent null inside the read loop.
+        $forged = str_pad('200 FORGED-OVERSIZE LOGIN ACCEPTED', 64, '.');
+        $this->assertGreaterThan(16, strlen($forged));
+
+        try {
+            $this->assertNotFalse(@socket_sendto($stranger, $forged, strlen($forged), 0, '127.0.0.1', $boundPort));
+
+            $thrown = null;
+            try {
+                $client->sendCommand('ANIME aid=1');
+            } catch (\RuntimeException $e) {
+                $thrown = $e;
+            }
+            $this->assertNotNull($thrown, 'a refused foreign oversize reply must surface as a no-response failure');
+            $this->assertStringContainsString('no response', $thrown->getMessage());
+            $this->assertSame(1, $calls, 'the destination resolved exactly once for the first ladder');
+            $this->assertSame(
+                0.0,
+                $dialStamp->getValue($transport),
+                'the foreign OVERSIZE frame must expire the transport dial memo (phlix-anidb-046)'
+            );
+
+            // Exchange 2: the healed memo forces a re-resolution even
+            // though the TTL never elapsed — one refused oversize packet
+            // rotated both sides, the same law the ordinary forged reply
+            // already honored.
+            $this->assertNotFalse(@socket_sendto($stranger, $forged, strlen($forged), 0, '127.0.0.1', $boundPort));
+
+            $thrown = null;
+            try {
+                $client->sendCommand('ANIME aid=1');
+            } catch (\RuntimeException $e) {
+                $thrown = $e;
+            }
+            $this->assertNotNull($thrown);
+            $this->assertSame(2, $calls, 'the healed memo must force exactly one re-resolution');
+        } finally {
+            $client->close();
+            @socket_close($server);
+            @socket_close($stranger);
+        }
+    }
 }
 
 /**

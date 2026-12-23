@@ -246,6 +246,35 @@ final class SocketUdpClientTest extends TestCase
         $this->assertNull($client->boundPort());
     }
 
+    /**
+     * @requires extension sockets
+     */
+    public function test_close_clears_the_last_reply_origin_memo(): void
+    {
+        // phlix-anidb-043: the reply-origin memo is session state. After a
+        // captured exchange it must not survive close() into the next
+        // session — otherwise the first rejected-origin beat of a NEW
+        // session compares against the OLD session's remembered origin and
+        // the owner's heal arm (phlix-anidb-035) self-corrects only after
+        // burning one origin-validation window on a truth that no longer
+        // exists. Same lifecycle law as boundPort(): nothing describing a
+        // closed socket outlives close().
+        [$server, $client] = $this->loopbackPair(19541, 19492);
+
+        try {
+            $this->queueFromServer($server, $client, ['300 PONG']);
+            $this->assertSame('300 PONG', $client->send('PING s=K'));
+            $this->assertSame('127.0.0.1', $client->lastReplyHost(), 'precondition: the exchange captured an origin');
+            $this->assertSame(19541, $client->lastReplyPort());
+        } finally {
+            $client->close();
+            @socket_close($server);
+        }
+
+        $this->assertNull($client->lastReplyHost(), 'close() must null the reply-host memo (phlix-anidb-043)');
+        $this->assertNull($client->lastReplyPort(), 'close() must null the reply-port memo (phlix-anidb-043)');
+    }
+
     // -----------------------------------------------------------------
     // Framing-frame tolerance (review anidb__srphp M3) — real loopback
     // sockets, all frames pre-queued so the test never needs concurrency.
@@ -563,6 +592,55 @@ final class SocketUdpClientTest extends TestCase
             $this->assertSame(19532, $client->lastReplyPort());
         } finally {
             $this->closePair($server, $client);
+        }
+    }
+
+    /**
+     * @requires extension sockets
+     */
+    public function test_oversized_datagram_from_a_foreign_origin_carries_the_origin_up_to_the_owner(): void
+    {
+        // phlix-anidb-046 acceptance. Two arms meet on an oversize
+        // datagram: the 036 refusal (null body, origin only in the
+        // accessors) and the 041 origin law (surface the frame so the
+        // owner's udpSend runs its 035/020 memo-expiry arms). The law:
+        // origin FIRST. A wrong-origin oversize frame must be handed up
+        // with its origin — swallowing it as "just another oversize
+        // refusal" skips origin accounting entirely and leaves a DNS
+        // rotation unhealed behind a spoof. If the oversize arm ever ran
+        // before the validator arm, phase 2 below would return null and
+        // the stranger origin would never reach the owner.
+        [$server, $client] = $this->loopbackPair(19542, 19493, 5.0, 16);
+        $stranger = @socket_create(AF_INET, SOCK_DGRAM, SOL_UDP);
+        $this->assertNotFalse($stranger, 'socket_create for stranger failed');
+        $this->assertTrue(@socket_bind($stranger, '127.0.0.1', 19494), 'stranger bind failed');
+
+        $serverPort = 19542;
+        $client->setReplyOriginValidator(
+            static fn (string $host, int $port): bool => $host === '127.0.0.1' && $port === $serverPort
+        );
+
+        $oversize = str_pad("230 ANIME\n1|0|2020|TV Series", 48, '.');
+        $this->assertGreaterThan(16, strlen($oversize));
+
+        try {
+            // 036 stays intact: oversize from the RIGHT origin remains a
+            // null refusal — the kernel-clipped prefix must never flow.
+            $this->queueFromServer($server, $client, [$oversize]);
+            $this->assertNull($client->send('ANIME aid=1&amask=00f0f0f0000000'), 'a right-origin oversize frame stays refused');
+            $this->assertSame(19542, $client->lastReplyPort(), 'the oversize refusal still captures the origin for diagnostics');
+
+            // 046: oversize from a WRONG origin is surfaced with its
+            // origin — the validator arm precedes the oversize refusal.
+            $this->queueFromStranger($stranger, $client, [$oversize]);
+            $reply = $client->send('ANIME aid=1&amask=00f0f0f0000000');
+            $this->assertNotNull($reply, 'a foreign oversize frame must reach the owner, not be swallowed as an oversize refusal');
+            $this->assertSame(trim(substr($oversize, 0, 16)), $reply, 'the surfaced body is the kernel-clipped prefix; the owner drops it by origin');
+            $this->assertSame('127.0.0.1', $client->lastReplyHost());
+            $this->assertSame(19494, $client->lastReplyPort(), 'the stranger origin is carried up for the 035/020 heal arms');
+        } finally {
+            $this->closePair($server, $client);
+            @socket_close($stranger);
         }
     }
 

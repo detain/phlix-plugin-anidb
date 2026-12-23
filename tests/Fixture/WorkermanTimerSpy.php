@@ -70,6 +70,14 @@ final class Timer
     public static bool $autoRun = true;
 
     /**
+     * When true, the next add() models the real failure return: the event
+     * loop refuses the registration, add() returns 0 and nothing is armed
+     * or fired (phlix-anidb-005 — a resume timer that never fires must not
+     * be trusted with a Fiber::suspend()).
+     */
+    public static bool $failArming = false;
+
+    /**
      * Pending callbacks when {@see $autoRun} is false.
      *
      * @var list<array{callback: callable, args: array<mixed>, persistent: bool}>
@@ -86,6 +94,7 @@ final class Timer
         self::$registrations = [];
         self::$queued = [];
         self::$autoRun = true;
+        self::$failArming = false;
         self::$nextId = 0;
     }
 
@@ -105,6 +114,12 @@ final class Timer
             'args' => $args,
             'persistent' => $persistent,
         ];
+
+        // The real add() returns 0 when the event loop refuses the
+        // registration: nothing is scheduled and nothing will ever fire.
+        if (self::$failArming) {
+            return 0;
+        }
 
         if (self::$autoRun) {
             self::invoke($func, $args, $persistent);

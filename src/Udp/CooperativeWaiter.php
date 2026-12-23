@@ -176,11 +176,22 @@ final class CooperativeWaiter implements CooperativeWaiterInterface
                 return;
             }
             // persistent=false: one-shot (Timer::add defaults to repeating).
-            \Workerman\Timer::add($seconds, static function () use ($fiber): void {
+            // phlix-anidb-005: the real Timer::add returns 0 when the event
+            // loop refuses the registration — nothing will ever fire, so
+            // suspending on it would park this Fiber (and the worker request
+            // riding on it) forever. Fail fast instead: log and degrade to
+            // the same bounded usleep wait the no-loop arm uses.
+            $timerId = \Workerman\Timer::add($seconds, static function () use ($fiber): void {
                 if ($fiber->isSuspended()) {
                     $fiber->resume();
                 }
             }, [], false);
+            if ($timerId === 0) {
+                error_log('AniDB UDP: Workerman Timer::add returned 0 — the event loop refused the resume timer; falling back to a bounded blocking wait (fiber not suspended).');
+                usleep((int) ($seconds * 1_000_000));
+
+                return;
+            }
             \Fiber::suspend();
         };
     }

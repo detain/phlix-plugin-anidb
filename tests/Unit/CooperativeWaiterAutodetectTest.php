@@ -81,6 +81,52 @@ final class CooperativeWaiterAutodetectTest extends TestCase
         $this->assertTrue($done);
     }
 
+    /**
+     * phlix-anidb-005 (S-anidb-004): the real Workerman Timer::add() returns 0
+     * when the event loop refuses the registration — nothing will ever fire,
+     * so suspending on it parks the Fiber forever and wedges the worker. The
+     * arm must notice the 0, log the degradation, and fall back to the
+     * bounded usleep wait instead of suspending.
+     */
+    #[RunInSeparateProcess]
+    #[PreserveGlobalState(false)]
+    public function test_refused_workerman_timer_never_parks_the_fiber(): void
+    {
+        require_once self::FIXTURES . 'WorkermanTimerSpy.php';
+        \Workerman\Timer::reset();
+        // Pumped context (S-anidb-11): the Workerman arm IS selected, and its
+        // add() then fails the way a live loop refuses it.
+        \Workerman\Worker::$globalEvent = new \stdClass();
+        \Workerman\Timer::$autoRun = false;
+        \Workerman\Timer::$failArming = true;
+
+        // Sink error_log so the notice is assertable; PHPUnit 12 re-points
+        // error_log at its own capture file after setUp, so set it in-test.
+        $log = (string) tempnam(sys_get_temp_dir(), 'anidb-timer0');
+        $previous = ini_set('error_log', $log);
+
+        $done = false;
+        $waiter = new CooperativeWaiter();
+        $t = microtime(true);
+        $fiber = new \Fiber(function () use ($waiter, &$done): void {
+            $waiter->wait(0.01);
+            $done = true;
+        });
+        $fiber->start();
+        $elapsed = microtime(true) - $t;
+
+        ini_set('error_log', is_string($previous) ? $previous : '');
+
+        $this->assertTrue($fiber->isTerminated(), 'a refused timer must not park the fiber');
+        $this->assertTrue($done);
+        $this->assertCount(1, \Workerman\Timer::$registrations, 'the resume timer must have been attempted');
+        $this->assertGreaterThanOrEqual(0.005, $elapsed, 'the wait must degrade to the bounded usleep, not a no-op return');
+
+        $written = (string) @file_get_contents($log);
+        unlink($log);
+        $this->assertStringContainsString('Timer::add returned 0', $written, 'the degradation must be logged');
+    }
+
     #[RunInSeparateProcess]
     #[PreserveGlobalState(false)]
     public function test_revolt_wins_over_workerman_when_both_are_present_but_workerman_is_not_pumping(): void

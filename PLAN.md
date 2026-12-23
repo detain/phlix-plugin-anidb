@@ -1,5 +1,37 @@
 # AniDB Metadata Provider Plugin — Implementation Plan
 
+> ## Historical plan — superseded by README.md and docs/
+>
+> **This file is the original implementation plan, kept for history. It is not
+> the protocol/design authority.** `AGENTS.md` and `CLAUDE.md` point here for
+> "UDP flood limits, amask bits, session lifecycle, DTO"; for every one of
+> those facts, `README.md` (AniDB Protocol Notes) and `docs/` are
+> authoritative. The note in §1 covers file layout only. Six claims below are
+> stale, each verified superseded by the shipped code and manifest:
+>
+> 1. **amask bytes** — "Recommended minimal mask … gets bytes 1-4"
+>    contradicts this file's own byte table: in `00f0f0f0000000` byte 1 is
+>    `00`, so the mask fetches bytes 2-4, not 1-4.
+> 2. **230 category list** — the `ANIME` 230 example shows a populated
+>    category list, but AniDB's category/genre tags are not in the fetched
+>    amask: `genres` is structurally always empty (README, AniDB Protocol
+>    Notes).
+> 3. **`var/plugins/...` paths** — the title index and dump do not live under
+>    `var/plugins/phlix-plugin-anidb/`: the plugin tree is read-only, and the
+>    files go to the resolved cache dir (ctor arg → `cache_dir` setting →
+>    env `PHLIX_ANIDB_CACHE_DIR` → `sys_get_temp_dir()`).
+> 4. **CI branch** — the default branch is `master`, not `main`; CI runs on
+>    pushes to both (`branches: [master, main]` in
+>    `.github/workflows/test.yml`).
+> 5. **`detain/phlix-shared` constraint** — shipped as `^0.60.0`, not `^0.6`
+>    (`composer.json`).
+> 6. **`SESSION_TIMEOUT_SEC`** — this constant never shipped; the only one in
+>    `src/` is `UdpClient::PING_INTERVAL_SEC` (30 min). The 35-minute session
+>    timeout is AniDB's server-side rule (README, AniDB Protocol Notes).
+>
+> Likewise, unchecked phase boxes are not evidence of missing features: most
+> shipped work carries inline "(shipped …)" retro-notes instead.
+
 ## Overview
 
 This plan covers implementing `phlix-plugin-anidb`, a metadata-provider plugin for Phlix Media Server that integrates with AniDB's UDP API and daily title dump to supply anime metadata (titles, descriptions, episodes, ratings, etc.).
@@ -513,5 +545,5 @@ onEnable(ContainerInterface $container):
 - [AniDB Anime Titles Dump](https://anidb.net/api/anime-titles.dat.gz)
 - [anisearch.outrance.pl](http://anisearch.outrance.pl/) — HTTP wrapper for title search
 - [phlix-plugin-example](https://github.com/detain/phlix-plugin-example) — reference plugin
-- [phlix-server MetadataManager](file://src/Media/Metadata/MetadataManager.php) — host integration
-- [MetadataProviderInterface](file://src/Media/Metadata/MetadataProviderInterface.php) — provider contract
+- phlix-server `src/Media/Metadata/MetadataManager.php` — host integration
+- phlix-server `src/Media/Metadata/MetadataProviderInterface.php` — provider contract

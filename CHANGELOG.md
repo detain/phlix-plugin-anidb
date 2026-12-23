@@ -5,14 +5,21 @@ commit dates; SHAs point at the introducing commits on `master`.
 
 ## Semver-era disclosure (0.4.x)
 
-`plugin.json` declares version **0.4.1**, but **no 0.4.x release has ever been
-tagged**: the published git tags stop at `v0.3.0` (2026-07-10, `3bf51b6`;
-before that `v0.2.0`, 2026-07-09, `b3eaf97`). The phlix-plugins catalog pins
-release entries by tag with the version read from `plugin.json` at that tag,
-so 0.4.x is only ever resolvable through the dev channel (default-branch HEAD
-pin, version `"dev"`, verified:false) until the owner cuts a `v0.4.x` tag.
-README prose referring to "before 0.4.1" (the URL-migration story) therefore
-describes dev-channel builds prior to `46cbb1d`, not an installed release.
+`plugin.json` declares version **0.4.1**, and **`v0.4.1` is tagged**: an
+annotated tag (object `008f22c`, tagger date 2026-11-02, cut under the owner
+tag-wave authorization) peeling to commit `a32813d` (2026-10-30). The
+published git tags are `v0.2.0` (`b3eaf97`, 2026-07-09), `v0.3.0` (tagger
+2026-07-10, `3bf51b6`) and `v0.4.1`; `0.4.0` itself was never tagged — its era
+bump `215717b` (2026-07-22) shipped only on the dev channel and was released
+inside 0.4.1. The phlix-plugins catalog pins release entries by tag with the
+version read from `plugin.json` at that tag, so `v0.4.1` resolves as a release
+entry; everything accumulated since it — 109 commits as of 2026-12-23
+(`git rev-list --count v0.4.1..HEAD`) — remains dev-channel only
+(default-branch HEAD pin, version `"dev"`, verified:false) until the next
+version cut. README prose referring to "before 0.4.1" (the URL-migration
+story) therefore delimits an actual published release, though the migration
+itself landed earlier, at the era bump `46cbb1d` (2026-07-28), inside the
+tagged `v0.4.1`.
 
 ## [Unreleased] — 0.4.x development line
 
@@ -830,3 +837,17 @@ describes dev-channel builds prior to `46cbb1d`, not an installed release.
 - P9-S5: improved episode mapping and anime-specific fields — `8bfe1f0`.
 - Shared `MetadataSourceInterface` implemented on the entry class — `49de55a`;
   `detain/phlix-shared` resolved from Packagist — `8ea6410` (2026-07-01).
+
+## [Corrections]
+
+- 2026-12-23 (phlix-plugin-anidb::S-anidb-043, finding anidb-023): the era
+  heading "## 0.4.1 (era bump `46cbb1d`, 2026-07-28 — never tagged)" above
+  stands verbatim under the house verbatim-history law, but its "never
+  tagged" annotation is no longer true: `v0.4.1` was tagged on 2026-11-02
+  (annotated tag object `008f22c`, peeling to commit `a32813d`) under the
+  owner tag-wave authorization. The heading's era-bump dating stays valid —
+  the 0.4.1 line of work began at `46cbb1d` (2026-07-28) — only the tag
+  status it recorded was overtaken by events. The adjacent
+  `## 0.4.0 (... — never tagged)` heading remains accurate: `0.4.0` was
+  never tagged and shipped inside 0.4.1. The current status block at the top
+  of this file carries the true state.

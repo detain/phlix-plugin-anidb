@@ -1156,6 +1156,119 @@ final class TitleDumpIndexerSchedulingTest extends TestCase
         $this->assertSame(0, $fetches, 'a cancelled download ran anyway');
     }
 
+    #[RunInSeparateProcess]
+    #[PreserveGlobalState(false)]
+    public function test_disable_abandons_a_started_fetch_and_its_late_completion_writes_nothing(): void
+    {
+        // S-anidb-028 (finding anidb-051): the other leg of onDisable — the
+        // arm whose body has ALREADY started. The transport's completion
+        // callback still holds the indexer and the HTTP client has no cancel
+        // API in play, so the instance-level abandoned stamp consulted at the
+        // settle gate is what keeps "disabled" meaning "stopped": a fake
+        // completing a perfectly valid fetch after the disable must land no
+        // index write, and must not release the marker either (a failed
+        // settle leaves it for the TTL retry floor — the cancel deliberately
+        // does not yank it from under the live fetch).
+        $this->loadCancellableTimerDouble();
+
+        $dir = $this->makeTmpDir();
+        $log = $this->makeTmpDir() . '/error.log';
+        ini_set('error_log', $log);
+
+        $fetches = 0;
+        /** @var (callable(?string): void)|null $lateCompletion */
+        $lateCompletion = null;
+
+        $client = static function (string $url, callable $onResult) use (&$fetches, &$lateCompletion): void {
+            ++$fetches;
+
+            if ($fetches === 1) {
+                // The genuinely async shape: fetch() returns with the
+                // response still owed; the test delivers it later.
+                $lateCompletion = $onResult;
+
+                return;
+            }
+
+            $onResult(gzencode(self::FIXTURE_DAT, 6));
+        };
+
+        // Production ordering, not the autoRun double's inline one: the real
+        // loop fires the one-shot on the NEXT tick, after add() returned its
+        // id and registerDeferredTimer() booked the arm. Firing inline would
+        // have the register's per-arm reset clobber $deferredAttemptStarted
+        // (the branch its docblock names for inline-invoking doubles) and
+        // make the cancel see a started body as un-started.
+        CancellableTimerDouble::$autoRun = false;
+
+        $indexer = new TitleDumpIndexer($dir, 'https://example.invalid/dump.gz', $client);
+        $this->assertTrue($indexer->downloadAndIndex());
+        $this->assertSame(0, $fetches, 'the one-shot fired before its tick');
+
+        CancellableTimerDouble::runQueued();
+
+        $this->assertSame(1, $fetches, 'the started arm never reached its transport');
+        $this->assertNotNull($lateCompletion, 'the fake transport settled inline instead of staying in flight');
+        $this->assertFileExists($dir . '/title_index.download.lock');
+
+        // Full production wiring, same shape as the un-started-arm test above:
+        // onDisable() runs the class-wide cancel against this armed instance.
+        $provider = new AnidbMetadataProvider(
+            [
+                'username'       => 'testuser',
+                'api_key'        => 'testkey',
+                'use_title_dump' => true,
+                'title_dump_url' => 'https://example.invalid/dump.gz',
+            ],
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            $dir,
+        );
+
+        $provider->onDisable();
+
+        $this->assertSame([1], CancellableTimerDouble::$deleted, 'onDisable() did not Timer::del() the started arm');
+        $this->assertFileExists(
+            $dir . '/title_index.download.lock',
+            'the cancel yanked the marker out from under a live fetch — the overlap race the marker exists to prevent',
+        );
+
+        // The fetch completes AFTER the disable with a valid dump.
+        $lateCompletion(gzencode(self::FIXTURE_DAT, 6));
+
+        $this->assertFileDoesNotExist(
+            $dir . '/title_index.json',
+            'a disabled plugin\'s late fetch wrote the index — the settle gate did not consult the abandoned stamp',
+        );
+        $this->assertFileExists(
+            $dir . '/title_index.download.lock',
+            'the abandoned settle released the marker — a dead plugin\'s completion must keep the TTL retry floor',
+        );
+        $this->assertStringContainsString(
+            'DISCARDED',
+            (string) file_get_contents($log),
+            'the abandoned late completion was not reported',
+        );
+
+        // The stamp is per-attempt, not per-instance: once the failed settle's
+        // TTL floor has aged out, a fresh arm on the same indexer completes
+        // normally — a disable can never permanently deaf an indexer. This
+        // leg's fake settles inline, so the autoRun double runs it inside
+        // add() exactly like the sync-transport tests elsewhere in this file.
+        CancellableTimerDouble::$autoRun = true;
+        touch($dir . '/title_index.download.lock', time() - (TitleDumpIndexer::IN_FLIGHT_TTL_SECONDS + 60));
+
+        $this->assertTrue($indexer->downloadAndIndex());
+        $this->assertSame(2, $fetches, 'the aged-out re-arm never reached its transport');
+        $this->assertFileExists($dir . '/title_index.json', 'a post-disable re-arm could not write the index');
+        $this->assertFileDoesNotExist($dir . '/title_index.download.lock', 'the successful re-settle kept the marker');
+    }
+
     // -------------------------------------------------------------------------
     // Helpers
     // -------------------------------------------------------------------------

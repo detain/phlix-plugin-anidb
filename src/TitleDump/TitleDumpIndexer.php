@@ -394,6 +394,21 @@ final class TitleDumpIndexer
     private bool $deferredAttemptStarted = false;
 
     /**
+     * S-anidb-028 (finding anidb-051): whether a plugin disable abandoned
+     * this instance's attempt.
+     *
+     * Set by {@see abandonDeferredAttempt()} and consulted at the settle
+     * gate ({@see processFetchedDump()}): a fetch already in flight when
+     * onDisable() ran has no cancel API in play — the armed timer is gone,
+     * but the transport's completion callback still holds this object — so
+     * the stamp is what keeps a dead plugin's late response from writing
+     * the index or releasing the marker. Per-attempt like the fields above:
+     * the next armed body clears it, so a re-enable is never woken into a
+     * permanently deaf indexer.
+     */
+    private bool $deferredAbandoned = false;
+
+    /**
      * S-anidb-11: per-attempt settle state.
      *
      * An attempt completes when its transport's callback lands — the instant
@@ -419,6 +434,18 @@ final class TitleDumpIndexer
      * Keyed by timer id, so the entry and its cancellation travel together.
      * Bounded: entries are removed by the body's finally, by the settle of an
      * inline-invoking double, or by a cancel — never by age-based leaks.
+     *
+     * THE ONE-INSTANCE-PER-PROCESS LAW (S-anidb-028, finding anidb-061):
+     * this registry is class-wide and {@see cancelDeferredDownloads()} is
+     * class-wide with it — one disable cancels EVERY arm in the process, so
+     * a second live indexer instance (the enabled provider plus a
+     * disposable adapter in the same worker, say) would have the first
+     * disable kill the other's armed daily scheduler. That reach is correct
+     * only under the host's singleton wiring — one provider, hence one
+     * retained manager, hence one indexer, per worker process (the INTEG
+     * review attested it) — and is kept blunt deliberately. Any change that
+     * lets a second instance arm must revisit the cancel (or make it
+     * per-instance).
      *
      * @var array<int, self>
      */
@@ -708,9 +735,12 @@ final class TitleDumpIndexer
      *
      * Only arms whose body has NOT started are fully torn down here. A body
      * that already started owns its own teardown — its finally clears the
-     * in-process flag and releases the marker under the ownership token — and
-     * yanking the marker out from under a live fetch would let a second
-     * downloader overlap it, the exact race the marker exists to prevent.
+     * in-process flag — and yanking the marker out from under a live fetch
+     * would let a second downloader overlap it, the exact race the marker
+     * exists to prevent. What a started body no longer owns is the WRITE:
+     * every cancelled arm carries {@see $deferredAbandoned}, so its late
+     * completion is discarded at the settle gate instead of rewriting the
+     * cache on a dead plugin's behalf (S-anidb-028, finding anidb-051).
      */
     public static function cancelDeferredDownloads(): void
     {
@@ -731,10 +761,13 @@ final class TitleDumpIndexer
      *
      * See {@see cancelDeferredDownloads()} for why a started body is left in
      * peace. The flag clear is idempotent: the body's own finally sets the
-     * same value.
+     * same value. The abandon stamp is set for EVERY arm, started or not —
+     * it is what the settle gate consults when a started body's fetch
+     * completes after the disable (S-anidb-028).
      */
     private function abandonDeferredAttempt(int $timerId): void
     {
+        $this->deferredAbandoned = true;
         $this->downloadInFlight = false;
 
         if ($this->deferredTimerId === $timerId) {
@@ -827,6 +860,7 @@ final class TitleDumpIndexer
         $this->deferredAttemptStarted = true;
         $this->attemptSettled = false;
         $this->attemptOutcome = false;
+        $this->deferredAbandoned = false;
 
         try {
             $indexFile = $this->indexFilePath();
@@ -1621,6 +1655,21 @@ final class TitleDumpIndexer
      */
     private function processFetchedDump(?string $fetchResult): void
     {
+        if ($this->deferredAbandoned) {
+            // S-anidb-028 (finding anidb-051): the plugin was disabled while
+            // this fetch was in flight. The armed timer is gone, but the
+            // transport's completion callback still holds this object, and
+            // Workerman\Http\Client has no cancel API in play here — the
+            // stamp is what makes "disabled" mean "stopped": the body is
+            // discarded unread, no index write lands, and the settle is a
+            // failure, so the marker is left for its TTL as the retry floor
+            // (never released by a dead plugin's late success).
+            $this->logNotice('TitleDumpIndexer: DISCARDED response — the fetch completed after the plugin was disabled; the abandoned attempt writes nothing (S-anidb-028).');
+            $this->settleAttempt(false);
+
+            return;
+        }
+
         if ($fetchResult === null) {
             // The transport layer logged the concrete cause (exception class and
             // message in defaultHttpClient's error arm, or its off-loop

@@ -24,6 +24,7 @@ declare(strict_types=1);
 namespace Phlix\Anidb\Tests\Unit;
 
 use Phlix\Anidb\AnidbMetadataProvider;
+use Phlix\Anidb\TitleDump\TitleDumpManager;
 use Phlix\Anidb\TitleDump\TitleDumpUrlMigration;
 use Phlix\Anidb\Udp\UdpClient;
 use Phlix\Anidb\Udp\UdpClientInterface;
@@ -532,5 +533,186 @@ final class SettingsNormalizationTest extends TestCase
         $settings = $reflection->getValue($provider);
         $this->assertSame('legacy', $settings['username']);
         $this->assertFalse($settings['use_title_dump']);
+    }
+
+    // ------------------------------------------------------------------
+    // S-anidb-016 (review anidb-018) — title-dump manager retarget on
+    // re-delivery. TitleDumpManager owns its cache dir + dump URL for its
+    // whole life, and the provider used to build it exactly once behind a
+    // null-guard in onEnable(): a re-delivery that moved title_dump_url or
+    // cache_dir kept the original target forever, and a use_title_dump
+    // off→on flip never rebuilt it (on→off was only honored per-call by the
+    // readers — the easy-to-miss asymmetry). applySettings() now reconciles
+    // the provider-OWNED manager whenever the use flag, the effective dump
+    // URL or the resolved cache dir moves. The host delivers settings only
+    // to fresh instances (PluginLoader::updateSettings is persist-only —
+    // see the configure() docblock), so these pins exercise the intake's
+    // own contract through repeated configure() calls.
+    // ------------------------------------------------------------------
+
+    private function dumpManagerOf(AnidbMetadataProvider $provider): ?TitleDumpManager
+    {
+        $property = new \ReflectionProperty($provider, 'titleDumpManager');
+
+        /** @var TitleDumpManager|null $manager */
+        $manager = $property->getValue($provider);
+
+        return $manager;
+    }
+
+    /**
+     * The (cacheDir, titleDumpUrl) pair a manager is bound to — the exact
+     * two values the retarget law is about.
+     *
+     * @return array{0: string, 1: string}
+     */
+    private function dumpTargetOf(TitleDumpManager $manager): array
+    {
+        $cacheDir = new \ReflectionProperty(TitleDumpManager::class, 'cacheDir');
+        $url = new \ReflectionProperty(TitleDumpManager::class, 'titleDumpUrl');
+
+        /** @var array{0: string, 1: string} $target */
+        $target = [$cacheDir->getValue($manager), $url->getValue($manager)];
+
+        return $target;
+    }
+
+    public function test_use_title_dump_off_on_flip_rebuilds_the_manager(): void
+    {
+        [$provider] = $this->configurableProvider();
+
+        // Fresh-intake posture: the first delivery never builds — the
+        // host flow is construct → configure → onEnable, and onEnable()
+        // owns the lazy wire-up.
+        $provider->configure(['use_title_dump' => true]);
+        $this->assertNull(
+            $this->dumpManagerOf($provider),
+            'intake must not pre-empt onEnable()\'s lazy build on the fresh-instance path',
+        );
+
+        $provider->configure(['use_title_dump' => false]);
+        $this->assertNull($this->dumpManagerOf($provider));
+
+        // The flip back ON must rebuild — the readers honored on→off per
+        // call, which is exactly what made the missing off→on build easy
+        // to miss (anidb-018).
+        $provider->configure(['use_title_dump' => true]);
+        $manager = $this->dumpManagerOf($provider);
+        $this->assertNotNull($manager, 'off→on symmetry: re-enabling the dump at intake builds the manager');
+        [, $url] = $this->dumpTargetOf($manager);
+        $this->assertSame(TitleDumpUrlMigration::DEFAULT_URL, $url);
+    }
+
+    public function test_redelivery_with_a_changed_dump_url_retargets_the_manager(): void
+    {
+        [$provider] = $this->configurableProvider();
+
+        // Arm a live manager through the off→on flip (the same intake
+        // contract, without needing a container for onEnable() here).
+        $provider->configure(['use_title_dump' => false]);
+        $provider->configure(['use_title_dump' => true]);
+        $before = $this->dumpManagerOf($provider);
+        $this->assertNotNull($before);
+
+        $provider->configure([
+            'use_title_dump' => true,
+            'title_dump_url' => 'https://mirror.example/anime-titles.dat.gz',
+        ]);
+
+        $after = $this->dumpManagerOf($provider);
+        $this->assertNotNull($after, 'a moved dump URL must keep the dump armed, never strand it');
+        $this->assertNotSame($before, $after, 'the manager is rebuilt, not mutated under a loader that holds the old one');
+        [, $url] = $this->dumpTargetOf($after);
+        $this->assertSame(
+            'https://mirror.example/anime-titles.dat.gz',
+            $url,
+            'a re-delivered instance must not keep serving the original URL forever',
+        );
+    }
+
+    public function test_redelivery_with_a_changed_cache_dir_retargets_the_manager(): void
+    {
+        [$provider] = $this->configurableProvider();
+
+        $provider->configure(['use_title_dump' => false]);
+        $provider->configure(['use_title_dump' => true, 'cache_dir' => '/phlix-anidb-s016-cache-a']);
+        $before = $this->dumpManagerOf($provider);
+        $this->assertNotNull($before, 'the off→on flip builds against the delivered cache_dir');
+        [$cacheBefore] = $this->dumpTargetOf($before);
+        $this->assertSame('/phlix-anidb-s016-cache-a', $cacheBefore);
+
+        $provider->configure(['use_title_dump' => true, 'cache_dir' => '/phlix-anidb-s016-cache-b']);
+
+        $after = $this->dumpManagerOf($provider);
+        $this->assertNotNull($after);
+        $this->assertNotSame($before, $after, 'a moved cache dir retargets the manager');
+        [$cacheAfter] = $this->dumpTargetOf($after);
+        $this->assertSame(
+            '/phlix-anidb-s016-cache-b',
+            $cacheAfter,
+            'the index must never keep being served from the abandoned directory',
+        );
+    }
+
+    public function test_redelivery_of_identical_dump_values_keeps_the_live_manager(): void
+    {
+        [$provider] = $this->configurableProvider();
+
+        $provider->configure(['use_title_dump' => false]);
+        $provider->configure(['use_title_dump' => true]);
+        $first = $this->dumpManagerOf($provider);
+        $this->assertNotNull($first);
+
+        // Idempotence law (phlix-anidb-046 posture): the same values again
+        // must not churn the manager — a loaded index survives intake.
+        $provider->configure(['use_title_dump' => true]);
+
+        $this->assertSame($first, $this->dumpManagerOf($provider), 'identical re-delivery is idempotent');
+    }
+
+    public function test_injected_dump_manager_is_never_replaced_by_redelivery(): void
+    {
+        $injected = new TitleDumpManager('/phlix-anidb-s016-injected', TitleDumpUrlMigration::DEFAULT_URL);
+
+        $transport = new class implements UdpClientInterface {
+            public function open(): void
+            {
+            }
+
+            public function send(string $data): ?string
+            {
+                return null;
+            }
+
+            public function close(): void
+            {
+            }
+
+            public function lastReplyHost(): string
+            {
+                return 'api.anidb.net';
+            }
+
+            public function lastReplyPort(): int
+            {
+                return 9000;
+            }
+        };
+
+        $waiter = new class implements WaiterInterface {
+            public function wait(float $seconds): void
+            {
+            }
+        };
+
+        $provider = new AnidbMetadataProvider(udpClient: $transport, waiter: $waiter, titleDumpManager: $injected);
+
+        // The injector owns the seam: moved settings must neither swap the
+        // object out from under its owner nor drop it — the same posture
+        // the transport and session markers keep.
+        $provider->configure(['use_title_dump' => true, 'title_dump_url' => 'https://mirror.example/anime-titles.dat.gz']);
+        $provider->configure(['use_title_dump' => false]);
+
+        $this->assertSame($injected, $this->dumpManagerOf($provider), 'an injected manager is neither replaced nor dropped');
     }
 }

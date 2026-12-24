@@ -307,6 +307,25 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
     private ?UdpClient $injectedSession = null;
 
     /**
+     * S-anidb-016 (review anidb-018): the title-dump manager marker, the same
+     * injected-seam law as the transport and session above — an injected
+     * manager belongs to its injector (test seam, host with its own owner)
+     * and is never replaced or dropped by a settings re-delivery.
+     */
+    private ?TitleDumpManager $injectedDumpManager = null;
+
+    /**
+     * The (use flag, effective dump URL, resolved cache dir) triple the last
+     * intake settled on — the baseline {@see reconcileTitleDumpManager()}
+     * diffs against. Null until the first intake records it; on that first
+     * intake nothing is built (the fresh-host flow leaves the lazy build to
+     * onEnable(), unchanged).
+     *
+     * @var array{0: bool, 1: string, 2: string}|null
+     */
+    private ?array $dumpSignature = null;
+
+    /**
      * The explicit $cacheDir constructor argument, kept for applySettings so
      * the documented resolution order (explicit arg → settings cache_dir →
      * env → temp) survives across configure() re-delivery unchanged.
@@ -446,6 +465,7 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
         $this->logger = $logger;
         $this->injectedTransport = $udpClient;
         $this->injectedSession = $udpSession;
+        $this->injectedDumpManager = $titleDumpManager;
         $this->explicitCacheDir = $cacheDir;
         $this->clock = $clock ?? static fn (): float => (float) time();
         $this->waiter = $waiter ?? new CooperativeWaiter();
@@ -476,14 +496,28 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
      * the same values is idempotent: normalization is pure and the migration
      * notice is one-shot per fossil value (phlix-anidb-046 marker).
      *
-     * A later re-delivery on a resident worker (live admin re-save) replaces
-     * the default-path session under the new settings: the retired session is
-     * closed and the next lookup reconnects lazily — the same posture as an
-     * onDisable/onEnable cycle, so a revoked credential never serves commands.
-     * Injected transports and sessions (test seams, hosts with their own
-     * owner) are never replaced by a re-delivery — their injector keeps
-     * ownership; a retired default-path session does still close the
-     * transport it runs on, and only an injected SESSION object is immune.
+     * A later re-delivery replaces the default-path session under the new
+     * settings: the retired session is closed and the next lookup reconnects
+     * lazily — the same posture as an onDisable/onEnable cycle, so a revoked
+     * credential never serves commands — and reconciles the provider-owned
+     * title-dump manager when the use flag, dump URL or cache dir moved
+     * (S-anidb-016, review anidb-018). Injected transports, sessions and
+     * dump managers (test seams, hosts with their own owner) are never
+     * replaced by a re-delivery — their injector keeps ownership; a retired
+     * default-path session does still close the transport it runs on, and
+     * only an injected SESSION object is immune.
+     *
+     * The lifecycle this intake actually SERVES is fresh-instance delivery
+     * only (S-anidb-016 truth-correction): the host builds a new entry
+     * instance per enable cycle and calls configure() once against it, and a
+     * live admin re-save is persist-only — PluginLoader::updateSettings()
+     * writes the settings blob and never reaches a resident worker
+     * (phlix-server src/Plugins/PluginLoader.php:1108-1111). An operator who
+     * changes settings must RE-ENABLE the plugin for them to take effect;
+     * the README's "re-enable so it re-reads" is the true advice, and the
+     * second-delivery behavior described above is the intake's own contract
+     * for hosts/tests that drive it twice on one object, not a promise that
+     * the shipped host ever does.
      *
      * @param array<string, mixed> $settings Raw host-delivered settings map.
      */
@@ -508,7 +542,11 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
     /**
      * Normalize a raw host-delivered settings map and (re)build the default
      * pacing coordinator + UDP session against it, honouring the injected-seam
-     * markers recorded by the constructor.
+     * markers recorded by the constructor. S-anidb-016 (review anidb-018):
+     * also reconciles the provider-OWNED title-dump manager with the
+     * delivered target — the dump triple (use flag, URL, cache dir) never
+     * moved a live manager before, so a re-delivery kept serving the
+     * original cacheDir/title_dump_url forever.
      *
      * @param array<string, mixed> $settings Raw host-delivered settings map.
      */
@@ -573,6 +611,10 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
                 $effectiveDumpUrl,
             );
         }
+        // S-anidb-016 (review anidb-018): keep the title-dump manager pointed
+        // at the delivered target. Runs after both inputs it diffs are final
+        // (normalized settings + resolved cache dir).
+        $this->reconcileTitleDumpManager();
         // ANI-S23: with the default (production) transport, exactly one
         // process host-wide owns the AniDB socket and all packets are paced
         // against a shared ledger. Injected transports/sessions (tests, hosts
@@ -612,6 +654,59 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
             }
             $this->connected = false;
         }
+    }
+
+    /**
+     * S-anidb-016 (review anidb-018): keep the provider-OWNED title-dump
+     * manager pointed at the delivered target.
+     *
+     * TitleDumpManager binds its cache dir and dump URL for the whole of its
+     * life, and the manager used to be built exactly once behind a null-guard
+     * in onEnable() — so a re-delivery that moved title_dump_url or cache_dir
+     * kept the original target forever, and a use_title_dump off→on flip
+     * never rebuilt it at all (on→off was honored only by the per-call
+     * readers — the asymmetry this closes). The dump triple (use flag,
+     * effective URL, resolved cache dir) is diffed against the last intake:
+     * unchanged is idempotent (a loaded index survives re-delivery of the
+     * same values); a move rebuilds the manager against the new target, or
+     * drops it when the flag went off so ensureConnected() honors the off
+     * state too. The FIRST intake builds nothing — the fresh-host flow
+     * (construct → configure → onEnable) leaves the lazy build to onEnable(),
+     * unchanged. An injected manager is never touched: its injector owns the
+     * seam, the same law as the transport and session markers.
+     */
+    private function reconcileTitleDumpManager(): void
+    {
+        $signature = [
+            $this->settings['use_title_dump'],
+            $this->settings['title_dump_url'],
+            $this->cacheDir,
+        ];
+
+        $previous = $this->dumpSignature;
+        $this->dumpSignature = $signature;
+
+        if ($this->injectedDumpManager !== null) {
+            return;
+        }
+
+        if ($previous === null || $previous === $signature) {
+            return;
+        }
+
+        if (!$this->settings['use_title_dump']) {
+            $this->titleDumpManager = null;
+
+            return;
+        }
+
+        $manager = new TitleDumpManager($this->cacheDir, $this->settings['title_dump_url']);
+
+        if ($this->logger !== null) {
+            $manager->setLogger($this->logger);
+        }
+
+        $this->titleDumpManager = $manager;
     }
 
     /**

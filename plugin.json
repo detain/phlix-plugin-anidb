@@ -39,14 +39,14 @@
             "default": "https://anidb.net/api/anime-titles.dat.gz",
             "tier": "advanced",
             "label": "Title Dump URL",
-            "description": "Source URL for the anime-titles.dat.gz file. Optional; change only if using a mirror. Must be HTTPS. AniDB sits behind Cloudflare, which answers plain-HTTP requests with a 403, so a plain-HTTP mirror is refused (no download) unless the server environment sets PHLIX_ANIDB_ALLOW_HTTP_DUMP_MIRROR=1. Redirects are never followed, and per-attempt ceilings (compressed, decompressed, line, record) refuse a broken or hostile mirror fail-closed without writing anything. See README \"Title-dump timing and disk expectations\" and the refusal index under \"Troubleshooting\"."
+            "description": "Source URL for the anime-titles.dat.gz file. Optional; change only if using a mirror. Must be HTTPS. AniDB sits behind Cloudflare, which answers plain-HTTP requests with a 403, so a plain-HTTP mirror is refused (no download) unless the server environment sets PHLIX_ANIDB_ALLOW_HTTP_DUMP_MIRROR=1. Redirects are never followed, and per-attempt ceilings (compressed, decompressed, line, record) refuse a broken or hostile mirror fail-closed without writing anything. Re-enable required after changing title_dump_url: the host delivers settings only to a freshly enabled instance (saving alone is persist-only and never reaches a running worker). See README \"Title-dump timing and disk expectations\" and the refusal index under \"Troubleshooting\"."
         },
         "cache_dir": {
             "type": "string",
             "required": false,
             "tier": "advanced",
             "label": "Title Dump Cache Directory",
-            "description": "Absolute path of the writable directory holding the title-dump index. It MUST live outside the read-only plugin tree. It MUST NOT be world-writable, because the index is served from it. A relative path, a non-string value, or an existing world-writable directory is refused at plugin construction. Leave unset to fall back to the PHLIX_ANIDB_CACHE_DIR environment variable, then sys_get_temp_dir()/phlix-plugin-anidb. Disabling or uninstalling deletes nothing: the lock, ledger, marker and index files here are inert once the plugin is gone and the directory is safe to delete; see README \"Uninstall and the files it leaves behind\"."
+            "description": "Absolute path of the writable directory holding the title-dump index. It MUST live outside the read-only plugin tree. It MUST NOT be world-writable, because the index is served from it. A relative path, a non-string value, or an existing world-writable directory is refused at plugin construction. Leave unset to fall back to the PHLIX_ANIDB_CACHE_DIR environment variable, then sys_get_temp_dir()/phlix-plugin-anidb. Re-enable required after changing cache_dir: the host delivers settings only to a freshly enabled instance (saving alone is persist-only and never reaches a running worker). Disabling or uninstalling deletes nothing: the lock, ledger, marker and index files here are inert once the plugin is gone and the directory is safe to delete; see README \"Uninstall and the files it leaves behind\"."
         },
         "description_pacing_budget_seconds": {
             "type": "integer",

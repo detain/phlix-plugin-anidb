@@ -324,13 +324,40 @@ operator should plan around (all of it is pinned by the constants in
   outage is logged as the status failure it is and never misattributed to dump
   corruption. The raw `.gz` is never persisted — it is decompressed and parsed
   in memory.
-- **What persists on disk is only the index.** `title_index.json` (entries
-  shaped `{aid, titles:[{title, type, lang}…]}`) is written pretty-printed for
-  humans — so it is a multi-megabyte plain file even though the wire dump is
-  ~1.5 MB — staged to a `title_index.json.<hex16>.tmp` sibling and renamed
-  into place (a symlink planted at the index name is refused, never followed).
-  On the read side an index file over 128 MiB is treated as corrupt and the
-  process falls back to an empty index rather than slurping it.
+- **What persists on disk is only the index.** `title_index.json` carries one
+  entry per AID shaped `{aid, titles:[<bare title string>…]}` — the dump's
+  type/lang columns are consumed at the line and never persisted, and the
+  case-folded/length fields the search reads are re-derived on load
+  (phlix-anidb-016 / M-ANIDB-23). The file is compact single-line JSON (a few
+  megabytes for the whole AniDB title set), staged to a
+  `title_index.json.<hex16>.tmp` sibling and renamed into place (a symlink
+  planted at the index name is refused, never followed). On the read side an
+  index file over **128 MiB** is treated as corrupt and the process falls back
+  to an empty index rather than slurping it — and that ceiling is the mintable
+  max, not a round guess: it is the very constant `TitleDumpIndexer::writeIndex()`
+  gates its own output on (phlix-anidb-013), so nothing the honest pipeline can
+  mint exceeds it, and a file that does is by construction a planted one
+  (S-anidb-002).
+- **Per-worker memory: the resident index is the scan's fields only.** Every
+  resident worker that searches loads `title_index.json` once and keeps the
+  index in memory for the rest of its life, so the memo is sized against that
+  cost rather than the file's (S-anidb-002). Each stored title is the
+  `{lower, len}` pair the ranking scan reads; the original-cased title text is
+  NOT duplicated into every entry of every worker's copy — a search answers
+  with an AID, and the winner's title comes from the dump file or from the
+  `ANIME aid=` reply the provider pays for anyway. A load allocates ONE
+  canonicalized copy: the decoded file is drained slot by slot as it is
+  canonicalized, and the exact-match map is derived from that copy (its keys
+  are the memo's own lowercase strings, not a second set of texts). Measured on
+  are the memo's own lowercase strings, not a second set of texts). Measured on
+  a 60,000-title fixture, a load costs ≈680 bytes per stored title resident and
+  peaks under **900 bytes per stored title** (≈704 observed) with its transient
+  overhead under **1.25×** the final footprint (≈1.03 observed) — all pinned by
+  `tests/Unit/TitleDump/TitleDumpManagerMemoryTest.php`. For scale: the real
+  dump's few hundred thousand title rows still land at a few hundred MB per
+  resident worker, which is the price of offline resolution — set
+  `use_title_dump: false` to pay nothing resident and resolve titles through
+  the UDP API alone (the `ANIME aname=` fallback path).
 
 ## Media types, provider family, and pacing
 

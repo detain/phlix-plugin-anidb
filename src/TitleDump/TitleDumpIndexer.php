@@ -33,7 +33,16 @@ use Workerman\Http\Client;
  * The persisted shape carries ONLY the raw title string (phlix-anidb-016): the
  * dump's type/lang columns are consumed at the line and never persisted, and
  * the case-folded/length fields TitleDumpManager::search() actually uses are
- * re-derived on load by the Manager (M-ANIDB-23). Encoding contract (S-anidb-12):
+ * re-derived on load by the Manager (M-ANIDB-23).
+ *
+ * S-anidb-002 makes this file the SOLE carrier of the original-cased title
+ * text: the Manager's resident memo now stores only the derived {lower, len}
+ * pair the ranking scan reads, so any consumer that needs a hit's title (the
+ * rare scan-hit path) recovers it from here — or from the `ANIME aid=` reply
+ * the provider pays for anyway — and never from a per-entry copy in every
+ * worker's memory. The writer must therefore keep persisting the raw title
+ * verbatim; dropping it to shave the file would make the text unrecoverable.
+ * Encoding contract (S-anidb-12):
  * unescaped UTF-8 with invalid bytes substituted (phlix-anidb-014), compact
  * single-line output (no JSON_PRETTY_PRINT, phlix-anidb-016), and a strlen()
  * size gate BEFORE any file is staged — the write cap is the very constant the

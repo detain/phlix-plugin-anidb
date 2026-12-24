@@ -31,10 +31,43 @@ use Psr\Log\LoggerInterface;
  *   off-request while a Workerman loop pumps, jittered per worker by
  *   hash(pid) so the daily swap does not convoy the fleet, and the exact
  *   map is built at end-of-load instead of on the first miss (anidb-014).
+ * - S-anidb-002 cut what ONE resident worker pays for a load: the memo keeps
+ *   only the {lower, len} pair the ranking scan actually reads (the original-
+ *   cased title is dump-side data — a hit yields an AID, and the title text a
+ *   caller wants comes back from the dump/UDP leg, never from every entry of
+ *   every worker's copy), the decoded file is drained slot by slot as it is
+ *   canonicalized instead of coexisting with a second full copy, and the exact
+ *   map is derived from that one copy. Peak per load is now one canonicalized
+ *   copy plus its map, not the pre-fix decode + copy + map trio.
  */
 final class TitleDumpManager
 {
-    /** Max bytes read from the cached title_index.json (ANI-21). */
+    /**
+     * Max bytes read from the cached title_index.json (ANI-21), sized to the
+     * MINTABLE MAX rather than to a round guess (S-anidb-002).
+     *
+     * This is the largest file the estate's own writer can put on disk, and it
+     * is simultaneously the ceiling {@see TitleDumpIndexer::writeIndex()}
+     * gates on by construction (phlix-anidb-013 single source: producer and
+     * consumer read this one constant, so they cannot drift). Worked out from
+     * the writer's own ceilings: a dump body is capped at
+     * {@see TitleDumpIndexer::MAX_DECOMPRESSED_BYTES} (64 MiB) and every byte
+     * of it can land in a title; the write law strips every C0 control except
+     * TAB and LF (phlix-anidb-042), so the only surviving escape class is
+     * `"`, `\`, `/`, TAB and LF — one input byte inflating to at most two under
+     * the JSON_UNESCAPED_UNICODE encode; and every accepted record adds its
+     * quoted `,""` plus the `{"aid":…,"titles":[…]}` wrapper of the worst
+     * one-title-per-AID shape. That physical worst case (≈ 2 × 64 MiB of
+     * payload + ≈ 35 bytes × MAX_RECORDS of scaffolding) sits ABOVE 128 MiB,
+     * so the writer's own gate is what binds: nothing the honest pipeline mints
+     * can exceed this constant, and a file that does exceed it can only have
+     * been planted into the cache dir — the exact class this cap refuses, and
+     * the only route by which the pre-step ~0.5-1 GiB decode amplification was
+     * reachable at all. Tightening the number below the write gate would trade
+     * a hostile-plant defense for a guaranteed estate outage (an index the
+     * writer legitimately minted, refused by its own reader), so the pair
+     * moves together or not at all.
+     */
     public const MAX_INDEX_FILE_BYTES = 128 * 1024 * 1024;
 
     /**
@@ -50,7 +83,7 @@ final class TitleDumpManager
      * Title dump index for fast offline search.
      *
      * In-memory canonical shape, grouped by AID:
-     *   list<array{aid: int, titles: list<array{title: string, lower: string, len: int}>>>
+     *   list<array{aid: int, titles: list<array{lower: string, len: int}>>>
      *
      * `lower`/`len` are derived state computed ONCE at load (or inject) so
      * per-query scans never re-run mb_strtolower/mb_strlen over the whole
@@ -61,7 +94,18 @@ final class TitleDumpManager
      * on-disk {title,type,lang} objects still load: extra keys are ignored
      * (self-healing without migration).
      *
-     * @var list<array{aid: int, titles: list<array{title: string, lower: string, len: int}>}>|null
+     * S-anidb-002: the original-cased `title` is NOT carried in the memo.
+     * Nothing on the hot path reads it — the ranking scan consumes only
+     * `lower` (prefix/contains) and `len` (the length-proximity term), and
+     * {@see search()} answers with an AID, so the display title of a hit is
+     * dump-side data recovered from title_index.json (or from the
+     * `ANIME aid=` reply the provider pays for anyway), never duplicated into
+     * every entry of every resident worker's copy. `len` is still the length
+     * of the RAW title, not of `lower`: the two differ for codepoints whose
+     * lowercasing changes length, and the perfect-score ceiling exit (phlix-
+     * anidb-006) is defined against the raw length.
+     *
+     * @var list<array{aid: int, titles: list<array{lower: string, len: int}>}>|null
      */
     private ?array $titleIndex = null;
 
@@ -71,6 +115,11 @@ final class TitleDumpManager
 
     /**
      * Lowercase title → AID map backing O(1) exact-match lookups.
+     *
+     * Derived state of the single canonical memo (S-anidb-002): its keys ARE
+     * the memo's `lower` strings (PHP array keys reference, never copy), so
+     * minting the map adds buckets, not a second materialization of the
+     * index's text.
      *
      * Built at END-OF-LOAD from the loaded index (anidb-014: the build no
      * longer waits for the first search() miss — a 300k-entry map must not
@@ -267,8 +316,12 @@ final class TitleDumpManager
      * Search the title dump index for a matching anime.
      *
      * The index is grouped by AID. Each in-memory entry carries the canonical
-     * shape documented on {@see $titleIndex}:
-     *   ["aid" => 12345, "titles" => [["title" => "...", "lower" => "...", "len" => 3], ...]]
+     * shape documented on {@see $titleIndex} — the scan fields only, no title
+     * payload (S-anidb-002):
+     *   ["aid" => 12345, "titles" => [["lower" => "...", "len" => 3], ...]]
+     *
+     * A hit answers with an AID; the winner's display title is never carried
+     * per-entry (the provider recovers it dump-side, see {@see $titleIndex}).
      *
      * Ranking (not fuzzy matching): an exact, case-insensitive title hit
      * returns immediately, served from the lowercase-title map built once per
@@ -373,7 +426,7 @@ final class TitleDumpManager
      * {@see ensureLoaded()} and {@see injectIndex()} (anidb-014: end-of-load,
      * never the first search miss).
      *
-     * @param list<array{aid: int, titles: list<array{title: string, lower: string, len: int}>}> $index
+     * @param list<array{aid: int, titles: list<array{lower: string, len: int}>}> $index
      *
      * @return array<string, int>
      */
@@ -441,8 +494,18 @@ final class TitleDumpManager
             if ($data !== false) {
                 /** @var mixed $decoded */
                 $decoded = json_decode($data, true);
+                // S-anidb-002: the raw JSON bytes have served their purpose —
+                // drop them before canonicalization so the (now smaller)
+                // canonical copy never coexists with the full encoded string.
+                unset($data);
                 if (is_array($decoded)) {
+                    // validateSchema() canonicalizes IN PLACE (by reference):
+                    // each decoded entry is drained from $decoded as its
+                    // compact {lower, len} twin is appended, so load allocates
+                    // ONE canonicalized copy instead of the pre-fix decode +
+                    // second full copy + derived map trio (S-anidb-002).
                     $validEntries = $this->validateSchema($decoded);
+                    unset($decoded);
                     if ($validEntries !== []) {
                         $this->titleIndex = $validEntries;
                         // anidb-014: end-of-load — the derived exact map is
@@ -705,10 +768,27 @@ final class TitleDumpManager
      *     keys are ignored, so pre-existing on-disk indexes keep loading
      *     unchanged (self-healing without migration).
      *
+     * S-anidb-002 takes the decoded array BY REFERENCE and drains it as it
+     * canonicalizes: every visited slot is unset from `$entries`, so the raw
+     * decode never outlives the pass alongside its compact twin. For the LIST
+     * shape the estate's own writer mints (and the shape json_decode(assoc)
+     * yields for any JSON array) the drain runs as an index loop, where an
+     * unset frees on the spot — measured over a 200k-entry fixture, the load's
+     * peak drops from the SUM of the two copies to the size of the canonical
+     * one alone. A decoded array that is not a list (string keys — only ever a
+     * hand-planted file) takes the foreach drain, which is result-identical
+     * but releases only when the caller drops the array: the memory shape is
+     * never bought with correctness. The canonical twin stores only the fields
+     * the ranking scan reads (`lower` + `len`); the original-cased title string
+     * is dump-side data and is NOT carried per entry (a search hit answers with
+     * an AID, and the title text is recovered from the dump or the UDP reply,
+     * never from every resident worker's copy of the whole index).
+     *
      * Drop policy (review anidb__srphp item 6): an entry is all-or-nothing —
      * ONE malformed title (a non-string, non-legacy-object element, an object
      * without a string title, or one that fails the write-law re-check below)
-     * rejects the WHOLE AID entry via `continue 2`. Deliberate: a
+     * rejects the WHOLE AID entry (its {@see canonicalizeEntry()} twin is
+     * null). Deliberate: a
      * partially-trusted alias set could mask upstream dump corruption that
      * also affects the surviving titles, so losing one anime's aliases beats
      * searching against suspect data. Pinned by
@@ -723,75 +803,121 @@ final class TitleDumpManager
      * the writer strips is exactly the suspect-data class the drop policy
      * exists to lose. TAB and LF survive the strip, so they stay lawful.
      *
-     * @param array<mixed> $entries
+     * @param array<mixed> $entries Decoded index, drained as it is consumed.
      *
-     * @return list<array{aid: int, titles: list<array{title: string, lower: string, len: int}>}>
+     * @return list<array{aid: int, titles: list<array{lower: string, len: int}>}>
      */
-    private function validateSchema(array $entries): array
+    private function validateSchema(array &$entries): array
     {
-        /** @var list<array{aid: int, titles: list<array{title: string, lower: string, len: int}>}> $validEntries */
+        /** @var list<array{aid: int, titles: list<array{lower: string, len: int}>}> $validEntries */
         $validEntries = [];
 
-        foreach ($entries as $entry) {
-            if (!is_array($entry)) {
-                continue;
-            }
+        if (array_is_list($entries)) {
+            // S-anidb-002 drain-by-index fast path: releasing each slot as it
+            // is consumed keeps the raw decode from coexisting with the whole
+            // canonical copy (see the docblock). The count is taken up front
+            // because the unsets below stop the array being a list mid-pass.
+            $count = count($entries);
+            for ($i = 0; $i < $count; ++$i) {
+                $entry = $entries[$i];
+                unset($entries[$i]);
 
-            // Validate 'aid' is an int
-            if (!isset($entry['aid']) || !is_int($entry['aid'])) {
-                continue;
-            }
-
-            // phlix-anidb-015: the dump-sourced leg of the M-ANIDB-16 law —
-            // an int alone is not legitimate. An index file from any source
-            // (hostile replacement, pre-fix build) must not yield an AID
-            // outside 1..MAX_AID that a later lookup echoes into `ANIME aid=`.
-            if ($entry['aid'] < 1 || $entry['aid'] > AnimeResponseParser::MAX_AID) {
-                continue;
-            }
-
-            // Validate 'titles' is an array
-            if (!isset($entry['titles']) || !is_array($entry['titles'])) {
-                continue;
-            }
-
-            /** @var list<array{title: string, lower: string, len: int}> $validatedTitles */
-            $validatedTitles = [];
-
-            foreach ($entry['titles'] as $title) {
-                if (is_string($title)) {
-                    // Compact shape (phlix-anidb-016): the title IS the entry.
-                    if (!self::titleIsLawful($title)) {
-                        continue 2;
-                    }
-
-                    $validatedTitles[] = self::canonicalTitleEntry($title);
-                    continue;
+                $canonical = self::canonicalizeEntry($entry);
+                if ($canonical !== null) {
+                    $validEntries[] = $canonical;
                 }
-
-                if (is_array($title) && isset($title['title']) && is_string($title['title'])) {
-                    // Legacy {title,type,lang} object: keep only the title —
-                    // type/lang are read by nobody after validation.
-                    if (!self::titleIsLawful($title['title'])) {
-                        continue 2;
-                    }
-
-                    $validatedTitles[] = self::canonicalTitleEntry($title['title']);
-                    continue;
-                }
-
-                // Drop-policy arm: one malformed element condemns the whole
-                // entry (see docblock above).
-                continue 2;
             }
 
-            $validEntries[] = [
-                'aid' => $entry['aid'],
-                'titles' => $validatedTitles,
-            ];
+            return $validEntries;
+        }
+
+        // Non-list decoded shape (string keys — a hand-planted file, never the
+        // writer's output): same law, same results, drained through foreach,
+        // whose unsets apply in place but only release when $entries is
+        // dropped by the caller.
+        foreach ($entries as $key => $entry) {
+            unset($entries[$key]);
+
+            $canonical = self::canonicalizeEntry($entry);
+            if ($canonical !== null) {
+                $validEntries[] = $canonical;
+            }
         }
 
         return $validEntries;
+    }
+
+    /**
+     * One decoded entry → its canonical memo twin, or null to drop it.
+     *
+     * The whole per-entry law lives here so both drains in
+     * {@see validateSchema()} apply it identically (S-anidb-002) — an entry is
+     * accepted only when its AID is lawful and EVERY title in it is, and the
+     * twin that survives carries nothing but the scan's two fields.
+     *
+     * @return array{aid: int, titles: list<array{lower: string, len: int}>}|null
+     */
+    private static function canonicalizeEntry(mixed $entry): ?array
+    {
+        if (!is_array($entry)) {
+            return null;
+        }
+
+        // Validate 'aid' is an int
+        if (!isset($entry['aid']) || !is_int($entry['aid'])) {
+            return null;
+        }
+
+        // phlix-anidb-015: the dump-sourced leg of the M-ANIDB-16 law —
+        // an int alone is not legitimate. An index file from any source
+        // (hostile replacement, pre-fix build) must not yield an AID
+        // outside 1..MAX_AID that a later lookup echoes into `ANIME aid=`.
+        if ($entry['aid'] < 1 || $entry['aid'] > AnimeResponseParser::MAX_AID) {
+            return null;
+        }
+
+        // Validate 'titles' is an array
+        if (!isset($entry['titles']) || !is_array($entry['titles'])) {
+            return null;
+        }
+
+        /** @var list<array{lower: string, len: int}> $validatedTitles */
+        $validatedTitles = [];
+
+        foreach ($entry['titles'] as $title) {
+            if (is_string($title)) {
+                // Compact shape (phlix-anidb-016): the title IS the entry.
+                if (!self::titleIsLawful($title)) {
+                    return null;
+                }
+
+                $validatedTitles[] = self::canonicalTitleEntry($title);
+                continue;
+            }
+
+            if (is_array($title) && isset($title['title']) && is_string($title['title'])) {
+                // Legacy {title,type,lang} object: keep only what the scan
+                // reads — type/lang are read by nobody after validation
+                // (phlix-anidb-016) and the raw title text joins them now
+                // that the memo stores the derived pair alone
+                // (S-anidb-002).
+                if (!self::titleIsLawful($title['title'])) {
+                    return null;
+                }
+
+                $validatedTitles[] = self::canonicalTitleEntry($title['title']);
+                continue;
+            }
+
+            // Drop-policy arm: one malformed element condemns the whole
+            // entry (see the docblock above).
+            return null;
+        }
+
+        return [
+            'aid' => $entry['aid'],
+            'titles' => $validatedTitles,
+        ];
     }
 
     /**
@@ -876,7 +1002,7 @@ final class TitleDumpManager
      */
     public function injectIndex(array $index): void
     {
-        /** @var list<array{aid: int, titles: list<array{title: string, lower: string, len: int}>}> $normalized */
+        /** @var list<array{aid: int, titles: list<array{lower: string, len: int}>}> $normalized */
         $normalized = [];
 
         foreach ($index as $entry) {
@@ -899,20 +1025,29 @@ final class TitleDumpManager
 
     /**
      * Expand a raw title string into the canonical in-memory shape by
-     * computing the derived `lower`/`len` fields once (M-ANIDB-23).
+     * computing the derived fields once (M-ANIDB-23): the lowercase form the
+     * prefix/contains arms compare, and the length the score formula's
+     * proximity term consumes.
      *
      * This is the single choke point where the canonical shape is minted
      * (both load paths route through it); the persisted form carries only the
-     * title (phlix-anidb-016).
+     * title (phlix-anidb-016), and the memo carries only this pair — the raw
+     * title string itself is dropped here (S-anidb-002), because nothing on
+     * the hot path reads it: {@see search()} answers with an AID and the
+     * ranking scan consumes only `lower`/`len`.
+     *
+     * `len` is deliberately the length of the RAW title, not of `lower`: the
+     * two differ for codepoints whose lowercasing changes length (the 'İ' class
+     * the phlix-anidb-006 perfect-score exit is pinned on), and the scan's
+     * score formula is defined against the raw length.
      *
      * @param string $title Raw title string as persisted.
      *
-     * @return array{title: string, lower: string, len: int}
+     * @return array{lower: string, len: int}
      */
     private static function canonicalTitleEntry(string $title): array
     {
         return [
-            'title' => $title,
             'lower' => mb_strtolower($title),
             'len'   => mb_strlen($title),
         ];

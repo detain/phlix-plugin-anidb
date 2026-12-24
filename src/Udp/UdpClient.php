@@ -31,6 +31,12 @@ use Psr\Log\LoggerInterface;
  *   a streak of >=2 consecutive ENCRYPT/AUTH timeouts arms a short cooldown
  *   window, so a dead edge costs one probe ladder per window instead of one
  *   full ENCRYPT+AUTH rebuild (with 10 s reply budgets) on every lookup
+ * - Destination-timeout memo heal (phlix-anidb-010): the transport-side twin
+ *   of the phlix-anidb-035 rejected-origin heal — a streak of >=2 exchanges
+ *   that surface no reply at all expires BOTH memos once (the lazy origin
+ *   allowlist and the transport's dial memo, the latter also rotating to the
+ *   next A record), so a silent edge or a stale allowlist costs one heal per
+ *   streak instead of a full hourly TTL of 10 s budgets
  * - Keep-alive pings to maintain the session
  *
  * This class is the "high-level" UDP client that sits above the raw
@@ -158,6 +164,24 @@ final class UdpClient
     private const LADDER_TIMEOUT_STREAK = 2;
 
     /**
+     * Consecutive destination-side timeouts that expire both memos once
+     * (phlix-anidb-010, S-anidb-008).
+     *
+     * The timeout twin of the phlix-anidb-035 rejected-origin heal. Origin
+     * rejection needs a reply; the blackhole posture (dead edge, route
+     * silence) answers NOTHING, so the 035/020 expiry arms never fire and a
+     * stale dial memo or stale origin allowlist is eaten for up to a full
+     * TTL. Two consecutive exchanges that surfaced no reply at all expire
+     * the lazy origin memo and the transport's dial memo once per heal —
+     * the dial-side mark additionally rotates to the next A record
+     * (SocketUdpClient::expireDestinationMemo()) — and the ledger restarts,
+     * so a persistently dead edge costs one re-resolution per streak instead
+     * of a resolver storm. Any reply (whatever its origin verdict) clears
+     * the streak: an answering destination is not a blackhole.
+     */
+    private const DESTINATION_TIMEOUT_STREAK = 2;
+
+    /**
      * TTL for the lazily-resolved reply-origin allowlist, in seconds (1 hour).
      *
      * PG-158 (review anidb__srphp #9[i]): AniDB rotates the A records behind
@@ -260,6 +284,19 @@ final class UdpClient
      * so the refusal backoff (phlix-anidb-009) owns the window from there.
      */
     private int $ladderTimeoutStreak = 0;
+
+    /**
+     * Consecutive destination-side timeouts (no reply at all) since the last
+     * answered exchange or the last memo heal (phlix-anidb-010).
+     *
+     * Counted in {@see self::udpSend()} on every null the transport returns
+     * AFTER the datagram path was reached (a flood-budget decline never
+     * reaches the transport and never counts). Reaching
+     * {@see DESTINATION_TIMEOUT_STREAK} expires both memos once and restarts
+     * the ledger; any reply — whatever the origin-validation verdict —
+     * clears it, because an answering destination is not a blackhole.
+     */
+    private int $destinationTimeoutStreak = 0;
 
     /**
      * Plugin settings for authentication.
@@ -1071,6 +1108,59 @@ final class UdpClient
     }
 
     /**
+     * Count a destination-side timeout (the transport surfaced no reply at
+     * all) and expire BOTH memos once per heal (phlix-anidb-010,
+     * S-anidb-008).
+     *
+     * The timeout twin of the phlix-anidb-035 rejected-origin heal. A
+     * rejection is positive staleness evidence and needs a reply; the
+     * blackhole posture (dead edge, route silence) answers NOTHING, so the
+     * 035/020 expiry arms never fire and one stale dial memo or stale
+     * origin allowlist is eaten for up to a full hourly TTL of 10 s
+     * budgets. Two consecutive no-reply exchanges — the same streak law
+     * {@see self::noteLadderTimeout()} applies to the ladder — expire the
+     * lazy origin memo and the transport's dial memo, and the ledger
+     * restarts, so a persistently dead edge costs one re-resolution per
+     * streak instead of a resolver storm. On the dial side the mark also
+     * rotates the memo to the next A record
+     * ({@see SocketUdpClient::expireDestinationMemo()}), so a sibling
+     * address is tried at the owner's next boundary prime instead of the
+     * silent one being re-pinned for another TTL.
+     *
+     * A budget-declined packet is NOT counted: it never reached the
+     * transport, so it says nothing about the destination. An answering
+     * exchange clears the ledger regardless of its origin verdict — the
+     * destination spoke, which is exactly the evidence a blackhole never
+     * gives (the rejection's own 035/020 heal already owns that consequence).
+     */
+    private function noteDestinationTimeout(): void
+    {
+        $this->destinationTimeoutStreak++;
+
+        if ($this->destinationTimeoutStreak < self::DESTINATION_TIMEOUT_STREAK) {
+            return;
+        }
+
+        // Once per heal: the streak restarts at the mark, never re-heals on
+        // the next lone timeout.
+        $this->destinationTimeoutStreak = 0;
+
+        // A rejection is positive evidence the memo is stale — so is a
+        // silence streak (phlix-anidb-035 mirrored onto the timeout door).
+        // An injected trusted list is not a DNS memo and is never expired.
+        if ($this->originHostsFromMemo) {
+            $this->originHostsResolvedAt = 0.0;
+        }
+
+        // The dial side: expiring the transport memo also rotates the
+        // record (phlix-anidb-010). Fakes that do not own a dial memo are
+        // untouched — the instanceof is the law.
+        if ($this->transport instanceof SocketUdpClient) {
+            $this->transport->expireDestinationMemo();
+        }
+    }
+
+    /**
      * Silence the ladder and command sending for a cooldown window
      * (phlix-anidb-009).
      *
@@ -1155,6 +1245,12 @@ final class UdpClient
         // S2/S3 origin validation: reject replies not from api.anidb.net:9000.
         // This prevents forged responses from being accepted.
         if ($response !== null) {
+            // phlix-anidb-010: an answering destination is not a blackhole —
+            // the silence ledger clears whatever this reply's origin verdict
+            // turns out to be (the rejection's own 035/020 heal below owns
+            // that consequence).
+            $this->destinationTimeoutStreak = 0;
+
             $replyHost = $this->transport->lastReplyHost();
             $replyPort = $this->transport->lastReplyPort();
 
@@ -1188,6 +1284,14 @@ final class UdpClient
 
                 return null; // Spoofed or misrouted reply
             }
+        } else {
+            // phlix-anidb-010 (S-anidb-008): the timeout door. The datagram
+            // left (the decline above already returned) and NOTHING came
+            // back — the blackhole posture no origin-rejection arm can ever
+            // see. Count it; a streak heals both memos once and rotates the
+            // dial to the next A record instead of eating 10 s budgets on
+            // the silent address for a full TTL.
+            $this->noteDestinationTimeout();
         }
 
         return $response;

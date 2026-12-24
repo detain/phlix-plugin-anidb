@@ -53,6 +53,14 @@ use Socket;
  *   can park the event loop on a synchronous A lookup. {@see send()} READS the
  *   memo; an absent or expired one fails the exchange fast, exactly as an
  *   unresolved one always did, and the next prime heals it;
+ * - phlix-anidb-010 (S-anidb-008): the memo is no longer a single pinned
+ *   address. {@see primeDestination()} keeps the resolved A-record set and
+ *   dials it through a rotation cursor; the owner's timeout-streak heal
+ *   (UdpClient) and rejected-origin heal both expire the memo, and the
+ *   mark advances the cursor, so a dead edge rotates to the next sibling
+ *   record at the next prime instead of eating 10 s budgets on the same
+ *   silent IP for a full TTL. A resolver failure now also names itself in
+ *   the log once per TTL window instead of exiting silently.
  * - {@see close()} closes the socket if open and clears the bound port
  *   and the last-reply origin memo (phlix-anidb-043: nothing that
  *   describes a closed session survives into the next one).
@@ -264,6 +272,48 @@ final class SocketUdpClient implements UdpClientInterface, EncryptableTransportI
     private float $destinationIpResolvedAt = 0.0;
 
     /**
+     * The A records the last successful {@see primeDestination()} saw, in
+     * resolver order, with the currently dialed one first (phlix-anidb-010).
+     *
+     * The memo used to pin `$records[0]` and ride it for a full TTL: when
+     * that single address went silent, every sibling stayed untried. The
+     * timeout-streak heal rotates the dial through this list — the prime
+     * stamps a fresh set (rotated list, fresh stamp) and the streak-heal
+     * re-stamps the memo with the NEXT record of the same set (same stamp,
+     * no resolver entry), so a dead edge costs two budgets per candidate
+     * instead of one TTL. Null while unresolved; a numeric-host dial never
+     * populates it (there is nothing to rotate).
+     *
+     * @var list<string>|null
+     */
+    private ?array $destinationRecords = null;
+
+    /**
+     * Index within {@see destinationRecords} the next successful
+     * {@see primeDestination()} dials (phlix-anidb-010).
+     *
+     * Advanced once per heal by {@see expireDestinationMemo()} — never by
+     * the prime itself, so a re-resolution of the same set does not re-pin
+     * the address that just went silent. A freshly resolved set that differs
+     * from the stored one resets the cursor (the vendor rotated; start over).
+     */
+    private int $destinationCursor = 0;
+
+    /**
+     * Destination-memo-clock reading at which a resolution FAILURE was last
+     * named in the log (phlix-anidb-010).
+     *
+     * Zero at boot so the first failure logs immediately. The resolver-failure
+     * arm used to early-exit silently — an IPv6-only or otherwise
+     * unresolvable host was a permanently silent transport with no line to
+     * name the cause. One named line per {@see DESTINATION_DNS_TTL_SEC}
+     * window is the throttle: the same posture as the owner's rejected-origin
+     * log, sized to the prime's own cadence (a per-lookup failure would
+     * otherwise storm the shared error log).
+     */
+    private float $destinationResolveFailureLoggedAt = 0.0;
+
+    /**
      * Per-datagram reply-origin predicate installed by the owner — see
      * {@see setReplyOriginValidator()}. Null keeps the capture-only stance
      * (transports only capture, they do not learn origin truth).
@@ -380,9 +430,20 @@ final class SocketUdpClient implements UdpClientInterface, EncryptableTransportI
      * the next exchange fail closed fast and the next
      * {@see primeDestination()} (connect boundary, or the owner's per-lookup
      * refresh arm) re-resolves once.
+     *
+     * phlix-anidb-010 (S-anidb-008) added the rotation step: the mark also
+     * advances the dial cursor, so the healed memo dials the NEXT memoized
+     * A record instead of re-pinning the one that just went silent. The
+     * rotation rides only the live→expired transition (a double-expire must
+     * never skip a candidate) and only across a multi-record set (a single
+     * A record has no sibling to try).
      */
     public function expireDestinationMemo(): void
     {
+        if ($this->destinationIpResolvedAt > 0.0 && $this->destinationRecords !== null && count($this->destinationRecords) > 1) {
+            $this->destinationCursor = ($this->destinationCursor + 1) % count($this->destinationRecords);
+        }
+
         $this->destinationIpResolvedAt = 0.0;
     }
 
@@ -404,6 +465,17 @@ final class SocketUdpClient implements UdpClientInterface, EncryptableTransportI
      * the stamp parks on the expired sentinel, so the exchange fails closed
      * and the next prime retries — the same "owner's flood gate paces the
      * retry" posture {@see send()} has always had for an unresolved dial.
+     * Since phlix-anidb-010 the failure arm is no longer silent: it names
+     * itself in the log once per {@see DESTINATION_DNS_TTL_SEC} window (an
+     * IPv6-only or otherwise unresolvable host used to be a permanently
+     * silent transport with no line to name the cause).
+     *
+     * A successful resolution dials the record at the rotation cursor
+     * (phlix-anidb-010): after a timeout heal the cursor already points at
+     * the NEXT memoized record, so the healed memo rotates past the address
+     * that went silent instead of re-pinning it for another TTL. A freshly
+     * resolved set that differs from the stored one resets the cursor — the
+     * vendor rotated, and the resolver's own order is the new truth.
      *
      * @return bool True when a numeric destination is dialable afterwards.
      */
@@ -426,14 +498,50 @@ final class SocketUdpClient implements UdpClientInterface, EncryptableTransportI
         $records = ($this->dnsResolver)($this->host);
         if ($records === false || count($records) === 0) {
             $this->destinationIpResolvedAt = 0.0;
+            $this->noteResolverFailure($now);
 
             return false;
         }
 
-        $this->destinationIp = $records[0];
+        if ($this->destinationRecords !== $records) {
+            $this->destinationRecords = $records;
+            $this->destinationCursor = 0;
+        }
+
+        $this->destinationIp = $records[$this->destinationCursor % count($records)];
         $this->destinationIpResolvedAt = $now;
 
         return true;
+    }
+
+    /**
+     * Name a destination-resolution failure, at most once per TTL window
+     * (phlix-anidb-010).
+     *
+     * The provider's per-lookup refresh arm re-enters the failure arm on
+     * every lookup while DNS is down, so the throttle is what keeps a dead
+     * resolver off the shared error log; one named line per TTL window is
+     * enough to diagnose the permanently-silent transport the finding named.
+     * The message carries only the configured host — never resolver error
+     * detail, which is caller bytes the log must not echo.
+     */
+    private function noteResolverFailure(float $now): void
+    {
+        // 0.0 is the "never logged" sentinel and always means "log now",
+        // whatever the clock's magnitude (the phlix-anidb-040 law the memo
+        // expiry above already honors: on a low-uptime clock a bare
+        // `now - 0.0 < TTL` would read never-logged as just-logged and
+        // silently swallow the first failure line).
+        if ($this->destinationResolveFailureLoggedAt > 0.0 && ($now - $this->destinationResolveFailureLoggedAt) < self::DESTINATION_DNS_TTL_SEC) {
+            return;
+        }
+        $this->destinationResolveFailureLoggedAt = $now;
+
+        error_log(sprintf(
+            'AniDB UDP: destination resolution failed for %s — exchanges fail closed until the next prime. Throttled to once per %d s.',
+            $this->host,
+            self::DESTINATION_DNS_TTL_SEC,
+        ));
     }
 
     /**

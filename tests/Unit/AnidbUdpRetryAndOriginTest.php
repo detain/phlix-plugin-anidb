@@ -1370,6 +1370,160 @@ final class AnidbUdpRetryAndOriginTest extends SilentErrorLogTestCase
             @socket_close($stranger);
         }
     }
+
+    /**
+     * phlix-anidb-010 (S-anidb-008): the timeout door is the blackhole twin
+     * of the 035 rejected-origin heal — no reply at all is positive evidence
+     * a stale memo is being eaten, it just takes a streak to say so. Two
+     * consecutive no-reply exchanges expire the lazy origin memo ONCE (the
+     * ledger restarts, so a persistently dead edge costs one re-resolution
+     * per streak, not a resolver storm); any reply — whatever its origin
+     * verdict — clears the streak. Red-first against the pre-010 source:
+     * the old udpSend expired nothing on a null and the streak arm did not
+     * exist, so the memo stays stamped through the whole timeout pair.
+     *
+     * The client runs on the fixed-point cooldown clock so the memo TTL ages
+     * only when the test says so — every resolution count in the legs below
+     * is therefore about the heal, never about the wall clock.
+     */
+    public function test_consecutive_destination_timeouts_expire_the_origin_memo_once_per_heal(): void
+    {
+        $calls = 0;
+        $resolver = function (string $host) use (&$calls): array {
+            $calls++;
+
+            return ['api.anidb.net'];
+        };
+
+        // A live session drives the legs: after the boot AUTH every exchange
+        // is one command datagram, so the streak counts pure destination
+        // silence — no ladder stage, no cooldown entanglement.
+        $udp = new FakeUdpClientWithOrigin(
+            [
+                '200 SESSIONKEYL LOGIN ACCEPTED',        // boot AUTH: the first validation resolves the memo
+                "230 ANIME\n1|1999|TV Series||||||||||", // command 1: memo rides the TTL
+                "230 ANIME\n1|1999|TV Series||||||||||", // command 2: still one resolution
+                null,                                    // command 3: destination timeout 1 — no heal yet
+                null,                                    // command 4: destination timeout 2 — the streak heals ONCE
+                "230 ANIME\n1|1999|TV Series||||||||||", // command 5: answered — the healed memo re-resolves
+                null,                                    // command 6: a LONE timeout after the heal — arms nothing
+                "230 ANIME\n1|1999|TV Series||||||||||", // command 7: answered — no third resolution
+            ],
+            array_fill(0, 8, 'api.anidb.net'),
+            array_fill(0, 8, 9000),
+        );
+
+        $clock = new AuthCooldownFakeClock(1000.0);
+        $client = new UdpClient(
+            ['username' => 'testuser', 'api_key' => 'testkey'],
+            $udp,
+            new NoOpWaiter(),
+            null,
+            $resolver,
+            null,
+            $clock,
+        );
+
+        $stamp = new \ReflectionProperty(UdpClient::class, 'originHostsResolvedAt');
+
+        $this->assertStringStartsWith('230', trim((string) $client->sendCommand('ANIME aid=1')));
+        $this->assertSame(1, $calls, 'the first validation resolved the lazy memo once');
+        $this->assertGreaterThan(0.0, $stamp->getValue($client));
+
+        $this->assertStringStartsWith('230', trim((string) $client->sendCommand('ANIME aid=1')));
+        $this->assertSame(1, $calls, 'a fresh memo must not re-resolve per packet');
+
+        $this->assertNull($client->sendCommand('ANIME aid=1'), 'timeout 1 degrades to the null contract');
+        $this->assertGreaterThan(0.0, $stamp->getValue($client), 'a single timeout must not heal — one drop stays transient (anidb-009 taxonomy)');
+        $this->assertSame(1, $calls);
+
+        $this->assertNull($client->sendCommand('ANIME aid=1'), 'timeout 2 degrades to the null contract');
+        $this->assertSame(0.0, $stamp->getValue($client), 'two consecutive destination timeouts must expire the lazy origin memo once (phlix-anidb-010)');
+        $this->assertSame(1, $calls, 'a heal is a pure mark — it never re-enters the resolver inline (phlix-anidb-054)');
+
+        $this->assertStringStartsWith('230', trim((string) $client->sendCommand('ANIME aid=1')));
+        $this->assertSame(2, $calls, 'the healed memo re-resolves at the next validation — one heal, one resolution');
+        $this->assertGreaterThan(0.0, $stamp->getValue($client));
+
+        $this->assertNull($client->sendCommand('ANIME aid=1'), 'a lone timeout after a heal is transient again');
+        $this->assertGreaterThan(0.0, $stamp->getValue($client), 'the streak restarts at the mark — a lone timeout arms nothing');
+
+        $this->assertStringStartsWith('230', trim((string) $client->sendCommand('ANIME aid=1')));
+        $this->assertSame(2, $calls, 'an answered exchange clears the ledger, so no second heal fires');
+    }
+
+    /**
+     * phlix-anidb-010 dial side, end to end through the owner: a streak of
+     * two exchanges that surface no reply at all must expire the transport's
+     * dial memo AND rotate it — the next boundary prime dials the NEXT memoized
+     * A record instead of re-pinning the silent one for another TTL. The
+     * blackhole is honest here: nothing listens on the dialed loopback edge,
+     * so every exchange ends in the timeout posture the finding names.
+     *
+     * @requires extension sockets
+     */
+    public function test_consecutive_destination_timeouts_rotate_the_dial_to_the_next_a_record(): void
+    {
+        $calls = 0;
+        $resolver = function (string $host) use (&$calls): array {
+            $calls++;
+
+            return ['127.0.0.1', '127.0.0.2'];
+        };
+
+        // Port 19751 has no listener at all: the datagram leaves and NOTHING
+        // ever comes back — neither a reply nor a refusal class. The seam
+        // budget (0.3 s) keeps the two blackholed ladder probes honest
+        // without paying real 10 s budgets (phlix-anidb-033 seam).
+        $transport = new SocketUdpClient('api.anidb.test.invalid', 19751, 19753, new NoOpWaiter(), 0.3, null, $resolver);
+        $client = new UdpClient(
+            ['username' => 'testuser', 'api_key' => 'testkey'],
+            $transport,
+            new NoOpWaiter(),
+            ['10.0.0.1'],
+        );
+        $client->open();
+        $this->assertSame(1, $calls, 'the boundary prime resolved once at connect');
+
+        $ref = new \ReflectionClass($transport);
+        $stamp = $ref->getProperty('destinationIpResolvedAt');
+        $cursor = $ref->getProperty('destinationCursor');
+        $dial = $ref->getProperty('destinationIp');
+
+        try {
+            $this->assertSame('127.0.0.1', $dial->getValue($transport), 'the first prime dials the resolver order');
+
+            for ($attempt = 1; $attempt <= 2; $attempt++) {
+                $thrown = null;
+                try {
+                    $client->sendCommand('ANIME aid=1');
+                } catch (\RuntimeException $e) {
+                    $thrown = $e;
+                }
+                $this->assertNotNull($thrown, 'every blackholed ladder still surfaces the per-lookup throw');
+                $this->assertStringContainsString('no response', $thrown->getMessage());
+                $this->assertSame(1, $calls, 'a destination timeout must never re-enter the resolver inline (phlix-anidb-054)');
+
+                if ($attempt === 1) {
+                    $this->assertGreaterThan(0.0, $stamp->getValue($transport), 'one drop is transient — the dial memo stands');
+                    $this->assertSame(0, $cursor->getValue($transport));
+                }
+            }
+
+            // Streak 2: the heal marked the memo and rotated the cursor.
+            $this->assertSame(0.0, $stamp->getValue($transport), 'the timeout streak must expire the dial memo (phlix-anidb-010)');
+            $this->assertSame(1, $cursor->getValue($transport), 'the heal must rotate to the next A record');
+
+            // The owner's boundary prime (ensureConnected's per-lookup arm)
+            // heals the marked memo — exactly one re-resolution, and the
+            // rotation rides the heal: the same set re-primes on the SIBLING.
+            $this->assertTrue($transport->primeDestination());
+            $this->assertSame(2, $calls, 'the healed memo forces exactly one re-resolution');
+            $this->assertSame('127.0.0.2', $dial->getValue($transport), 'the healed dial is the next A record, not the silent one');
+        } finally {
+            $client->close();
+        }
+    }
 }
 
 /**

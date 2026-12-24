@@ -931,9 +931,16 @@ final class SocketUdpClientTest extends TestCase
         $resolver = static fn (string $host): array|false => false;
 
         $client = new SocketUdpClient('api.anidb.test.invalid', 19699, 19607, null, 30.0, null, $resolver);
-        $client->open();
+
+        // phlix-anidb-010 (S-anidb-008): the failure arm now names itself —
+        // the AnidbFloodIntervalTest redirect idiom keeps this EXPECTED
+        // notice out of the console capture.
+        $scratch = (string) tempnam(sys_get_temp_dir(), 'anidb-expected-log-');
+        $prev = ini_set('error_log', $scratch);
 
         try {
+            $client->open();
+
             $start = microtime(true);
             $reply = $client->send('PING s=K');
             $elapsed = microtime(true) - $start;
@@ -942,6 +949,8 @@ final class SocketUdpClientTest extends TestCase
             $this->assertLessThan(5.0, $elapsed, 'an unresolved destination must not enter the reply wait');
             $this->assertNull($client->lastReplyHost(), 'nothing left the socket — nothing to capture');
         } finally {
+            ini_set('error_log', (string) $prev);
+            @unlink($scratch);
             $client->close();
         }
     }
@@ -1245,6 +1254,191 @@ final class SocketUdpClientTest extends TestCase
             $this->assertSame(1, substr_count($file, '($this->dnsResolver)'), 'the seam has exactly one call site — the prime');
         } finally {
             $this->closePair($server, $client);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // phlix-anidb-010 (S-anidb-008) — the memo is a rotating A-record set, not
+    // a single pinned address; the resolver-failure arm names itself.
+    // -------------------------------------------------------------------------
+
+    /**
+     * @requires extension sockets
+     */
+    public function test_heal_rotates_the_dial_to_the_next_a_record_instead_of_repinning_the_silent_one(): void
+    {
+        // The finding's production shape: api.anidb.net answers with several
+        // A records and the memo pinned records[0] for a full TTL — when that
+        // one address went silent, every sibling stayed untried while the
+        // session ate reply budgets. Two fake AniDB edges live on the
+        // loopback /8 (127.0.0.1 and 127.0.0.2, same port); ONLY .2 answers.
+        // The seam serves both records on every resolution.
+        //
+        // The law, three legs:
+        // (1) the heal mark (expireDestinationMemo — what both the owner's
+        //     rejected-origin arm and the new timeout-streak arm write)
+        //     advances the dial cursor, so the next prime dials the sibling;
+        // (2) a plain TTL re-resolution of the SAME set does NOT rotate —
+        //     the cursor rides the heal, not the resolver, so a re-prime
+        //     cannot silently re-pin the address that just went silent;
+        // (3) the rotation costs no extra resolution: the healed prime
+        //     enters the seam exactly once, like any other expiry heal.
+        // Against the pre-010 source leg (1) is red: the old prime re-pinned
+        // records[0] and the old expire was a bare stamp write.
+        $serverSilent = @socket_create(AF_INET, SOCK_DGRAM, SOL_UDP);
+        $this->assertNotFalse($serverSilent, 'socket_create for silent edge failed');
+        $this->assertTrue(@socket_bind($serverSilent, '127.0.0.1', 19741), 'silent edge bind failed');
+
+        $serverLive = @socket_create(AF_INET, SOCK_DGRAM, SOL_UDP);
+        $this->assertNotFalse($serverLive, 'socket_create for live edge failed');
+        $this->assertTrue(@socket_bind($serverLive, '127.0.0.2', 19741), 'live edge bind 127.0.0.2 failed');
+
+        $calls = 0;
+        $resolver = function (string $host) use (&$calls): array {
+            $calls++;
+
+            return ['127.0.0.1', '127.0.0.2'];
+        };
+
+        $client = new SocketUdpClient('api.anidb.test.invalid', 19741, 19742, null, 2.0, null, $resolver);
+        $client->open();
+
+        $ref = new \ReflectionClass($client);
+        $ipProp = $ref->getProperty('destinationIp');
+        $cursorProp = $ref->getProperty('destinationCursor');
+
+        try {
+            $this->assertSame('127.0.0.1', $ipProp->getValue($client), 'the first prime dials the resolver order');
+            $this->assertSame(0, $cursorProp->getValue($client));
+
+            // Leg (1): the heal rotates. The silent edge holds the slot the
+            // dial memo names; the mark moves the cursor and the next prime
+            // dials the sibling — which answers.
+            $client->expireDestinationMemo();
+            $this->assertSame(1, $cursorProp->getValue($client), 'the heal mark must advance the dial cursor');
+            $this->assertTrue($client->primeDestination());
+            $this->assertSame(2, $calls, 'the healed prime enters the seam exactly once');
+            $this->assertSame('127.0.0.2', $ipProp->getValue($client), 'the healed memo must dial the next A record');
+
+            $this->queueFromServer($serverLive, $client, ['300 PONG-B']);
+            $this->assertSame('300 PONG-B', $client->send('PING s=1'), 'only the rotated dial can be answered');
+
+            // Leg (2): the rotated dial carries ordinary exchanges — the
+            // cursor only moves on heal marks, and an answered exchange is
+            // not one.
+            $this->queueFromServer($serverLive, $client, ['300 PONG-B2']);
+            $this->assertSame('300 PONG-B2', $client->send('PING s=2'));
+            $this->assertSame(1, $cursorProp->getValue($client), 'an answered exchange never moves the cursor');
+
+            // Leg (3): a second heal on the live set wraps the cursor, and
+            // an answering exchange in between keeps the dial where it is.
+            $client->expireDestinationMemo();
+            $this->assertSame(0, $cursorProp->getValue($client), 'the cursor wraps the record set');
+            $this->assertTrue($client->primeDestination());
+            $this->assertSame(3, $calls);
+            $this->assertSame('127.0.0.1', $ipProp->getValue($client));
+        } finally {
+            $client->close();
+            @socket_close($serverSilent);
+            @socket_close($serverLive);
+        }
+    }
+
+    /**
+     * @requires extension sockets
+     */
+    public function test_single_a_record_heal_does_not_rotate_and_double_expire_does_not_skip(): void
+    {
+        // Two edges of the rotation law the multi-record test cannot show:
+        // (1) a single-A-record set has no sibling — the heal marks the memo
+        //     but the cursor stays put (no phantom rotation);
+        // (2) two expires in a row (e.g. the 035 rejection arm and a 010
+        //     streak heal landing back-to-back before any prime) advance the
+        //     cursor exactly once — the rotation rides the live→expired
+        //     transition, so a double mark can never skip a candidate.
+        $calls = 0;
+        $resolver = function (string $host) use (&$calls): array {
+            $calls++;
+
+            return ['127.0.0.1'];
+        };
+
+        [$server, $client] = $this->dialThroughResolver(19743, 19744, 'api.anidb.test.invalid', $resolver);
+        $ref = new \ReflectionClass($client);
+        $cursorProp = $ref->getProperty('destinationCursor');
+        $ipProp = $ref->getProperty('destinationIp');
+
+        try {
+            $client->expireDestinationMemo();
+            $this->assertSame(0, $cursorProp->getValue($client), 'a single-record set must not rotate');
+            $this->assertTrue($client->primeDestination());
+            $this->assertSame('127.0.0.1', $ipProp->getValue($client), 'the re-primed dial stays on the single record');
+
+            $this->queueFromServer($server, $client, ['300 PONG-1']);
+            $this->assertSame('300 PONG-1', $client->send('PING s=1'));
+
+            // Double mark on the multi-record shape: fresh memo → expire →
+            // expire (no prime between) → the healed dial is records[1].
+            $twoResolver = static fn (string $host): array => ['127.0.0.1', '127.0.0.2'];
+            $client->close();
+            $client = new SocketUdpClient('api.anidb.test.invalid', 19743, 19745, null, 2.0, null, $twoResolver);
+            $client->open();
+
+            $client->expireDestinationMemo();
+            $client->expireDestinationMemo();
+            $this->assertSame(1, $cursorProp->getValue($client), 'a double expire must advance the cursor exactly once');
+            $this->assertTrue($client->primeDestination());
+            $this->assertSame('127.0.0.2', (new \ReflectionClass($client))->getProperty('destinationIp')->getValue($client));
+        } finally {
+            $client->close();
+            @socket_close($server);
+        }
+    }
+
+    /**
+     * @requires extension sockets
+     */
+    public function test_resolver_failure_logs_once_per_ttl_window_instead_of_staying_silent(): void
+    {
+        // The finding's second arm: when resolution fails outright the old
+        // prime early-exited with zero log lines — an IPv6-only host was a
+        // permanently silent transport with no diagnosable cause. The law:
+        // one named line per TTL window, aged on the destination-clock seam
+        // (no sleeps), and the sentinel boot state logs the FIRST failure
+        // immediately whatever the clock's magnitude (the phlix-anidb-040
+        // boot-window law mirrored onto the failure throttle).
+        $now = 0.5; // low-uptime clock: the never-logged 0.0 sentinel must still let the first line through
+        $clock = static function () use (&$now): float {
+            return $now;
+        };
+        $resolver = static fn (string $host): array|false => false;
+
+        $logFile = sys_get_temp_dir() . '/anidb-resolve-fail-' . bin2hex(random_bytes(6)) . '.log';
+        $client = new SocketUdpClient('api.anidb.test.invalid', 19746, 19747, null, 2.0, null, $resolver, $clock);
+
+        $prev = ini_set('error_log', $logFile);
+        try {
+            $client->open(); // primes and fails — line 1 (boot sentinel)
+            $this->assertStringContainsString('destination resolution failed', (string) file_get_contents($logFile));
+            $this->assertStringContainsString('api.anidb.test.invalid', (string) file_get_contents($logFile), 'the line must name the host');
+
+            // Per-lookup refresh arms re-enter the failure arm at the same
+            // clock reading: throttled, no second line.
+            $now += 60.0;
+            $this->assertFalse($client->primeDestination());
+            $now += 600.0;
+            $this->assertFalse($client->primeDestination());
+            $this->assertSame(1, substr_count((string) file_get_contents($logFile), 'destination resolution failed'), 'the failure arm is throttled to one line per TTL window');
+
+            // Past the window the next failure names itself again — a second,
+            // independent outage must not hide behind the first line.
+            $now += 3601.0;
+            $this->assertFalse($client->primeDestination());
+            $this->assertSame(2, substr_count((string) file_get_contents($logFile), 'destination resolution failed'));
+        } finally {
+            ini_set('error_log', is_string($prev) ? $prev : '');
+            @unlink($logFile);
+            $client->close();
         }
     }
 }

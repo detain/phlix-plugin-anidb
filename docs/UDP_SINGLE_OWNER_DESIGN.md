@@ -27,7 +27,9 @@ every resident worker (about 14 in production), and each worker builds its own
 Exactly one process owns the AniDB UDP socket and the pacing clock; all other
 workers go through it (owner-election by an exclusive lock, e.g. a `flock` on a
 well-known file or a local IPC endpoint), or the plugin refuses to talk to
-AniDB from non-owner workers. Shape of the seams:
+AniDB from non-owner workers. Shape of the seams (designed shape — shipped as
+"Implemented (ANI-S23)" below; the seams that actually landed are
+`UdpCoordinatorInterface` / `FileUdpCoordinator`):
 
 1. `OwnerElectionInterface` (try-acquire / release) - testable with a fake.
 2. A shared pacing ledger (last-send timestamp visible to all workers) so
@@ -39,9 +41,10 @@ Acceptance tests (seam tests, no network): election yields exactly one owner
 among N contenders; joint pacing never emits two packets closer than the
 interval across simulated workers; non-owner never calls `open()`.
 
-This shares the transport core with ANI-S22 (non-blocking contract, option
-choice still owner-gated, see `NONBLOCKING_DESIGN.md`); the two must be
-sequenced, not stacked blind.
+This shares the transport core with ANI-S22 (non-blocking contract; the option
+choice was owner-gated at design time — the owner ruled option (a), the
+async-native default, on 2026-11-13, see `NONBLOCKING_DESIGN.md`); the two must
+be sequenced, not stacked blind.
 
 ## Implemented (ANI-S23)
 
@@ -57,7 +60,7 @@ sequenced, not stacked blind.
   and the local stamp is written only after the full payment (phlix-anidb-004).
 - `UdpClient` takes the coordinator; the transport is opened only by the owner,
   and `sendCommand()` returns `null` in non-owners (callers fall back to the
-  title dump / cache). Without a coordinator behaviour is unchanged.
+  title dump / cache). Without a coordinator behavior is unchanged.
 - `AnidbMetadataProvider` wires a `FileUdpCoordinator` on its cache dir when it
   builds the default transport (injected transports stay standalone). If the
   lock file cannot be created the coordinator degrades to standalone with one

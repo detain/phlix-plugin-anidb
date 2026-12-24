@@ -5,7 +5,7 @@
 > **This file is the original implementation plan, kept for history. It is not
 > the protocol/design authority.** `AGENTS.md` and `CLAUDE.md` point here for
 > "UDP flood limits, amask bits, session lifecycle, DTO"; for every one of
-> those facts, `README.md` (AniDB Protocol Notes) and `docs/` are
+> those facts, `README.md` (AniDB protocol notes) and `docs/` are
 > authoritative. The note in §1 covers file layout only. Six claims below are
 > stale, each verified superseded by the shipped code and manifest:
 >
@@ -27,7 +27,7 @@
 >    (`composer.json`).
 > 6. **`SESSION_TIMEOUT_SEC`** — this constant never shipped; the only one in
 >    `src/` is `UdpClient::PING_INTERVAL_SEC` (30 min). The 35-minute session
->    timeout is AniDB's server-side rule (README, AniDB Protocol Notes).
+>    timeout is AniDB's server-side rule (README, AniDB protocol notes).
 >
 > Likewise, unchecked phase boxes are not evidence of missing features: most
 > shipped work carries inline "(shipped …)" retro-notes instead.
@@ -540,8 +540,16 @@ onEnable(ContainerInterface $container):
 
 ## 11. References
 
-- [AniDB UDP API Definition](https://wiki.anidb.net/UDP_API_Definition)
-- [AniDB API Overview](https://wiki.anidb.net/API)
+- [AniDB UDP API Definition](https://wiki.anidb.net/UDP_API_Definition) — the **UDP packet spec** (command/reply grammar)
+- [AniDB API Overview](https://wiki.anidb.net/API) — the wiki's API index
+  (client **protocol** overview: registration, key setup, flood rules; the
+  operator-facing twin of this page is `https://anidb.net/software/api`, cited
+  from `README.md` and `plugin.json`)
+
+> **Follow-up (maintainer, needs network access):** confirm both AniDB API
+> citations still resolve and still carry what they are cited for — the review
+> that labelled them ran with no network, so neither target's liveness was
+> checked (anidb-090).
 - [AniDB Anime Titles Dump](https://anidb.net/api/anime-titles.dat.gz)
 - [anisearch.outrance.pl](http://anisearch.outrance.pl/) — HTTP wrapper for title search
 - [phlix-plugin-example](https://github.com/detain/phlix-plugin-example) — reference plugin

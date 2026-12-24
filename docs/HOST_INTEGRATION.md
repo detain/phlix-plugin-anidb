@@ -147,8 +147,19 @@ the ONE real route: the typed `MetadataSourceInterface` → `SourceRegistry`
 path, consulted by `PluginSourceConsultation` and drained by the background
 `PluginMetadataEnricher`. Consumption itself needs no further cross-repo
 wiring, but two server-side items found during this audit remain OPEN and are
-tracked in the phlix-server repo, not here: R-anidb-01 (the container
-`MetadataManager` exposes no `unregisterProvider()`, so its registry API is
-asymmetric — inert for anidb now that self-registration is gone, still a host
-gap) and R-anidb-02 (`provider_priority['anime']` is dead config: nothing on
-the plugin-source consultation path reads it).
+tracked in the phlix-server repo, not here. They carry no ticket number in a
+tracker this document can link; the locator for each is the phlix-server code
+the item sits on (file + symbol, per the no-line-numbers rule above):
+
+- **R-anidb-01** — the container `MetadataManager` exposes no
+  `unregisterProvider()`, so its registry API is asymmetric (inert for anidb
+  now that self-registration is gone, still a host gap). Locator:
+  `phlix-server/src/Media/Metadata/MetadataManager.php` — `registerProvider()`
+  exists with no counterpart removal method.
+- **R-anidb-02** — `provider_priority['anime']` is dead config: nothing on the
+  plugin-source consultation path reads it. Locator: the priority map is read
+  only inside `MetadataManager` (`sanitizePriorityMap()` in
+  `phlix-server/src/Media/Metadata/MetadataManager.php`);
+  `SourceRegistry::forMediaType()` (`phlix-server/src/Media/Metadata/Resolution/SourceRegistry.php`)
+  names `provider_priority` only as a caller-side hint, and
+  `PluginSourceConsultation` never consults it.

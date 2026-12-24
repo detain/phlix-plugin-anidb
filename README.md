@@ -31,7 +31,7 @@ expectation; the title dump is currently the whole working surface.
 ## Features
 
 - **Title dump search** — offline exact/prefix/contains match search across all AniDB anime titles (exact hits resolve in O(1) from a lowercase-title index built once per load; near-misses are ranked by length similarity — not fuzzy matching)
-- **Full metadata** — romaji/english/kanji titles, synonyms, year, type, rating (the `genres` key is always empty — AniDB category tags are not in the fetched response, see Protocol Notes)
+- **Full metadata** — romaji/english/kanji titles, synonyms, year, type, rating (the `genres` key is always empty — see "AniDB protocol notes")
 - **Description** — fetch long descriptions via separate ANIMEDESC command, paginating multi-part synopses to completion
 - **Flood protection** — minimum 4-second pacing of every UDP packet (commands, AUTH, PING, LOGOUT alike), host-wide when the shared ledger is wired (per AniDB rules)
 - **Session management** — lazy keep-alive PING before the next command once idle ~30 min (no timer), auto-reconnect on 506 SESSION EXPIRED
@@ -171,7 +171,7 @@ line prefix `AnidbMetadataProvider::testCredentials`.
   download uses `Workerman\Http\Client` / `Workerman\Timer` when present
   (`class_exists`-guarded); outside a Workerman runtime (plain CLI, unit
   tests) the download is skipped rather than blocking, and the UDP path
-  serves. See "AniDB Protocol Notes".
+  serves. See "Title-dump timing and disk expectations".
 - **Phlix server (capability)** - enrichment needs a server built **after the
   v1.2.3 tag**. On 1.2.0-1.2.3 installs the plugin still installs, configures
   and enables (it appears in the admin), but no host code there consults or
@@ -184,7 +184,7 @@ line prefix `AnidbMetadataProvider::testCredentials`.
   nothing errors and nothing is logged - items simply never receive AniDB
   metadata.
 
-### Non-blocking behaviour (resident worker)
+### Non-blocking behavior (resident worker)
 
 The UDP path is async-native by default. `CooperativeWaiter` (the default
 `WaiterInterface`) suspends the current Fiber and resumes it from the host event
@@ -194,7 +194,8 @@ worker's one-shot `Workerman\Timer` first, else `Revolt\EventLoop` when present
 `SocketUdpClient` waits for AniDB replies with non-blocking `socket_select()`
 polls that yield between polls. A silent AniDB therefore never parks the worker
 for the 10 s budget or the flood-protection reservation when the lookup runs inside
-a Fiber: the reply is polled in yielding slices,
+a Fiber (Workerman 5 runs its request handlers inside Fibers; plain CLI calls do
+not): the reply is polled in yielding slices,
 and pacing waits are taken through the waiter seam in chunks of at most one 4 s
 flood interval, so neither a silent server nor a throttled sender parks the worker
 beyond one chunk. The blocking case is a **pumped loop without a Fiber**: a
@@ -218,11 +219,11 @@ Configure these in the Phlix admin **Plugins → Configure** dialog.
 | Setting | Type | Required | Default | Description |
 |---------|------|----------|---------|-------------|
 | `username` | string | **Yes** | — | Your AniDB account username. [Register free](https://anidb.net/). |
-| `api_key` | string (secret) | **Yes** | — | The UDP **API Key** (API password) set in your AniDB profile under Settings → Account → API — separate from your login password. If the server refuses the `ENCRYPT` handshake the session falls back to cleartext `pass=` AUTH, so anyone on the network path could read this password: use a **dedicated AniDB account** with an API password unique to AniDB, reused nowhere else (see "Protocol & credential posture"). See the [AniDB API docs](https://anidb.net/software/api). |
+| `api_key` | string (secret) | **Yes** | — | The UDP **API Key** (API password) set in your AniDB profile under Settings → Account → API — separate from your login password. If the server refuses the `ENCRYPT` handshake the session falls back to cleartext `pass=` AUTH, so anyone on the network path could read this password: use a **dedicated AniDB account** with an API password unique to AniDB, reused nowhere else (see "Protocol & credential posture"). See the [AniDB API docs](https://anidb.net/software/api) — AniDB's **client-protocol** page (registration, key setup, flood rules); the packet grammar itself is the **UDP packet spec** cited under "AniDB protocol notes". |
 | `use_title_dump` | boolean | No | `true` | Download the daily title dump for fast offline title→AID resolution (reduces rate-limited API calls). Only the title lookup is offline: an anime's details still come over the authenticated UDP API session, so the `username` + `api_key` settings above remain required for metadata. |
 | `title_dump_url` | string | No | `https://anidb.net/api/anime-titles.dat.gz` | URL to `anime-titles.dat.gz`. Change only for a mirror. Must be **HTTPS**. AniDB's Cloudflare front answers plain HTTP with 403, so any other plain-HTTP URL is refused (no download, a `REFUSING` log line) unless the server environment sets `PHLIX_ANIDB_ALLOW_HTTP_DUMP_MIRROR=1`. See "Protocol & credential posture". A stored `http://…anidb.net/…` value from before 0.4.1 is migrated to https automatically. **Re-enable required after changing `title_dump_url`** — the host delivers settings only to a freshly enabled instance (saving alone is persist-only and never reaches a running worker). |
 | `cache_dir` | string | No | — | Absolute path of a writable directory for the title-dump index. It **must** live outside the read-only plugin tree (systemd sandbox). It **must not** be world-writable, because the index is served from it. A relative path, a non-string value, or an existing world-writable directory is refused at construction with a loud error. Unset falls back to the `PHLIX_ANIDB_CACHE_DIR` environment variable (same rule), then the system temp dir — and that last fallback is **not unconditional**: the `sys_get_temp_dir()/phlix-plugin-anidb` leaf sits in a world-writable parent, so it too passes the ANI-S12 ownership/symlink refusal — a symlink at the path, or an existing directory owned by another uid (another tenant pre-created it on a shared host), is refused at construction rather than silently used. **Re-enable required after changing `cache_dir`** — same persist-only delivery law as `title_dump_url` above. |
-| `description_pacing_budget_seconds` | integer | No | `32` | Per-lookup pacing envelope for multi-part synopsis pagination (see "How It Works"). Every ANIMEDESC part is a paced packet on the shared ≥4 s flood gate, so the fetch stops at floor(budget ÷ 4) parts — default 32 buys 8 parts, well under AniDB's 25-part wire ceiling (~100 s uncapped). A synopsis cut short is returned honestly marked: result key `description_truncated` plus one log line, never silently truncated. `0`–`3` means part 0 only; negative values are clamped to 0; a wrongly-typed value falls back to the default. |
+| `description_pacing_budget_seconds` | integer | No | `32` | Per-lookup pacing envelope for multi-part synopsis pagination (see "How it works"). Every ANIMEDESC part is a paced packet on the shared ≥4 s flood gate, so the fetch stops at floor(budget ÷ 4) parts — default 32 buys 8 parts, well under AniDB's 25-part wire ceiling (~100 s uncapped). A synopsis cut short is returned honestly marked: result key `description_truncated` plus one log line, never silently truncated. `0`–`3` means part 0 only; negative values are clamped to 0; a wrongly-typed value falls back to the default. |
 
 The title-dump index is written to a writable cache directory outside the plugin tree, resolved in this order: constructor argument → `cache_dir` setting → the `PHLIX_ANIDB_CACHE_DIR` environment variable → `sys_get_temp_dir()/phlix-plugin-anidb`.
 
@@ -243,7 +244,7 @@ environment) — **not** settings-form fields.
 | `PHLIX_ANIDB_CA_BUNDLE` | Path to a CA bundle pinning the trust root for the title-dump HTTPS download. AniDB serves normal public-CA-issued certificates, so **most operators never need this** — it exists for egress paths that deliberately terminate TLS in the middle and where the operator wants to pin that chain. Strict certificate verification is ALWAYS on regardless (peer name checked, self-signed never accepted); this knob only selects the trust store. A set-but-unreadable (or non-file) value fails LOUD — the attempt is refused with `PHLIX_ANIDB_CA_BUNDLE is set but does not name a readable file: <path>` rather than silently falling back, because a misconfigured pin is a mistake, not a preference. |
 | `PHLIX_ANIDB_DEBUG` | Any value other than empty or `0` makes the title-dump indexer's operator log lines carry **full absolute paths** where they would otherwise show basenames only (log paths are basename-only by default so shared logs do not disclose the install layout). The one line that must be actionable regardless — the `STALLED` blocker path — is always printed in full. |
 
-## How It Works
+## How it works
 
 The plugin is consumed through the host **SourceRegistry**: the server's
 `PluginLoader::enable()` registers this provider — it implements the typed
@@ -286,8 +287,8 @@ operator should plan around (all of it is pinned by the constants in
   pass is network-free by design (a blocking fetch in it once stalled every
   Workerman worker for the full HTTP budget and had to be reverted). The first
   lookup reads a cached index if one exists and otherwise arms the download as
-  a real off-loop async fetch on the pumping event loop (since S-anidb-11 there
-  is no busy-wait at all): the worker keeps serving while the response or its
+  a real off-loop async fetch on the pumping event loop (there is no busy-wait
+  at all): the worker keeps serving while the response or its
   deadline settles inside the loop.
 - **24-hour cadence.** `title_index.json` counts as stale when its file
   mtime is older than 24 hours. Inside a resident process the freshness check
@@ -413,7 +414,7 @@ operator should plan around (all of it is pinned by the constants in
   uncoordinated AniDB clients from one IP is exactly the multi-connection
   pattern that earns bans.
 
-## AniDB Protocol Notes
+## AniDB protocol notes
 
 - **Protocol**: UDP (not HTTP) to `api.anidb.net:9000`
 - **Client registration**: the shipped `client=phlix` identity is not registered with AniDB, so `AUTH` is refused with `504 CLIENT BANNED` — live UDP lookup does not work until registration lands (see "Upstream status")
@@ -509,9 +510,19 @@ because only administrators can set the URL.
 **If `title_dump_url` ever becomes settable by members**, a host
 allowlist or a private-range deny must ship in the same change.
 
-See the [AniDB UDP API docs](https://wiki.anidb.net/UDP_API_Definition) for full details.
+Two AniDB references are cited from this repo, and they are not the same
+document: the [AniDB UDP API definition](https://wiki.anidb.net/UDP_API_Definition)
+is the **UDP packet spec** (command and reply grammar — cited here and in
+`PLAN.md`), while [`anidb.net/software/api`](https://anidb.net/software/api) is
+AniDB's **client protocol** page (client registration and API-key setup — cited
+from the `api_key` setting above and from `plugin.json`).
 
-## Data Returned
+> **Follow-up (maintainer, needs network access):** confirm both URLs still
+> resolve and still carry what they are cited for. The review that asked for
+> this labelling ran with no network, so neither target's liveness was ever
+> checked.
+
+## Data returned
 
 ```php
 [
@@ -552,7 +563,7 @@ silence after the first line is not recovery; the condition stands until fixed.
 |------------------|---------|------------|
 | `AniDB: the "AniDB Username" and "AniDB UDP API Key" settings are required (missing or empty: …)` | No usable credentials — refused before any datagram is sent. | Fill both settings (see "First enable without credentials"). The title dump keeps working meanwhile. |
 | `AniDB AUTH failed: this client version is banned (your account is not)` (the standing `504 CLIENT BANNED`) | Upstream policy: the shipped `client=phlix` identity is not registered with AniDB yet. Your account and key are irrelevant to this answer. | Nothing operator-side — see "Upstream status". Title-dump matching continues. |
-| `AniDB AUTH failed: temporarily banned` (`555 BANNED`) | AniDB burst-punishment aimed at your IP+port: something recently sent AniDB too much traffic too fast. | The plugin already silences itself — further sends are suppressed for a cooldown that doubles `60 → 120 → 240 → 480 → 900 s` (held), so it never spends more than one ladder per quarter-hour. Check that no other AniDB client shares the egress IP, and don't churn restarts to "make it retry" sooner. |
+| `AniDB AUTH failed: temporarily banned` (`555 BANNED`) | AniDB burst-punishment aimed at your IP+port: something recently sent AniDB too much traffic too fast. | The plugin already silences itself — further sends are suppressed for a cooldown that doubles `60 → 120 → 240 → 480 → 900 s` (capped at 900 s), so it never spends more than one ladder per quarter-hour. Check that no other AniDB client shares the egress IP, and don't churn restarts to "make it retry" sooner. |
 | `AUTH suppressed: … do not retry within cooldown` | A retry landed inside the cooldown above — informational, no datagram was sent. | Wait it out; the escalation already protects the ban. |
 | `AniDB AUTH failed: invalid "AniDB Username" or "AniDB UDP API Key"` (`500 LOGIN FAILED`) | The pair itself was refused. | Recheck the username and that `api_key` is the **API password** from profile → Settings → Account → API, not the login password. (Under the standing 504 ban a credential error cannot even be reached — 504 answers first.) |
 | `503 CLIENT VERSION OUTDATED` | AniDB rejects this client version string itself. | Update the plugin; if current, it is an upstream-side version gate. |
@@ -595,7 +606,7 @@ re-seeds everything on its first lookup, re-downloading the dump as needed. On
 hosts with a tmp-cleaner, the default location may be swept periodically with no
 consequence beyond one re-download.
 
-## Fork as a Starter
+## Fork as a starter
 
 This plugin is based on [`phlix-plugin-example`](https://github.com/detain/phlix-plugin-example). To create your own metadata provider:
 
@@ -605,7 +616,7 @@ This plugin is based on [`phlix-plugin-example`](https://github.com/detain/phlix
 4. Replace `src/AnidbMetadataProvider.php` with your own implementation.
 5. Run tests: `composer install && vendor/bin/phpunit`.
 
-## Testing
+## Running the test suite
 
 ```bash
 composer install

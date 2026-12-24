@@ -23,7 +23,7 @@
             "label": "AniDB UDP API Key",
             "description": "The UDP \"API Key\" (a.k.a. API password) you set in your AniDB profile under Settings → Account → API. This is SEPARATE from your website login password. Missing at enable time is accepted silently — the use-time refusal only surfaces on the first live lookup. CREDENTIAL POSTURE: the session opens with an ENCRYPT handshake, but if the server refuses ENCRYPT the client falls back to cleartext pass= AUTH — anyone on the network path to api.anidb.net:9000 could then read this password. Use a DEDICATED AniDB account (never your personal one) and an API password unique to AniDB, reused nowhere else. See README \"Protocol & credential posture\". UPSTREAM STATUS: UDP live lookup is currently BANNED by AniDB (AUTH answers 504 CLIENT BANNED) pending registration of this plugin's client identity — until that registration lands, API-backed lookups return no data (the offline title dump is unaffected). See README \"Upstream status\" and the refusal index in README \"Troubleshooting\".",
             "link": "https://anidb.net/software/api",
-            "link_text": "AniDB API docs"
+            "link_text": "AniDB client-protocol docs (registration, API-key setup)"
         },
         "use_title_dump": {
             "type": "boolean",
@@ -54,7 +54,7 @@
             "required": false,
             "tier": "advanced",
             "label": "Description Pacing Budget (seconds)",
-            "description": "Per-lookup pacing envelope for multi-part synopsis (ANIMEDESC) pagination. AniDB splits long synopses into up to 25 parts and every part is a paced UDP packet on the shared ≥4 s flood gate, so an uncapped chase could hold one lookup for ~100 s. The fetch stops at floor(budget ÷ 4) parts (default 32 → 8 parts, well under the 25-packet wire ceiling); a synopsis cut short is returned honestly marked — result key description_truncated plus one log line — never silently truncated. 0–3 means part 0 only. Negative values are clamped to 0; a wrongly-typed value falls back to the default. See README \"How It Works\" and the Configuration table."
+            "description": "Per-lookup pacing envelope for multi-part synopsis (ANIMEDESC) pagination. AniDB splits long synopses into up to 25 parts and every part is a paced UDP packet on the shared ≥4 s flood gate, so an uncapped chase could hold one lookup for ~100 s. The fetch stops at floor(budget ÷ 4) parts (default 32 → 8 parts, well under the 25-packet wire ceiling); a synopsis cut short is returned honestly marked — result key description_truncated plus one log line — never silently truncated. 0–3 means part 0 only. Negative values are clamped to 0; a wrongly-typed value falls back to the default. See README \"How it works\" and the Configuration table."
         }
     },
     "signature": null

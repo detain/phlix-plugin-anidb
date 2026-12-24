@@ -11,7 +11,7 @@ vendor/bin/phpunit --testdox   # verbose output
 vendor/bin/phpstan analyse --no-progress   # static analysis, level 9 over ALL of src/ — zero ignoreErrors, zero excludes (phpstan.neon)
 php scripts/security-audit-check.php       # security gate: composer audit over the whole lock
 ```
-CI mirrors this via `.github/workflows/test.yml` (`phpunit` job on PHP 8.3 + 8.4 + 8.5, a `phpstan` job, and a blocking `composer-audit` job on push and pull_request).
+CI mirrors this via `.github/workflows/test.yml` (`phpunit` job on PHP 8.3 + 8.4 + 8.5, a `phpstan` job, and a blocking `composer-audit` job on push and pull_request). A third workflow, `.github/workflows/dispatch.yml`, is catalog automation rather than a test gate: on a push to `main`/`master` or a published release it sends a `plugin-push` `repository_dispatch` to `detain/phlix-plugins` (payload: ref, sha, repo) using `secrets.PHLIX_BOT_TOKEN`, so the plugin catalog re-indexes this repo; it runs no tests and touches no other secret (anidb-071).
 
 ## Architecture
 
@@ -33,6 +33,12 @@ CI mirrors this via `.github/workflows/test.yml` (`phpunit` job on PHP 8.3 + 8.4
 - `lookup()` returns `[]` or a map with the 22 fixed keys (`title`, `original_name`, `overview`, `year`, `genres`, `rating`, `vote_count`, `ratings`, `poster_url`, `fanart_url`, `episodes`, `type`, `anidb_id`, `external_ids`, `titles`, `status`, `studio`, `studios`, `source`, `is_movie`, `synonyms`, `description_fetch_failed`) **plus the optional `episode_number` (int)** — that key is present only when the filename yields an episode number (absent, never null). UDP-stack failures never cross the host-facing surface: the `RuntimeException` family from the socket/AUTH/ENCRYPT stack is translated at the provider/adapter boundary into `[]` (or `null` on the AID bridge) plus one `error_log` line per entry point (phlix-anidb-021).
 - `onEnable()` is wiring only — no network/disk I/O; defer to `ensureConnected()` on first lookup.
 - AniDB UDP: ≥4s between packets, reuse one local port, PING ~30 min. No PDO/raw mysqli.
+- **Clock posture registry** (anidb-072) — the five time-reading sites, their class, and why each stands; a new reviewer should not re-litigate a row that is listed here:
+  - `src/AnidbMetadataProvider.php` metadata-memo TTL: `$this->clock` defaults to `(float) time()` (:470, read at :1244) — freshness→wall; a benign in-process throttle whose worst failure under a clock jump is one early or late eviction. The injectable seam is the sanctioned test arm.
+  - `src/AnidbMetadataProvider.php::testCredentials()` repeat-press floor and ladder cooldown: defaults to `microtime(true)` (:1581) — interval; injectable so tests never wait on wall time.
+  - `src/Udp/SocketUdpClient.php` exchange deadline: defaults to `hrtime(true)/1e9` uptime scale (:392, review anidb-050) — interval→monotonic, never epoch, so an NTP step or DST jump cannot truncate or stretch a live exchange. The destination-priming clock beside it (:391, `microtime(true)`) is wall-legitimate: it memos a resolved origin across process restarts.
+  - `src/Udp/FileUdpCoordinator.php` ledger horizon math: `$this->clock` defaults to `microtime(true)` (:166) — interval→wall by default with an injectable seam; the ledger is read across processes, so its timestamps must be epoch-comparable.
+  - `src/TitleDump/TitleDumpManager.php` index freshness: `filemtime()` stamp compared on a `(float) time()` scale (:210, stamp logic ~:507) — freshness→wall: file mtimes are epoch by definition, so the comparing clock must share that scale; a jump mis-ages the stamp by the size of the step at worst, and the size/inode tie-break (phlix-anidb-044) still catches a same-second swap.
 - Keep `composer-audit` LAST in `.github/workflows/test.yml` with no `continue-on-error`, no `if:` and no `--no-dev`; `tests/Unit/SecurityAuditCheckTest.php` parses the workflow and fails on those edits.
 - One PR per `PLAN.md` phase; don't move hardcoded CI creds in `.github/workflows/` to `secrets.*` unprompted.
 

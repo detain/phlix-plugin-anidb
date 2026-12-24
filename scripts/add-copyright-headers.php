@@ -11,6 +11,9 @@
  * docblock (the class/interface docblock). When none exists the script WARNS
  * and falls back to a name-derived summary rather than stamping a literal
  * placeholder.
+ *
+ * @copyright 2026 Joe Huss <detain@interserver.net>
+ * @license   MIT
  */
 
 declare(strict_types=1);

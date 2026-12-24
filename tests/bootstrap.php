@@ -25,8 +25,11 @@ declare(strict_types=1);
  * minimal stub of the EXACT same FQCN/signature here so the adapter class can
  * load and be exercised.
  *
- * Keep this signature byte-for-byte in sync with
- * phlix-server/src/Media/Metadata/MetadataProviderInterface.php.
+ * Keep this stub in comment-stripped signature parity with
+ * phlix-server/src/Media/Metadata/MetadataProviderInterface.php — headers and
+ * docblocks differ by design (upstream MPL vs this repo's MIT stamp); with
+ * every comment stripped the two files must be identical. Guarded by
+ * tests/Support/MetadataProviderInterfaceTest.php.
  */
 
 require __DIR__ . '/../vendor/autoload.php';

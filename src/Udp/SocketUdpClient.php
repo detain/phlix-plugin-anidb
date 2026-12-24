@@ -28,7 +28,9 @@ use Socket;
  *   select (the old occupation window, now only a CLI/dedicated-worker case);
  * - {@see send()} sendto's the datagram, requires the kernel to have taken
  *   the FULL wire (a false/short sendto return fails fast — phlix-anidb-036),
- *   then waits on `socket_select()` within ONE shared 10 s budget, skipping
+ *   then waits on `socket_select()` within ONE shared 10 s budget measured
+ *   on the monotonic exchange-clock seam (review anidb-050: an NTP step can
+ *   neither stretch nor truncate it), skipping
  *   protocol framing frames (001 ACK / 002 fragment / 005 RELEASE) and
  *   returning the first result-code payload (or null on timeout). Reads carry
  *   MSG_TRUNC so an oversize datagram is DETECTED and explicitly refused
@@ -84,10 +86,13 @@ final class SocketUdpClient implements UdpClientInterface, EncryptableTransportI
     private const BIND_PORT_WINDOW = 8;
 
     /**
-     * Wall-clock budget for one send()/reply exchange, shared across every
+     * Monotonic budget for one send()/reply exchange, shared across every
      * datagram the read loop consumes (review anidb__srphp M3: with framing
      * frames to skip, the budget must bound the WHOLE exchange, not restart
      * per datagram — an endless stale stream can never extend the wait).
+     * Elapsed is measured on the {@see self::$exchangeClock} seam —
+     * hrtime-scaled uptime by default (review anidb-050), never the host
+     * wall clock, so an NTP step can neither stretch nor truncate it.
      *
      * Default for the {@see self::$responseBudgetSeconds} seam; the seam
      * exists so tests can shrink the budget instead of reflecting into
@@ -218,6 +223,25 @@ final class SocketUdpClient implements UdpClientInterface, EncryptableTransportI
     private $destinationClock;
 
     /**
+     * Monotonic clock seam for the per-exchange reply budget (review
+     * anidb-050, phlix-anidb-040 doctrine).
+     *
+     * Every deadline computation in {@see send()} and
+     * {@see awaitReadable()} reads this — never a raw wall-clock call —
+     * so a forward NTP step or DST jump can neither truncate a healthy
+     * exchange to zero nor stretch a silent one past its budget. The
+     * production default is `hrtime(true)/1e9` (system-uptime seconds,
+     * the same scale UdpClient's pacing seam uses); the destination-memo
+     * seam above stays deliberately separate: it ages a stamp written in
+     * its own units and shares nothing with the exchange arithmetic.
+     * Injectable so a test can step the time base and pin the deadline
+     * conversion arithmetically instead of racing the host clock.
+     *
+     * @var callable(): float
+     */
+    private $exchangeClock;
+
+    /**
      * Socket-creation seam entered by {@see open()} (phlix-anidb-066).
      *
      * Default {@see socket_create()}; injecting a factory that returns false
@@ -284,6 +308,14 @@ final class SocketUdpClient implements UdpClientInterface, EncryptableTransportI
      *                          {@see open()} (phlix-anidb-066). Injectable so a
      *                          test can force the create-failure arm — the
      *                          honest gap the S-anidb-15 fold retired.
+     * @param callable|null $exchangeClock Monotonic clock seam for the
+     *                          per-exchange reply budget (review anidb-050):
+     *                          callable(): float seconds, default
+     *                          hrtime(true)/1e9 (uptime scale, never epoch —
+     *                          the phlix-anidb-040 law). Every deadline read
+     *                          in send()/awaitReadable() goes through it, so
+     *                          a test can step the time base and prove the
+     *                          budget neither stretches nor truncates.
      */
     public function __construct(
         string $host = UdpClient::API_HOST,
@@ -294,7 +326,8 @@ final class SocketUdpClient implements UdpClientInterface, EncryptableTransportI
         ?int $maxDatagramBytes = null,
         ?callable $dnsResolver = null,
         ?callable $clock = null,
-        ?callable $socketFactory = null
+        ?callable $socketFactory = null,
+        ?callable $exchangeClock = null
     ) {
         $this->waiter = $waiter ?? new CooperativeWaiter();
         $this->host = $host;
@@ -304,6 +337,7 @@ final class SocketUdpClient implements UdpClientInterface, EncryptableTransportI
         $this->maxDatagramBytes = $maxDatagramBytes ?? self::MAX_DATAGRAM_BYTES;
         $this->dnsResolver = $dnsResolver ?? self::resolveDestinationHost(...);
         $this->destinationClock = $clock ?? static fn (): float => microtime(true);
+        $this->exchangeClock = $exchangeClock ?? static fn (): float => hrtime(true) / 1_000_000_000;
         $this->socketFactory = $socketFactory ?? socket_create(...);
     }
 
@@ -621,8 +655,12 @@ final class SocketUdpClient implements UdpClientInterface, EncryptableTransportI
             return null;
         }
 
-        // One shared 10 s wall-clock budget bounds the WHOLE exchange (a
+        // One shared 10 s MONOTONIC budget bounds the WHOLE exchange (a
         // bounded, readable wait — still an occupation, see header prose law).
+        // The deadline is computed on the exchange-clock seam (review
+        // anidb-050): hrtime uptime by default, so an NTP step or DST jump
+        // can neither truncate this wait to zero nor stretch it past the
+        // budget — the phlix-anidb-040 law, applied to the reply wait.
         // The loop exists for AniDB's framing frames (review anidb__srphp M3):
         // the documented protocol can put a 001 command-accepted ACK before
         // the result and leave a 005 RELEASE (or a 002 continuation fragment)
@@ -632,7 +670,7 @@ final class SocketUdpClient implements UdpClientInterface, EncryptableTransportI
         // previous one's trailing frame. Skipping frames inside one bounded
         // loop fixes both shapes without a pre-send drain: any stale framing
         // frame is consumed by the same loop that then waits for the result.
-        $deadline = microtime(true) + $this->responseBudgetSeconds;
+        $deadline = ($this->exchangeClock)() + $this->responseBudgetSeconds;
 
         // phlix-anidb-036: MSG_TRUNC (exposed by the sockets extension on
         // Linux/macOS) makes the DATAGRAM's true wire length the recvfrom
@@ -645,7 +683,7 @@ final class SocketUdpClient implements UdpClientInterface, EncryptableTransportI
         $truncationFlag = \defined('MSG_TRUNC') ? MSG_TRUNC : 0;
 
         while (true) {
-            $remaining = $deadline - microtime(true);
+            $remaining = $deadline - ($this->exchangeClock)();
             if ($remaining <= 0) {
                 // Budget exhausted — no result frame arrived (or only overhead
                 // did). Honest null; callers already handle timeout-or-error.
@@ -857,7 +895,11 @@ final class SocketUdpClient implements UdpClientInterface, EncryptableTransportI
      * cannot yield (CLI / dedicated blocking worker) one blocking select
      * sleeps in the kernel for the remaining budget instead.
      *
-     * @param float $remaining Seconds left in the exchange budget.
+     * @param float $remaining Seconds left in the exchange budget, as
+     *                         measured on the {@see self::$exchangeClock}
+     *                         seam. Converted to the select timeout
+     *                         arithmetically (whole seconds + microsecond
+     *                         remainder) — review anidb-050.
      * @return bool True when a datagram is readable; false on timeout or a
      *              genuine socket fault. A signal-interrupted (EINTR) poll
      *              is not a fault — it re-polls the remaining budget
@@ -865,11 +907,11 @@ final class SocketUdpClient implements UdpClientInterface, EncryptableTransportI
      */
     private function awaitReadable(float $remaining): bool
     {
-        $deadline = microtime(true) + $remaining;
+        $deadline = ($this->exchangeClock)() + $remaining;
         $cooperative = $this->waiter instanceof CooperativeWaiterInterface && $this->waiter->canYield();
 
         while (true) {
-            $left = $deadline - microtime(true);
+            $left = $deadline - ($this->exchangeClock)();
             if ($left <= 0) {
                 return false;
             }

@@ -201,13 +201,50 @@ final class SocketUdpClientTest extends TestCase
         }
     }
 
-    // S-anidb-15 (TEST R-011): this slot held a name-vs-body lie — the test was
-    // named for a socket_create() FAILURE ARM, but its body only drove
-    // send-without-open, which test_send_throws_when_socket_not_open() already
-    // pins honestly (including the message). socket_create() cannot be forced
-    // to fail without injecting a seam into SocketUdpClient::open(); that arm
-    // stays a documented honest gap (repo style), and the lying duplicate is
-    // folded away rather than renamed into a tautology of the honest test.
+    /**
+     * @requires extension sockets
+     */
+    public function test_open_throws_when_the_socket_factory_fails_to_create(): void
+    {
+        // phlix-anidb-066 (S-anidb-035): this slot held the retired S-anidb-15
+        // honest-gap note — the socket_create() failure arm of open() could
+        // not be forced without a seam, so it stayed untested. The
+        // socketFactory seam (constructor-injectable, default socket_create)
+        // retires that gap: a factory returning false must make open() throw
+        // naming the create failure, and the loudly-failed open must leave
+        // nothing behind (no socket, no bound-port memo — the same lifecycle
+        // law as the bind-window and option-refusal arms). The captured
+        // arguments pin the seam contract: the production AF_INET /
+        // SOCK_DGRAM / SOL_UDP triple is what reaches it.
+        $seen = null;
+        $factory = static function (int $domain, int $type, int $protocol) use (&$seen): \Socket|false {
+            $seen = [$domain, $type, $protocol];
+
+            return false;
+        };
+
+        $client = new SocketUdpClient('127.0.0.1', 9000, 19311, null, null, null, null, null, $factory);
+        $thrown = null;
+
+        try {
+            try {
+                $client->open();
+            } catch (\RuntimeException $e) {
+                $thrown = $e;
+            }
+
+            $this->assertNotNull($thrown, 'open() must throw when the socket factory returns false (phlix-anidb-066)');
+            $this->assertStringContainsString('failed to create UDP socket', $thrown->getMessage());
+        } finally {
+            $client->close();
+        }
+
+        $this->assertSame([AF_INET, SOCK_DGRAM, SOL_UDP], $seen, 'the seam must receive the production socket triple');
+
+        $socketProp = (new \ReflectionClass($client))->getProperty('socket');
+        $this->assertNull($socketProp->getValue($client), 'a create-failure open() must not leave a socket behind');
+        $this->assertNull($client->boundPort(), 'a create-failure open() must not leave the bound-port memo standing');
+    }
 
     // ------------------------------------------------------------------
     // M-ANIDB-33 (review anidb srphp #15): a single hard-coded bind port

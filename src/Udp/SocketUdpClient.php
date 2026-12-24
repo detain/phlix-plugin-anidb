@@ -218,6 +218,17 @@ final class SocketUdpClient implements UdpClientInterface, EncryptableTransportI
     private $destinationClock;
 
     /**
+     * Socket-creation seam entered by {@see open()} (phlix-anidb-066).
+     *
+     * Default {@see socket_create()}; injecting a factory that returns false
+     * forces the create-failure arm of open() — the arm that stayed a
+     * documented honest gap until this seam existed.
+     *
+     * @var callable(int, int, int): (Socket|false)
+     */
+    private $socketFactory;
+
+    /**
      * Pre-resolved numeric destination IP; null while unresolved.
      */
     private ?string $destinationIp = null;
@@ -267,6 +278,12 @@ final class SocketUdpClient implements UdpClientInterface, EncryptableTransportI
      *                          seconds, default microtime(true()). Injectable so
      *                          tests expire the memo without sleeps (mirrors the
      *                          UdpClient pacing seam, phlix-anidb-033/040 lineage).
+     * @param callable|null $socketFactory Socket-creation seam:
+     *                          callable(int $domain, int $type, int $protocol): (Socket|false),
+     *                          default socket_create(), entered ONLY by
+     *                          {@see open()} (phlix-anidb-066). Injectable so a
+     *                          test can force the create-failure arm — the
+     *                          honest gap the S-anidb-15 fold retired.
      */
     public function __construct(
         string $host = UdpClient::API_HOST,
@@ -276,7 +293,8 @@ final class SocketUdpClient implements UdpClientInterface, EncryptableTransportI
         ?float $responseBudgetSeconds = null,
         ?int $maxDatagramBytes = null,
         ?callable $dnsResolver = null,
-        ?callable $clock = null
+        ?callable $clock = null,
+        ?callable $socketFactory = null
     ) {
         $this->waiter = $waiter ?? new CooperativeWaiter();
         $this->host = $host;
@@ -286,6 +304,7 @@ final class SocketUdpClient implements UdpClientInterface, EncryptableTransportI
         $this->maxDatagramBytes = $maxDatagramBytes ?? self::MAX_DATAGRAM_BYTES;
         $this->dnsResolver = $dnsResolver ?? self::resolveDestinationHost(...);
         $this->destinationClock = $clock ?? static fn (): float => microtime(true);
+        $this->socketFactory = $socketFactory ?? socket_create(...);
     }
 
     /**
@@ -435,10 +454,13 @@ final class SocketUdpClient implements UdpClientInterface, EncryptableTransportI
      */
     public function open(): void
     {
-        // socket_create() returns Socket|false on PHP 8; the failure is handled
-        // through a local so `false` is never assigned to the ?Socket property
-        // (the old @var resource|null fiction is what the phpstan ignores hid).
-        $socket = @socket_create(AF_INET, SOCK_DGRAM, SOL_UDP);
+        // The creation seam (default socket_create) returns Socket|false on
+        // PHP 8; the failure is handled through a local so `false` is never
+        // assigned to the ?Socket property (the old @var resource|null fiction
+        // is what the phpstan ignores hid). phlix-anidb-066: injectable so a
+        // test can force this arm — the @ suppression stays at the call site
+        // so the default factory's warnings are silenced exactly as before.
+        $socket = @($this->socketFactory)(AF_INET, SOCK_DGRAM, SOL_UDP);
         if ($socket === false) {
             throw new \RuntimeException('SocketUdpClient: failed to create UDP socket: ' . socket_strerror(socket_last_error()));
         }

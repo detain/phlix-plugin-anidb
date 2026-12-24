@@ -254,6 +254,36 @@ final class AnidbTitleAidMemoTest extends TestCase
         $this->assertSame(2, $this->countAnameExchanges($transport));
     }
 
+    /**
+     * S-anidb-040 (finding anidb-041): the bridge parses ONLY the 230
+     * single-hit shape, BY DESIGN. A multi-hit `ANIME aname=` answer is a
+     * 231, and the drain-vs-demux line for a bare 231 awaits the owner-gated
+     * credentialed capture (see SocketUdpClient::expectedResultCodes()) — so
+     * the bridge must not mine a "first AID" out of a frame shape the ladder
+     * refuses to pin. This test proves the stance is intentional, not
+     * accidental: a 231 is a definite server answer that lands in the
+     * confident-negative memo (never re-paid inside the negative TTL),
+     * unlike the malformed-230 lane which is not memoised at all.
+     */
+    public function test_a_231_multi_hit_answer_is_no_match_by_design(): void
+    {
+        [$clock, $advance] = $this->fakeClock(100_000.0);
+        [$provider, $transport] = $this->makeProvider($clock);
+        $transport->responses = [
+            self::AUTH_OK,
+            "231 ANIME\n42|0|2001|TV Series\n43|0|2002|OVA",
+            self::animeHit(),
+        ];
+
+        $this->assertNull($this->findAid($provider, 'Ambiguous Title'), 'a 231 multi-hit is not parsed — 230-only by design');
+        $this->assertNull($this->findAid($provider, 'Ambiguous Title'), 'the 231 rides the confident-negative memo, not the malformed-answer lane');
+        $this->assertSame(1, $this->countAnameExchanges($transport), 'a 231 is a definite server answer: its negative is memoised');
+
+        $advance((float) $this->constant('TITLE_AID_MEMO_NEG_TTL_SECONDS') + 1.0);
+        $this->assertSame(42, $this->findAid($provider, 'Ambiguous Title'), 'the expired negative re-checks and a 230 hit resolves');
+        $this->assertSame(2, $this->countAnameExchanges($transport));
+    }
+
     public function test_title_memo_is_bounded_and_evicts_the_oldest_slice_on_overflow(): void
     {
         $cap = $this->constant('TITLE_AID_MEMO_MAX_ENTRIES');

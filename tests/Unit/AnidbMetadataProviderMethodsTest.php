@@ -751,7 +751,17 @@ final class AnidbMetadataProviderMethodsTest extends TestCase
         $this->assertSame('/explicit/cache', $result);
     }
 
-    public function test_describe_anime_classifies_503_as_definite_answer_not_failure(): void
+    /**
+     * S-anidb-040 (finding anidb-040): the old stance read ANY non-233 frame
+     * as a definite "AnimeDB says no description" — so a raced error frame (a
+     * late 250 answering a previous verb, a 5xx refusal) suppressed
+     * description_fetch_failed and was negative-cached as a clean "none",
+     * the opposite of the flag's purpose. Only a well-formed 233 answers the
+     * question; ambiguity never negative-caches, so every other first-line
+     * code classifies as failed and earns the single retry.
+     */
+    #[DataProvider('describeAnimeNon233Provider')]
+    public function test_describe_anime_classifies_a_non_233_reply_as_failure(string $reply): void
     {
         $transport = new class implements UdpClientInterface {
             public bool $opened = false;
@@ -783,21 +793,37 @@ final class AnidbMetadataProviderMethodsTest extends TestCase
             $udpSession,
         );
 
-        // Set up responses: AUTH succeeds, ANIMEDESC returns 503
+        // Set up responses: AUTH succeeds, ANIMEDESC meets a frame that is
+        // not a 233 — the classification under test.
         $transport->responses = [
             '200 SESSIONKEY LOGIN ACCEPTED', // AUTH
-            '503 ANIMEDESC FAILED',          // ANIMEDESC
+            $reply,                          // ANIMEDESC
         ];
 
-        // M-ANIDB-26: describeAnime replaces the old text-only fetchAnimeDescription
-        // and must classify a definite server answer as "no text, but NOT a failure"
-        // (so fetchAnimeDetails does not retry it).
+        // M-ANIDB-26 stays: describeAnime distinguishes "could not ask" from
+        // "server answered: none". S-anidb-040 narrows the second leg to the
+        // ONLY reply that can prove it — a well-formed 233.
         $reflection = new \ReflectionClass($provider);
         $method = $reflection->getMethod('describeAnime');
 
         $result = $method->invoke($provider, 1);
         $this->assertNull($result['text']);
-        $this->assertFalse($result['failed']);
+        $this->assertTrue(
+            $result['failed'],
+            '"' . $reply . '" is not a well-formed 233 — it must never read as "no description"',
+        );
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function describeAnimeNon233Provider(): array
+    {
+        return [
+            'raced late 250 result frame' => ['250 RESULT'],
+            '5xx description refusal' => ['503 ANIMEDESC FAILED'],
+            'stale 230 anime frame' => ["230 ANIME\n1|0"],
+        ];
     }
 
     public function test_find_aid_by_title_falls_back_to_udp_when_title_dump_returns_null(): void

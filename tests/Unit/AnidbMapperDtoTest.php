@@ -178,11 +178,51 @@ final class AnidbMapperDtoTest extends TestCase
         $this->assertTrue($anime['description_fetch_failed']);
     }
 
-    public function test_server_answered_absent_description_is_not_retried(): void
+    /**
+     * S-anidb-040 (finding anidb-040): the old stance read a non-233 reply as
+     * a definite "server answered: none" and suppressed the retry — so a
+     * raced frame (late 250, 5xx refusal) negative-cached a false "no
+     * description". Under the new law only a well-formed 233 can answer the
+     * question: anything else is ambiguity, earns the single retry, and the
+     * retry's clean 233 recovers the synopsis.
+     */
+    public function test_non_233_answer_is_ambiguity_retried_and_recovers(): void
     {
-        [$anime, $descSends] = $this->fetchDetailsWithDescriptions('TV Series', ['503 ANIMEDESC FAILED']);
+        [$anime, $descSends] = $this->fetchDetailsWithDescriptions('TV Series', [
+            '503 ANIMEDESC FAILED',
+            "233 ANIMEDESC\n0|1|Recovered after the raced frame.",
+        ]);
 
-        $this->assertCount(1, $descSends, 'a definite server answer must NOT trigger a retry');
+        $this->assertCount(2, $descSends, 'a non-233 reply is not a verdict — it must earn the retry');
+        $this->assertSame('Recovered after the raced frame.', $anime['description']);
+        $this->assertFalse($anime['description_fetch_failed']);
+    }
+
+    /**
+     * S-anidb-040: a non-233 on BOTH attempts fires description_fetch_failed
+     * instead of the old silent "AnimeDB says none".
+     */
+    public function test_non_233_on_both_attempts_is_flagged_not_negative_cached(): void
+    {
+        [$anime, $descSends] = $this->fetchDetailsWithDescriptions('TV Series', [
+            '250 RESULT',
+            '503 ANIMEDESC FAILED',
+        ]);
+
+        $this->assertCount(2, $descSends);
+        $this->assertArrayNotHasKey('description', $anime);
+        $this->assertTrue($anime['description_fetch_failed'], 'a raced error frame means "couldn\'t ask", never "none"');
+    }
+
+    /**
+     * The surviving definite-answer leg: a WELL-FORMED 233 with empty text is
+     * the honest "server says no description" — not retried, not flagged.
+     */
+    public function test_well_formed_empty_233_is_a_clean_none_and_is_not_retried(): void
+    {
+        [$anime, $descSends] = $this->fetchDetailsWithDescriptions('TV Series', ["233 ANIMEDESC\n0|1|"]);
+
+        $this->assertCount(1, $descSends, 'a well-formed 233 IS a definite server answer — no retry');
         $this->assertArrayNotHasKey('description', $anime);
         $this->assertFalse($anime['description_fetch_failed']);
     }

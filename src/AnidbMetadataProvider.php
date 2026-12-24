@@ -1660,7 +1660,19 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
             return null;
         }
 
-        // Parse 230 ANIME response: first field is AID
+        // Parse 230 ANIME response: first field is AID.
+        //
+        // 230-ONLY BY DESIGN (S-anidb-040, finding anidb-041): a multi-hit
+        // `ANIME aname=` search answers with 231, and this bridge deliberately
+        // does not parse it. The transport keeps 231 in ANIME's expected set
+        // yet never asserts its wire shape — drain-vs-demux for a multi-entry
+        // 231 awaits the owner-gated credentialed capture (see
+        // SocketUdpClient::expectedResultCodes() and sendCommand()'s docblock);
+        // taking a "first AID" out of that unverified frame would obey exactly
+        // the shape the ladder refuses to pin. A 231 therefore reads as no
+        // match (the title dump covers most lookups in the meantime), and
+        // test_a_231_multi_hit_answer_is_no_match_by_design pins the stance
+        // so the next reader does not "fix" it before the capture lands.
         if (preg_match('/^230\s+ANIME\s*\n(\d+)\|/', $response, $matches)) {
             // phlix-anidb-015: the reply column is hostile data. It obeys the
             // shared M-ANIDB-16 boundary law (digit + length + ceiling) before
@@ -1679,9 +1691,10 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
             return null;
         }
 
-        // The server answered and no match followed — a CONFIDENT negative,
-        // memoised on the shorter TTL so a newly registered anime heals
-        // sooner than a stale positive would.
+        // The server answered and no parseable 230 match followed — a
+        // CONFIDENT negative (a 231 multi-hit lands here too, by the
+        // 230-only law above), memoised on the shorter TTL so a newly
+        // registered anime heals sooner than a stale positive would.
         $this->memoizeTitleAid($title, null, self::TITLE_AID_MEMO_NEG_TTL_SECONDS, $now);
 
         return null;
@@ -1741,8 +1754,10 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
         }
 
         // Fetch description separately. A timeout/failed read is retried
-        // exactly once; a definite server answer (233 or error code) is never
-        // retried (M-ANIDB-26). phlix-anidb-037: multi-part synopses are
+        // exactly once; a definite server answer (a well-formed 233 —
+        // S-anidb-040 narrowed this leg: an error code is ambiguity, not an
+        // answer) is never retried (M-ANIDB-26). phlix-anidb-037: multi-part
+        // synopses are
         // paginated to completion here (see describeAnime()), so the fetched
         // text is the WHOLE synopsis, not the first 1400-byte part.
         $describe = $this->describeAnime($aid);
@@ -1761,9 +1776,10 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
      * One ANIMEDESC round trip, classifying the outcome.
      *
      * `failed` distinguishes "we could not ask" (timeout, invalid-origin drop,
-     * malformed 233 payload, incomplete part assembly) from "the server
-     * answered" (233 with empty text, or a non-233 response such as
-     * '503 ANIMEDESC FAILED').
+     * ANY non-233 reply — S-anidb-040: a raced 250 or a 5xx refusal is
+     * ambiguity, never a "no description" verdict — malformed 233 payload,
+     * incomplete part assembly) from "the server answered" (a well-formed
+     * 233, empty text included).
      *
      * phlix-anidb-037: the payload is `<part>|<parts>|<text>` and AniDB
      * splits long synopses across `parts` packets. Part 0 is the entry
@@ -1789,9 +1805,15 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
         }
 
         if (!str_starts_with(ltrim($response), '233')) {
-            // The server answered this anime has no retrievable description
-            // part — a definite answer, nothing to retry.
-            return ['text' => null, 'failed' => false];
+            // S-anidb-040 (finding anidb-040): a non-233 reply is NOT a
+            // definite "AnimeDB says no description" answer. The transport
+            // pairs reply to verb, but a raced frame still reaches here (a
+            // late 250, a 5xx refusal, a stale 230), and none of them can
+            // prove absence of a synopsis — only a well-formed 233 asks that
+            // question. Ambiguity never negative-caches: classify as failed
+            // so description_fetch_failed fires and the single retry gets a
+            // clean ask.
+            return ['text' => null, 'failed' => true];
         }
 
         // Response format: "233 ANIMEDESC\n<part>|<parts>|<description>".

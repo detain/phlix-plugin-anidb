@@ -30,7 +30,13 @@ final class AnidbMapperDtoTest extends TestCase
      * session and the provider's memo TTL seam, so a test can age the memo
      * by advancing the seam instead of writing into the private memo array.
      */
-    private function makeProvider(?FakePacingClock $clock = null): array
+    /**
+     * @param array<string, mixed> $extraSettings S-anidb-014: settings merged
+     *     into the provider map (e.g. description_pacing_budget_seconds).
+     *
+     * @return array{0: AnidbMetadataProvider, 1: UdpClientInterface}
+     */
+    private function makeProvider(?FakePacingClock $clock = null, array $extraSettings = []): array
     {
         $transport = new class implements UdpClientInterface {
             /** @var list<string|null> */
@@ -70,12 +76,15 @@ final class AnidbMapperDtoTest extends TestCase
         );
 
         $provider = new AnidbMetadataProvider(
-            [
-                'username' => 'testuser',
-                'api_key' => 'testkey',
-                'use_title_dump' => false,
-                'title_dump_url' => 'http://example.com/anime-titles.dat.gz',
-            ],
+            array_merge(
+                [
+                    'username' => 'testuser',
+                    'api_key' => 'testkey',
+                    'use_title_dump' => false,
+                    'title_dump_url' => 'http://example.com/anime-titles.dat.gz',
+                ],
+                $extraSettings,
+            ),
             null,
             null,
             null,
@@ -135,11 +144,12 @@ final class AnidbMapperDtoTest extends TestCase
 
     /**
      * @param list<string|null> $descResponses
+     * @param array<string, mixed> $extraSettings S-anidb-014 envelope settings
      * @return array<int, string> the ANIMEDESC commands actually sent
      */
-    private function fetchDetailsWithDescriptions(string $type, array $descResponses): array
+    private function fetchDetailsWithDescriptions(string $type, array $descResponses, array $extraSettings = []): array
     {
-        [$provider, $transport] = $this->makeProvider();
+        [$provider, $transport] = $this->makeProvider(null, $extraSettings);
         $transport->responses = array_merge(
             ['200 SESSIONKEY LOGIN ACCEPTED', self::animeResponse($type)],
             $descResponses
@@ -576,5 +586,177 @@ final class AnidbMapperDtoTest extends TestCase
 
         $this->assertCount(2, $descSends);
         $this->assertSame('Head tail[31m end.', $anime['description']);
+    }
+
+    // ------------------------------------------------------------------
+    // S-anidb-014 (review anidb-016): per-lookup pacing envelope for
+    // ANIMEDESC pagination. Every part is a paced packet (≥4 s on the
+    // shared flood gate), so the chase stops at
+    // floor(description_pacing_budget_seconds ÷ 4) parts and a cut-short
+    // synopsis is HONESTLY marked — the opposite of the silently truncated
+    // first part the finding named.
+    // ------------------------------------------------------------------
+
+    /**
+     * A wire-shaped N-part synopsis answer for part $i of $total.
+     */
+    private static function descPart(int $i, int $total): string
+    {
+        return "233 ANIMEDESC\n{$i}|{$total}|P{$i} ";
+    }
+
+    /**
+     * The 25-part fixture the acceptance names: the wire-ceiling promise is
+     * capped at the DEFAULT envelope (32 s → 8 parts), the retry law never
+     * doubles the spend (a truncated answer is a complete answer), and the
+     * truncation is marked, not silent.
+     */
+    public function test_25_part_synopsis_is_capped_at_the_default_envelope(): void
+    {
+        $responses = [];
+        for ($i = 0; $i < 25; $i++) {
+            $responses[] = self::descPart($i, 25);
+        }
+
+        [$anime, $descSends] = $this->fetchDetailsWithDescriptions('TV Series', $responses);
+
+        $this->assertSame([
+            'ANIMEDESC aid=42&part=0&s=SESSIONKEY',
+            'ANIMEDESC aid=42&part=1&s=SESSIONKEY',
+            'ANIMEDESC aid=42&part=2&s=SESSIONKEY',
+            'ANIMEDESC aid=42&part=3&s=SESSIONKEY',
+            'ANIMEDESC aid=42&part=4&s=SESSIONKEY',
+            'ANIMEDESC aid=42&part=5&s=SESSIONKEY',
+            'ANIMEDESC aid=42&part=6&s=SESSIONKEY',
+            'ANIMEDESC aid=42&part=7&s=SESSIONKEY',
+        ], $descSends, 'the envelope caps the chase at 8 paced packets — and the honest truncation never earns the failure retry');
+        $this->assertSame('P0 P1 P2 P3 P4 P5 P6 P7 ', $anime['description']);
+        $this->assertFalse($anime['description_fetch_failed'], 'a capped-but-well-formed splice is an ANSWER, not a fetch failure');
+        $this->assertTrue($anime['description_truncated'], 'the cut-short synopsis must be marked, never presented as whole');
+    }
+
+    /**
+     * An envelope wide enough for the wire ceiling fetches all 25 parts and
+     * marks nothing: the cap is the pacing budget, not a new lower ceiling
+     * on synopses the old law already served whole.
+     */
+    public function test_wide_envelope_serves_the_full_25_part_synopsis_unmarked(): void
+    {
+        $responses = [];
+        for ($i = 0; $i < 25; $i++) {
+            $responses[] = self::descPart($i, 25);
+        }
+
+        [$anime, $descSends] = $this->fetchDetailsWithDescriptions(
+            'TV Series',
+            $responses,
+            ['description_pacing_budget_seconds' => 100],
+        );
+
+        $this->assertCount(25, $descSends, 'floor(100/4) = 25 = the wire ceiling: the chase runs to completion');
+        $this->assertSame('P0 P1 P2 P3 P4 P5 P6 P7 P8 P9 P10 P11 P12 P13 P14 P15 P16 P17 P18 P19 P20 P21 P22 P23 P24 ', $anime['description']);
+        $this->assertArrayNotHasKey('description_truncated', $anime, 'an uncut synopsis carries no marker (present-only-when-true)');
+    }
+
+    /**
+     * Budget 0 is a legitimate operator "part 0 only" answer: the entry
+     * packet still runs (K floors at 1) and the result is marked.
+     */
+    public function test_zero_budget_fetches_part_0_only_and_marks_truncation(): void
+    {
+        [$anime, $descSends] = $this->fetchDetailsWithDescriptions(
+            'TV Series',
+            [self::descPart(0, 3), self::descPart(1, 3), self::descPart(2, 3)],
+            ['description_pacing_budget_seconds' => 0],
+        );
+
+        $this->assertCount(1, $descSends, 'the part-0 floor keeps the fetch honest — 0 budget never means 0 packets');
+        $this->assertSame('P0 ', $anime['description']);
+        $this->assertTrue($anime['description_truncated']);
+        $this->assertFalse($anime['description_fetch_failed']);
+    }
+
+    /**
+     * A synopsis the envelope covers is byte-identical to the pre-S-anidb-014
+     * shape: no marker key anywhere, so every consumer that counts the
+     * documented 22 fixed keys keeps counting them.
+     */
+    public function test_synopsis_under_the_envelope_is_unmarked_end_to_end(): void
+    {
+        [$provider, $transport] = $this->makeProvider();
+        $transport->responses = [
+            '200 SESSIONKEY LOGIN ACCEPTED',
+            self::animeResponse('TV Series'),
+            "233 ANIMEDESC\n0|3|Part one ",
+            "233 ANIMEDESC\n1|3|part two ",
+            "233 ANIMEDESC\n2|3|part three.",
+        ];
+
+        $mapped = $provider->fetchAnimeMetadata(42);
+
+        $this->assertSame('Part one part two part three.', $mapped['overview']);
+        $this->assertFalse($mapped['description_fetch_failed']);
+        $this->assertArrayNotHasKey('description_truncated', $mapped);
+    }
+
+    /**
+     * The marker rides the typed DTO boundary into the mapped host result —
+     * present-only-when-true, mirroring the episode_number optional-key law.
+     */
+    public function test_mapped_output_carries_the_truncation_marker(): void
+    {
+        $responses = [];
+        for ($i = 0; $i < 25; $i++) {
+            $responses[] = self::descPart($i, 25);
+        }
+        [$provider, $transport] = $this->makeProvider();
+        $transport->responses = array_merge(
+            ['200 SESSIONKEY LOGIN ACCEPTED', self::animeResponse('TV Series')],
+            $responses,
+        );
+
+        $anime = self::invokePrivate($provider, 'fetchAnimeDetails', 42);
+        $this->assertIsArray($anime);
+        $mapped = self::invokePrivate($provider, 'mapToMetadataReturn', $anime);
+
+        $this->assertTrue($mapped['description_truncated']);
+        $this->assertFalse($mapped['description_fetch_failed']);
+    }
+
+    /**
+     * One envelope-capped fetch costs exactly one log line naming the cap
+     * (the operator sees WHY a long synopsis reads short — and repeated
+     * lookups are memo-served, so the line does not stream).
+     */
+    public function test_capped_fetch_logs_one_notice_line(): void
+    {
+        $responses = [];
+        for ($i = 0; $i < 25; $i++) {
+            $responses[] = self::descPart($i, 25);
+        }
+
+        $dir = sys_get_temp_dir() . '/anidb_pacing_' . bin2hex(random_bytes(8));
+        mkdir($dir, 0755, true);
+        $logFile = $dir . '/stderr.log';
+        $previous = ini_get('error_log');
+        ini_set('error_log', $logFile);
+
+        try {
+            [$anime] = $this->fetchDetailsWithDescriptions('TV Series', $responses);
+            $this->assertTrue($anime['description_truncated']);
+
+            $logged = file_get_contents($logFile);
+            $this->assertIsString($logged);
+            $this->assertSame(
+                1,
+                substr_count($logged, 'truncated to 8 of 25 parts'),
+                'exactly one notice line per capped fetch: ' . $logged,
+            );
+            $this->assertStringContainsString('description_pacing_budget_seconds', $logged, 'the line names the knob that lifts the cap');
+        } finally {
+            ini_set('error_log', is_string($previous) ? $previous : '');
+            @unlink($logFile);
+            @rmdir($dir);
+        }
     }
 }

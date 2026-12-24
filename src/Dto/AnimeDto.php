@@ -59,6 +59,9 @@ readonly class AnimeDto
      * @param bool $is_movie Parser-computed movie detection flag.
      * @param bool $description_fetch_failed True when the description could not be
      *        retrieved (transport failure) — distinct from "server answered: none".
+     * @param bool $description_truncated S-anidb-014: true when the synopsis
+     *        was cut short by the per-lookup pacing envelope — the fetched
+     *        text is the FIRST K parts, honestly marked, not the whole.
      */
     public function __construct(
         public int $aid,
@@ -90,6 +93,7 @@ readonly class AnimeDto
         public int $dateflags = 0,
         public bool $is_movie = false,
         public bool $description_fetch_failed = false,
+        public bool $description_truncated = false,
     ) {
     }
 
@@ -132,6 +136,7 @@ readonly class AnimeDto
             dateflags: self::toInt($data['dateflags'] ?? 0),
             is_movie: self::toBool($data['is_movie'] ?? false),
             description_fetch_failed: self::toBool($data['description_fetch_failed'] ?? false),
+            description_truncated: self::toBool($data['description_truncated'] ?? false),
         );
     }
 

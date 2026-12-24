@@ -47,6 +47,14 @@
             "tier": "advanced",
             "label": "Title Dump Cache Directory",
             "description": "Absolute path of the writable directory holding the title-dump index. It MUST live outside the read-only plugin tree. It MUST NOT be world-writable, because the index is served from it. A relative path, a non-string value, or an existing world-writable directory is refused at plugin construction. Leave unset to fall back to the PHLIX_ANIDB_CACHE_DIR environment variable, then sys_get_temp_dir()/phlix-plugin-anidb. Disabling or uninstalling deletes nothing: the lock, ledger, marker and index files here are inert once the plugin is gone and the directory is safe to delete; see README \"Uninstall and the files it leaves behind\"."
+        },
+        "description_pacing_budget_seconds": {
+            "type": "integer",
+            "default": 32,
+            "required": false,
+            "tier": "advanced",
+            "label": "Description Pacing Budget (seconds)",
+            "description": "Per-lookup pacing envelope for multi-part synopsis (ANIMEDESC) pagination. AniDB splits long synopses into up to 25 parts and every part is a paced UDP packet on the shared ≥4 s flood gate, so an uncapped chase could hold one lookup for ~100 s. The fetch stops at floor(budget ÷ 4) parts (default 32 → 8 parts, well under the 25-packet wire ceiling); a synopsis cut short is returned honestly marked — result key description_truncated plus one log line — never silently truncated. 0–3 means part 0 only. Negative values are clamped to 0; a wrongly-typed value falls back to the default. See README \"How It Works\" and the Configuration table."
         }
     },
     "signature": null

@@ -142,6 +142,67 @@ final class SettingsNormalizationTest extends TestCase
         $this->assertSame('', $settings['api_key']);
         $this->assertTrue($settings['use_title_dump'], 'plugin.json declares the title dump default true');
         $this->assertSame(TitleDumpUrlMigration::DEFAULT_URL, $settings['title_dump_url']);
+        $this->assertSame(32, $settings['description_pacing_budget_seconds'], 'S-anidb-014: the declared 32 s envelope arrives even on an empty map');
+    }
+
+    /**
+     * S-anidb-014 (review anidb-016): the pacing envelope is an int by
+     * declaration. Native ints pass through with negatives clamped to the
+     * part-0 floor (0), the digit-string spellings JSON admin UIs persist
+     * are accepted, and anything uncoercible falls to the default via one
+     * notice — the same PG-157 law as the other declared columns.
+     *
+     * @return array<string, array{mixed, int}>
+     */
+    public static function pacingBudgetCoercionProvider(): array
+    {
+        return [
+            'native 64'      => [64, 64],
+            'native 0'       => [0, 0],
+            'negative'       => [-5, 0],
+            'string digits'  => ['48', 48],
+            'string zero'    => ['0', 0],
+            'float'          => [1.5, 32],
+            'garbage string' => ['soon', 32],
+            'array'          => [['nope'], 32],
+            'bool'           => [true, 32],
+        ];
+    }
+
+    #[DataProvider('pacingBudgetCoercionProvider')]
+    public function test_description_pacing_budget_normalizes_to_a_declared_int(mixed $stored, int $expected): void
+    {
+        $settings = $this->withoutPhpDiagnostics(fn (): array => $this->settingsOf([
+            'description_pacing_budget_seconds' => $stored,
+        ]));
+
+        $this->assertSame($expected, $settings['description_pacing_budget_seconds']);
+    }
+
+    public function test_uncoercible_pacing_budget_falls_to_default_with_one_notice(): void
+    {
+        $dir = sys_get_temp_dir() . '/anidb_pacing_norm_' . bin2hex(random_bytes(8));
+        mkdir($dir, 0755, true);
+        $logFile = $dir . '/stderr.log';
+        $previous = ini_get('error_log');
+        ini_set('error_log', $logFile);
+
+        try {
+            $settings = $this->withoutPhpDiagnostics(fn (): array => $this->settingsOf([
+                'description_pacing_budget_seconds' => 'not-a-number',
+            ]));
+
+            $this->assertSame(32, $settings['description_pacing_budget_seconds']);
+
+            $logged = file_get_contents($logFile);
+            $this->assertIsString($logged);
+            $this->assertStringContainsString('description_pacing_budget_seconds', $logged);
+            $this->assertStringContainsString('must be an integer', $logged);
+        } finally {
+            ini_set('error_log', is_string($previous) ? $previous : '');
+            @unlink($logFile);
+            @rmdir($dir);
+        }
     }
 
     public function test_partial_map_emits_no_warnings_on_the_declared_reads(): void

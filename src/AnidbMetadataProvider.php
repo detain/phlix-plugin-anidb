@@ -123,6 +123,27 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
     private const MAX_DESCRIPTION_PARTS = 25;
 
     /**
+     * S-anidb-014 (review anidb-016): default per-lookup pacing envelope for
+     * ANIMEDESC pagination, in seconds. Every part is a paced packet on the
+     * shared ≥4 s flood gate, so the wire-ceiling 25-part synopsis (see
+     * {@see self::MAX_DESCRIPTION_PARTS}) could hold one lookup for ~100 s —
+     * doubled by the single all-or-nothing description retry. The envelope
+     * caps the fetch at budget ÷ {@see self::DESCRIPTION_PART_PACING_SEC}
+     * parts (default 8 — well under the 25-packet ceiling). Operator-facing
+     * as the plugin.json setting `description_pacing_budget_seconds`.
+     */
+    private const DEFAULT_DESCRIPTION_PACING_BUDGET_SEC = 32;
+
+    /**
+     * S-anidb-014: reserved pacing cost of ONE ANIMEDESC packet, in seconds.
+     * Mirrors UdpClient::FLOOD_PROTECTION_INTERVAL_SEC (private there) —
+     * deliberately the full minimum interval even when the shared ledger
+     * says the gate is already open: an envelope must bound the worst a
+     * lookup can hold the worker for, not what it usually spends.
+     */
+    private const DESCRIPTION_PART_PACING_SEC = 4;
+
+    /**
      * AniDB image CDN base URL for anime posters (picname is appended).
      *
      * The API host (api.anidb.net) does NOT serve images; posters live on the
@@ -155,7 +176,7 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
     /**
      * Plugin settings from plugin.json.
      *
-     * @var array{username: string, api_key: string, use_title_dump: bool, title_dump_url: string, cache_dir?: string}
+     * @var array{username: string, api_key: string, use_title_dump: bool, title_dump_url: string, cache_dir?: string, description_pacing_budget_seconds: int}
      */
     private array $settings;
 
@@ -529,12 +550,13 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
         // don't-validate boundary — every subscripted key is assigned its
         // declared type right after, so the normalized map genuinely carries
         // the shape the property promises.
-        /** @var array{username: string, api_key: string, use_title_dump: bool, title_dump_url: string, cache_dir?: string} $normalized */
+        /** @var array{username: string, api_key: string, use_title_dump: bool, title_dump_url: string, cache_dir?: string, description_pacing_budget_seconds: int} $normalized */
         $normalized = $settings;
         $normalized['username'] = self::normalizeCredential($settings, 'username', $this->logger);
         $normalized['api_key'] = self::normalizeCredential($settings, 'api_key', $this->logger);
         $normalized['use_title_dump'] = self::normalizeFlag($settings, 'use_title_dump', true, $this->logger);
         $normalized['title_dump_url'] = $effectiveDumpUrl;
+        $normalized['description_pacing_budget_seconds'] = self::normalizePacingBudget($settings, $this->logger);
         $this->settings = $normalized;
         $this->cacheDir = $this->resolveCacheDir($settings, $this->explicitCacheDir);
         // phlix-anidb-046: emit the migration notice ONE-SHOT per fossil value.
@@ -666,6 +688,42 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
         }
 
         return $coerced;
+    }
+
+    /**
+     * S-anidb-014 (review anidb-016): the pacing envelope is an int by
+     * declaration (plugin.json `description_pacing_budget_seconds`).
+     * Missing/null falls to the declared default; native ints pass through
+     * with negatives clamped to 0 (the part-0-only floor); the digit-string
+     * spellings JSON admin UIs persist are accepted; anything else is
+     * reported once via the PSR-3 seam and falls to the default — the same
+     * PG-157 law as the other declared columns.
+     *
+     * @param array<string, mixed> $settings Raw host-delivered map.
+     * @param LoggerInterface|null $logger   phlix-anidb-058 seam; null = error_log.
+     */
+    private static function normalizePacingBudget(array $settings, ?LoggerInterface $logger): int
+    {
+        $value = $settings['description_pacing_budget_seconds'] ?? null;
+
+        if ($value === null) {
+            return self::DEFAULT_DESCRIPTION_PACING_BUDGET_SEC;
+        }
+
+        if (is_int($value)) {
+            return max(0, $value);
+        }
+
+        if (is_string($value) && ctype_digit($value)) {
+            return (int) $value;
+        }
+
+        self::staticNotice(sprintf(
+            'AnidbMetadataProvider: the description_pacing_budget_seconds setting must be an integer; got %s — falling back to the declared default.',
+            gettype($value),
+        ), $logger);
+
+        return self::DEFAULT_DESCRIPTION_PACING_BUDGET_SEC;
     }
 
     /**
@@ -1244,14 +1302,19 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
      *     is_movie: bool,
      *     description_fetch_failed: bool,
      *     synonyms: list<string>,
-     *     episode_number?: int
+     *     episode_number?: int,
+     *     description_truncated?: bool
      * }|array{} Matched anime metadata, or empty array when not found.
      *
-     * `episode_number` is the ONE optional key: it is present only when the
-     * filename yielded an episode number — when absent it is ABSENT, never
-     * present-as-null. Consumers must treat it as `?? null`, not assume a
-     * fixed 23-key set. (`mapToMetadataReturn()` — the adapter path too —
-     * always returns exactly the 22 fixed keys without it.)
+     * `episode_number` and `description_truncated` are the ONLY optional
+     * keys: `episode_number` is present only when the filename yielded an
+     * episode number, and `description_truncated` (S-anidb-014) only when
+     * the pacing envelope cut a multi-part synopsis short — when absent they
+     * are ABSENT, never present-as-null. Consumers must treat them as
+     * `?? null` / `?? false`, not assume a fixed 24-key set.
+     * (`mapToMetadataReturn()` — the adapter path too — always returns the
+     * 22 fixed keys plus `description_truncated` when true, never
+     * `episode_number`, which is per-file and added after the memo read.)
      */
     public function lookup(string $filePath): array
     {
@@ -1757,9 +1820,11 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
         // exactly once; a definite server answer (a well-formed 233 —
         // S-anidb-040 narrowed this leg: an error code is ambiguity, not an
         // answer) is never retried (M-ANIDB-26). phlix-anidb-037: multi-part
-        // synopses are
-        // paginated to completion here (see describeAnime()), so the fetched
-        // text is the WHOLE synopsis, not the first 1400-byte part.
+        // synopses are paginated here (see describeAnime()); S-anidb-014
+        // bounds the chase by the per-lookup pacing envelope, so the fetched
+        // text is the WHOLE synopsis whenever the envelope covers it and an
+        // honestly-marked truncation when it does not — never the first
+        // 1400-byte part presented as the whole.
         $describe = $this->describeAnime($aid);
         if ($describe['failed']) {
             $describe = $this->describeAnime($aid);
@@ -1768,6 +1833,14 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
             $anime['description'] = $describe['text'];
         }
         $anime['description_fetch_failed'] = $describe['failed'];
+        // S-anidb-014: the truncation marker rides the same honest-flag
+        // discipline as description_fetch_failed — present only when the
+        // envelope actually cut the synopsis short (the mapper adds the
+        // key to the host result only when true, mirroring the
+        // episode_number optional-key law).
+        if ($describe['truncated']) {
+            $anime['description_truncated'] = true;
+        }
 
         return $anime;
     }
@@ -1791,9 +1864,22 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
      * truncated synopsis must never masquerade as a complete one (the
      * M-ANIDB-26 discipline, extended to pagination).
      *
+     * S-anidb-014 (review anidb-016): the chase is BOUNDED. Each part is a
+     * paced packet, so obeying the wire-ceiling 25-part promise could hold
+     * one lookup ~100 s — doubled by the single all-or-nothing retry.
+     * Pagination stops at the per-lookup pacing envelope
+     * ({@see self::descriptionPartBudget()}, operator-tunable via the
+     * `description_pacing_budget_seconds` setting): when the promised count
+     * exceeds it, only the first K parts are fetched and the result is
+     * HONESTLY MARKED (`truncated` => true, one notice line) — the
+     * opposite of the silently-truncated first part this finding named.
+     * A truncated answer is a complete answer, so it never earns the
+     * failure retry: the envelope is spent once per lookup, not doubled.
+     * With a budget below one part's pacing (0–3 s) K is 1 — part 0 only.
+     *
      * @param int $aid AniDB anime ID.
      *
-     * @return array{text: string|null, failed: bool}
+     * @return array{text: string|null, failed: bool, truncated: bool}
      */
     private function describeAnime(int $aid): array
     {
@@ -1801,7 +1887,7 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
 
         if ($response === null) {
             // No usable reply at all — absence of a description is unknown.
-            return ['text' => null, 'failed' => true];
+            return ['text' => null, 'failed' => true, 'truncated' => false];
         }
 
         if (!str_starts_with(ltrim($response), '233')) {
@@ -1813,7 +1899,7 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
             // question. Ambiguity never negative-caches: classify as failed
             // so description_fetch_failed fires and the single retry gets a
             // clean ask.
-            return ['text' => null, 'failed' => true];
+            return ['text' => null, 'failed' => true, 'truncated' => false];
         }
 
         // Response format: "233 ANIMEDESC\n<part>|<parts>|<description>".
@@ -1821,7 +1907,7 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
         // one part's text is PROSE, and must survive into the splice.
         $lines = explode("\n", $response, 2);
         if (count($lines) < 2) {
-            return ['text' => null, 'failed' => true]; // 233 without payload
+            return ['text' => null, 'failed' => true, 'truncated' => false]; // 233 without payload
         }
 
         $columns = explode('|', $lines[1], 3);
@@ -1831,35 +1917,39 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
             // previous attempt can satisfy the transport's same-verb drain,
             // and taken as the entry it would seed the text with the wrong
             // slice. An index-mismatched frame fails the whole fetch.
-            return ['text' => null, 'failed' => true];
+            return ['text' => null, 'failed' => true, 'truncated' => false];
         }
 
         $partCount = self::descriptionPartCount($columns[1]);
         if ($partCount === null) {
             // Non-digit or absurd parts column: refused, never obeyed — an
             // unbounded count is a flood vector on a paced transport.
-            return ['text' => null, 'failed' => true];
+            return ['text' => null, 'failed' => true, 'truncated' => false];
         }
+
+        // S-anidb-014: the pacing envelope decides how far the chase runs.
+        $maxParts = $this->descriptionPartBudget();
+        $truncated = $partCount > $maxParts;
 
         $text = $columns[2];
 
-        for ($part = 1; $part < $partCount; $part++) {
+        for ($part = 1; $part < ($truncated ? $maxParts : $partCount); $part++) {
             $continuation = $this->sendCommand('ANIMEDESC aid=' . $aid . '&part=' . $part);
 
             if ($continuation === null || !str_starts_with(ltrim($continuation), '233')) {
-                return ['text' => null, 'failed' => true];
+                return ['text' => null, 'failed' => true, 'truncated' => false];
             }
 
             $contLines = explode("\n", $continuation, 2);
             if (count($contLines) < 2) {
-                return ['text' => null, 'failed' => true];
+                return ['text' => null, 'failed' => true, 'truncated' => false];
             }
 
             $contColumns = explode('|', $contLines[1], 3);
             if (count($contColumns) < 3 || $contColumns[0] !== (string) $part) {
                 // Malformed, or answering a different part than requested —
                 // an interleaved/stale frame can never mis-splice the text.
-                return ['text' => null, 'failed' => true];
+                return ['text' => null, 'failed' => true, 'truncated' => false];
             }
 
             $text .= $contColumns[2];
@@ -1869,8 +1959,32 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
         // stripped at this boundary too, same law as the ANIME field parser.
         $text = AnimeResponseParser::sanitizeTextField($text);
 
+        if ($truncated) {
+            // One log line per envelope-capped fetch (S-anidb-014): the
+            // operator sees WHY a long synopsis reads short.
+            $this->logNotice(sprintf(
+                'AnidbMetadataProvider::describeAnime: synopsis for AID %d truncated to %d of %d parts by the %ds per-lookup pacing envelope (description_pacing_budget_seconds).',
+                $aid,
+                $maxParts,
+                $partCount,
+                $this->settings['description_pacing_budget_seconds'],
+            ));
+        }
+
         // Empty text after a well-formed answer = honest "no description".
-        return ['text' => $text !== '' ? $text : null, 'failed' => false];
+        return ['text' => $text !== '' ? $text : null, 'failed' => false, 'truncated' => $truncated];
+    }
+
+    /**
+     * S-anidb-014 (review anidb-016): how many ANIMEDESC parts one lookup
+     * may reserve pacing time for — envelope ÷ per-part cost, floored at 1
+     * (part 0 is the entry point and always fetched; a 0-synopsis answer
+     * costs exactly one packet either way). The floor makes budget 0 a
+     * legitimate "part 0 only" answer, not a broken fetch.
+     */
+    private function descriptionPartBudget(): int
+    {
+        return max(1, intdiv($this->settings['description_pacing_budget_seconds'], self::DESCRIPTION_PART_PACING_SEC));
     }
 
     /**
@@ -1987,7 +2101,7 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
             $ratings[] = $entry;
         }
 
-        return [
+        $mapped = [
             'title'         => $dto->romaji,
             'original_name' => $dto->english !== '' ? $dto->english : ($dto->kanji !== '' ? $dto->kanji : null),
             'overview'      => $dto->description,
@@ -2024,6 +2138,16 @@ final class AnidbMetadataProvider implements LifecycleInterface, MetadataSourceI
             // M-ANIDB-26: "description could not be fetched" ≠ "no description".
             'description_fetch_failed' => $dto->description_fetch_failed,
         ];
+
+        // S-anidb-014 (review anidb-016): the pacing envelope cut this
+        // synopsis short — the key is PRESENT-ONLY-WHEN-TRUE, mirroring the
+        // episode_number optional-key law, so every unmapped-cheap result
+        // keeps the documented 22-key shape byte-identically.
+        if ($dto->description_truncated) {
+            $mapped['description_truncated'] = true;
+        }
+
+        return $mapped;
     }
 
     /**

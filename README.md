@@ -222,6 +222,7 @@ Configure these in the Phlix admin **Plugins → Configure** dialog.
 | `use_title_dump` | boolean | No | `true` | Download the daily title dump for fast offline title→AID resolution (reduces rate-limited API calls). Only the title lookup is offline: an anime's details still come over the authenticated UDP API session, so the `username` + `api_key` settings above remain required for metadata. |
 | `title_dump_url` | string | No | `https://anidb.net/api/anime-titles.dat.gz` | URL to `anime-titles.dat.gz`. Change only for a mirror. Must be **HTTPS**. AniDB's Cloudflare front answers plain HTTP with 403, so any other plain-HTTP URL is refused (no download, a `REFUSING` log line) unless the server environment sets `PHLIX_ANIDB_ALLOW_HTTP_DUMP_MIRROR=1`. See "Protocol & credential posture". A stored `http://…anidb.net/…` value from before 0.4.1 is migrated to https automatically. |
 | `cache_dir` | string | No | — | Absolute path of a writable directory for the title-dump index. It **must** live outside the read-only plugin tree (systemd sandbox). It **must not** be world-writable, because the index is served from it. A relative path, a non-string value, or an existing world-writable directory is refused at construction with a loud error. Unset falls back to the `PHLIX_ANIDB_CACHE_DIR` environment variable (same rule), then the system temp dir. |
+| `description_pacing_budget_seconds` | integer | No | `32` | Per-lookup pacing envelope for multi-part synopsis pagination (see "How It Works"). Every ANIMEDESC part is a paced packet on the shared ≥4 s flood gate, so the fetch stops at floor(budget ÷ 4) parts — default 32 buys 8 parts, well under AniDB's 25-part wire ceiling (~100 s uncapped). A synopsis cut short is returned honestly marked: result key `description_truncated` plus one log line, never silently truncated. `0`–`3` means part 0 only; negative values are clamped to 0; a wrongly-typed value falls back to the default. |
 
 The title-dump index is written to a writable cache directory outside the plugin tree, resolved in this order: constructor argument → `cache_dir` setting → the `PHLIX_ANIDB_CACHE_DIR` environment variable → `sys_get_temp_dir()/phlix-plugin-anidb`.
 
@@ -262,9 +263,13 @@ Internal flow (when `lookup()` or `getDetails()` is called):
 
 1. **Fetch details** — send `ANIME aid=...` for full anime data
 2. **Fetch description** — send `ANIMEDESC aid=...&part=0`; when the reply's
-   parts column promises more, every remaining part is fetched in order (one
+   parts column promises more, remaining parts are fetched in order (one
    paced UDP packet each) and concatenated — the full synopsis, never a
-   silently truncated first part
+   silently truncated first part. The chase is bounded by the
+   `description_pacing_budget_seconds` envelope (default 32 s → 8 parts):
+   a synopsis longer than the envelope holds is cut short honestly — the
+   result carries `description_truncated => true` and one log line names
+   the part count actually fetched
 3. **Map response** — translate AniDB field layout to the host metadata pipeline's expected return shape
 
 Registration (`onEnable()`) does wiring only — the socket, title-dump download and
@@ -486,6 +491,7 @@ See the [AniDB UDP API docs](https://wiki.anidb.net/UDP_API_Definition) for full
     'synonyms'      => ['Crest of the Stars'],   // True synonyms from the ANIME response (field 11); short_names (field 10) also feed 'titles'
     'description_fetch_failed' => false,         // true when the synopsis (ANIMEDESC) fetch failed — distinguishes "no synopsis exists" from "synopsis fetch failed"
     'episode_number' => 1,                       // Parsed from the filename; key is ABSENT (not null) when the filename yields none
+    'description_truncated' => true,             // Present (true) ONLY when the pacing envelope cut a multi-part synopsis short (S-anidb-014); ABSENT, not null, otherwise
 ]
 ```
 

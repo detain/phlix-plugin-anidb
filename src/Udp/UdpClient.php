@@ -26,6 +26,11 @@ use Psr\Log\LoggerInterface;
  *   suspends all sending for a bounded backoff window, instead of the old
  *   posture where every later lookup re-ran the full ENCRYPT+AUTH ladder at
  *   the flood minimum forever
+ * - Ladder-timeout cooldown (phlix-anidb-011): the blackhole half of the same
+ *   law — when the upstream DROPS the ladder's datagrams instead of answering,
+ *   a streak of >=2 consecutive ENCRYPT/AUTH timeouts arms a short cooldown
+ *   window, so a dead edge costs one probe ladder per window instead of one
+ *   full ENCRYPT+AUTH rebuild (with 10 s reply budgets) on every lookup
  * - Keep-alive pings to maintain the session
  *
  * This class is the "high-level" UDP client that sits above the raw
@@ -129,6 +134,30 @@ final class UdpClient
     private const AUTH_COOLDOWN_MAX_SEC = 900.0;
 
     /**
+     * Window of the ladder-timeout cooldown, in seconds (phlix-anidb-011).
+     *
+     * The blackhole twin of {@see self::AUTH_COOLDOWN_BASE_SEC}: when the
+     * upstream DROPS the ladder's datagrams instead of answering, no refusal
+     * code ever arrives, so the refusal-class escalation never arms. A streak
+     * of {@see self::LADDER_TIMEOUT_STREAK} consecutive ENCRYPT/AUTH timeouts
+     * silences the ladder for this fixed short window instead — deliberately
+     * NOT the exponential refusal backoff: a transient route blip must heal
+     * within one window, and the window already caps the probe rate at one
+     * full ladder per {@see self::LADDER_TIMEOUT_COOLDOWN_SEC}.
+     */
+    private const LADDER_TIMEOUT_COOLDOWN_SEC = 30.0;
+
+    /**
+     * Consecutive ladder timeouts that arm the cooldown (phlix-anidb-011).
+     *
+     * One dropped datagram stays the transient-by-taxonomy single retry it
+     * always was (phlix-anidb-009's law: a timeout arms nothing); it takes a
+     * streak of this many — two failed ladder attempts in a row — before the
+     * silence.
+     */
+    private const LADDER_TIMEOUT_STREAK = 2;
+
+    /**
      * TTL for the lazily-resolved reply-origin allowlist, in seconds (1 hour).
      *
      * PG-158 (review anidb__srphp #9[i]): AniDB rotates the A records behind
@@ -220,6 +249,17 @@ final class UdpClient
      * window and do not move this counter.
      */
     private int $authFailureStreak = 0;
+
+    /**
+     * Consecutive ENCRYPT/AUTH ladder timeouts (phlix-anidb-011).
+     *
+     * The blackhole posture counter: a null reply from either ladder stage
+     * increments it, any authenticated exchange resets it, and a streak
+     * reaching {@see self::LADDER_TIMEOUT_STREAK} arms the short timeout
+     * cooldown. A refusal-class reply resets it too — the server IS answering,
+     * so the refusal backoff (phlix-anidb-009) owns the window from there.
+     */
+    private int $ladderTimeoutStreak = 0;
 
     /**
      * Plugin settings for authentication.
@@ -648,6 +688,13 @@ final class UdpClient
         $response = $this->udpSend($cmd);
 
         if ($response === null) {
+            // phlix-anidb-011: the blackhole half of the anidb-009 law — a
+            // dropped AUTH datagram arms nothing on its own (transient by
+            // taxonomy), but a streak of consecutive ladder timeouts silences
+            // the rebuild instead of re-running ENCRYPT+AUTH at the flood
+            // floor with 10 s budgets on every lookup. The throw stands.
+            $this->noteLadderTimeout();
+
             throw new \RuntimeException('AniDB AUTH: no response (timeout or network failure)');
         }
 
@@ -672,6 +719,9 @@ final class UdpClient
         // next refusal starts the ladder again from the base window.
         $this->authFailureStreak = 0;
         $this->authRetryNotBefore = 0.0;
+        // phlix-anidb-011: any authenticated exchange clears the timeout
+        // ledger too — the blackhole healed, so the streak restarts at zero.
+        $this->ladderTimeoutStreak = 0;
     }
 
     /**
@@ -698,6 +748,11 @@ final class UdpClient
         $response = $this->udpSend(sprintf('ENCRYPT user=%s&type=1', urlencode($this->settings['username'])));
 
         if ($response === null) {
+            // phlix-anidb-011: same law as the AUTH-timeout arm — the drop
+            // already cost this exchange its ENCRYPT budget, and a streak of
+            // them must silence the ladder rather than rebuild it per lookup.
+            $this->noteLadderTimeout();
+
             throw new \RuntimeException('AniDB ENCRYPT: no response (timeout or network failure)');
         }
 
@@ -972,12 +1027,46 @@ final class UdpClient
      * method ever sees it, and a 506 SESSION EXPIRED is session churn, not a
      * ban — both must stay retryable on the very next call. An unknown code
      * keeps its existing parse-failure posture without suspending future
-     * work (two-sided pinned).
+     * work (two-sided pinned). phlix-anidb-011 keeps that law honest for a
+     * SINGLE ladder timeout: the streak arm lives at the null-reply sites
+     * ({@see self::noteLadderTimeout()}), not here.
      */
     private function notePermanentAuthRefusal(string $response): void
     {
         if (preg_match('/^(500|503|504|555)\b/', $response) === 1) {
+            // phlix-anidb-011: an answering server is not a blackhole — the
+            // refusal backoff owns the window from here, so the timeout
+            // ledger clears alongside the arm.
+            $this->ladderTimeoutStreak = 0;
             $this->armAuthCooldown(true);
+        }
+    }
+
+    /**
+     * Count an ENCRYPT/AUTH ladder timeout and arm the short cooldown on a
+     * streak (phlix-anidb-011).
+     *
+     * The blackhole posture AniDB shows by DROPPING datagrams rather than
+     * answering 5xx never reaches {@see self::notePermanentAuthRefusal()}, so
+     * before this every lookup re-ran the full ENCRYPT+AUTH ladder at the 4 s
+     * flood floor with 10 s reply budgets each — the same retry-storm shape
+     * phlix-anidb-009 was built to stop, arriving through the timeout door.
+     * The first timeout stays transient (unchanged: the next call rebuilds the
+     * ladder exactly as before); the second consecutive one arms
+     * {@see self::LADDER_TIMEOUT_COOLDOWN_SEC}. Every later consecutive timeout
+     * re-arms it, so a persistent blackhole costs the wire one probe ladder per
+     * window. Any successful login clears the ledger, and so does a
+     * refusal-class reply — the server is answering, which hands the silence
+     * back to the refusal backoff.
+     *
+     * @return void
+     */
+    private function noteLadderTimeout(): void
+    {
+        $this->ladderTimeoutStreak++;
+
+        if ($this->ladderTimeoutStreak >= self::LADDER_TIMEOUT_STREAK) {
+            $this->armAuthCooldown(false, true);
         }
     }
 
@@ -992,11 +1081,14 @@ final class UdpClient
      * most once per quarter-hour instead of rebuilding the ladder at the
      * flood minimum on every lookup. A mid-session ban reply is its own
      * class: the ladder worked once, so the base window applies and the
-     * escalation streak stays untouched. The named log line fires once per
+     * escalation streak stays untouched. The ladder-timeout class
+     * (phlix-anidb-011) is a third: a fixed short window, no escalation — a
+     * blackholed edge must heal fast, and the window itself is the probe-rate
+     * cap. The named log line fires once per
      * arm — the window itself is the throttle that keeps it off the 555-makers'
      * log-storm path.
      */
-    private function armAuthCooldown(bool $viaAuthLadder): void
+    private function armAuthCooldown(bool $viaAuthLadder, bool $viaLadderTimeout = false): void
     {
         $now = ($this->clock)();
 
@@ -1007,6 +1099,11 @@ final class UdpClient
                 self::AUTH_COOLDOWN_MAX_SEC
             );
             $reason = 'permanent AUTH refusal (backoff step ' . $this->authFailureStreak . ')';
+        } elseif ($viaLadderTimeout) {
+            // phlix-anidb-011: fixed short window, and the timeout streak —
+            // not the refusal backoff step — is what the log names.
+            $window = self::LADDER_TIMEOUT_COOLDOWN_SEC;
+            $reason = 'consecutive AUTH/ENCRYPT ladder timeouts (' . $this->ladderTimeoutStreak . ' in a row)';
         } else {
             $window = self::AUTH_COOLDOWN_BASE_SEC;
             $reason = 'mid-session ban-class reply';

@@ -641,6 +641,176 @@ final class AnidbUdpRetryAndOriginTest extends TestCase
     }
 
     /**
+     * phlix-anidb-011: the blackhole half of the cooldown law. A firewall DROP
+     * answers the ladder with nothing, so no refusal class ever arrives and the
+     * anidb-009 arms stay silent — every later lookup re-ran the full
+     * ENCRYPT+AUTH rebuild at the 4 s floor with 10 s reply budgets. The first
+     * timeout stays transient (pinned by
+     * {@see self::test_auth_timeout_does_not_arm_the_cooldown()} just above);
+     * the second consecutive one arms the short window.
+     */
+    public function test_consecutive_ladder_timeouts_arm_the_short_cooldown(): void
+    {
+        $clock = new AuthCooldownFakeClock(1000.0);
+        $udp = new FakeUdpClientWithOrigin(
+            [
+                null, // timeout 1: transient — arms nothing (anidb-009 taxonomy)
+                null, // timeout 2: the streak arms the 30 s window
+                '200 SESSIONKEYH LOGIN ACCEPTED',
+                "230 ANIME\n1|1999|TV Series||||||||||",
+            ],
+            array_fill(0, 4, 'api.anidb.net'),
+            array_fill(0, 4, 9000)
+        );
+        $client = $this->makeCooldownClient($udp, $clock);
+
+        $thrown = null;
+        try {
+            $client->sendCommand('ANIME aid=1');
+        } catch (\RuntimeException $e) {
+            $thrown = $e;
+        }
+        $this->assertNotNull($thrown, 'the first timeout must still surface the per-lookup throw');
+        $this->assertStringContainsString('no response', $thrown->getMessage());
+        $this->assertCount(1, $udp->sent);
+
+        // Same instant: streak 2 arms the window; the throw posture is unchanged.
+        $thrown = null;
+        try {
+            $client->sendCommand('ANIME aid=1');
+        } catch (\RuntimeException $e) {
+            $thrown = $e;
+        }
+        $this->assertNotNull($thrown, 'the arming timeout must still throw to the caller');
+        $this->assertStringContainsString('no response', $thrown->getMessage());
+        $this->assertCount(2, $udp->sent, 'the second ladder attempt still reaches the wire — the arm rides its failure');
+
+        // Inside the window: zero datagrams — the blackhole no longer costs a
+        // full ladder rebuild (two 10 s budgets) per lookup.
+        $clock->now = 1029.0;
+        $this->assertNull($client->sendCommand('ANIME aid=1'));
+        $this->assertCount(2, $udp->sent, 'the timeout window must silence the rebuild');
+
+        // At the 1000 + 30 horizon the ladder runs again and heals.
+        $clock->now = 1030.0;
+        $result = $client->sendCommand('ANIME aid=1');
+        $this->assertNotNull($result, 'the window is exclusive-at-end like the refusal cooldown');
+        $this->assertStringStartsWith('230', trim($result));
+        $this->assertCount(4, $udp->sent);
+    }
+
+    /**
+     * phlix-anidb-011: the drop can silence the FIRST packet of the ladder —
+     * an ENCRYPT-stage timeout counts toward the same streak. Two consecutive
+     * blackholed ladders (both dying at ENCRYPT, before any credential ever
+     * leaves the process) arm the short window.
+     */
+    public function test_encrypt_stage_timeouts_arm_the_short_cooldown(): void
+    {
+        $clock = new AuthCooldownFakeClock(1000.0);
+        $udp = new FakeEncryptableUdpClient([
+            null, // ENCRYPT dropped: timeout 1
+            null, // ENCRYPT dropped: timeout 2 → arms the 30 s window
+            '209 SALTB16 ENCRYPTION ENABLED',
+            '200 SESSIONKEYI LOGIN ACCEPTED',
+            "230 ANIME\n1|1999|TV Series||||||||||",
+        ]);
+        $client = $this->makeCooldownClient($udp, $clock);
+
+        for ($attempt = 1; $attempt <= 2; $attempt++) {
+            $thrown = null;
+            try {
+                $client->sendCommand('ANIME aid=1');
+            } catch (\RuntimeException $e) {
+                $thrown = $e;
+            }
+            $this->assertNotNull($thrown, 'every ladder timeout still surfaces the per-lookup throw');
+            $this->assertStringContainsString('AniDB ENCRYPT: no response', $thrown->getMessage());
+            $this->assertCount($attempt, $udp->sent, 'each attempt dies at its ENCRYPT datagram');
+        }
+
+        $clock->now = 1029.0;
+        $this->assertNull($client->sendCommand('ANIME aid=1'));
+        $this->assertCount(2, $udp->sent, 'consecutive ENCRYPT-stage timeouts must arm the cooldown');
+
+        $clock->now = 1030.0;
+        $result = $client->sendCommand('ANIME aid=1');
+        $this->assertNotNull($result, 'at the horizon the full ladder runs again');
+        $this->assertStringStartsWith('230', trim($result));
+        $this->assertCount(5, $udp->sent, 'ENCRYPT, AUTH and command all leave again');
+    }
+
+    /**
+     * phlix-anidb-011, two-sided: the streak is CONSECUTIVE. A timeout that
+     * does not follow another timeout is transient exactly as before — the
+     * interleaved successful login clears the ledger, so the next timeout is
+     * streak 1 again and arms nothing; only its successor arms.
+     */
+    public function test_interleaved_login_clears_the_ladder_timeout_streak(): void
+    {
+        $clock = new AuthCooldownFakeClock(1000.0);
+        $udp = new FakeUdpClientWithOrigin(
+            [
+                null, // timeout 1: streak 1, arms nothing
+                '200 SESSIONKEYJ LOGIN ACCEPTED', // authenticated exchange: clears the ledger
+                null, // fresh timeout: streak 1 again...
+                null, // ...streak 2: arms the 30 s window
+                '200 SESSIONKEYK LOGIN ACCEPTED', // after the horizon: healed
+            ],
+            array_fill(0, 5, 'api.anidb.net'),
+            array_fill(0, 5, 9000)
+        );
+        $client = $this->makeCooldownClient($udp, $clock);
+
+        $thrown = null;
+        try {
+            $client->authenticate();
+        } catch (\RuntimeException $e) {
+            $thrown = $e;
+        }
+        $this->assertNotNull($thrown);
+        $this->assertCount(1, $udp->sent);
+
+        $client->authenticate();
+        $this->assertTrue($client->isAuthenticated(), 'the interleaved login lands');
+        $this->assertCount(2, $udp->sent);
+
+        $thrown = null;
+        try {
+            $client->authenticate();
+        } catch (\RuntimeException $e) {
+            $thrown = $e;
+        }
+        $this->assertNotNull($thrown);
+        $this->assertCount(3, $udp->sent, 'a post-login timeout is streak 1 — it must not arm');
+
+        $thrown = null;
+        try {
+            $client->authenticate();
+        } catch (\RuntimeException $e) {
+            $thrown = $e;
+        }
+        $this->assertNotNull($thrown);
+        $this->assertCount(4, $udp->sent, 'the arming attempt still reaches the wire');
+
+        $clock->now = 1029.0;
+        $thrown = null;
+        try {
+            $client->authenticate();
+        } catch (\RuntimeException $e) {
+            $thrown = $e;
+        }
+        $this->assertNotNull($thrown, 'authenticate() inside the timeout window names the suppression');
+        $this->assertStringContainsString('suppressed', $thrown->getMessage());
+        $this->assertCount(4, $udp->sent, 'the streak-2 window must silence the rebuild');
+
+        $clock->now = 1030.0;
+        $client->authenticate();
+        $this->assertTrue($client->isAuthenticated(), 'at the horizon the ladder heals');
+        $this->assertCount(5, $udp->sent);
+    }
+
+    /**
      * The cooldown also guards the ladder door itself: a direct authenticate()
      * call inside a window throws the named suppression before any datagram
      * leaves (the "do not retry within cooldown" half, enforced at both
@@ -1305,5 +1475,60 @@ final class AuthCooldownFakeClock
     public function __invoke(): float
     {
         return $this->now;
+    }
+}
+
+/**
+ * Scripted transport double that ALSO speaks the encryption handshake, so
+ * ladder tests can script ENCRYPT-stage outcomes (the first datagram out is
+ * the ENCRYPT request). Replies come from the trusted AniDB origin.
+ *
+ * @internal Test fixture only.
+ */
+final class FakeEncryptableUdpClient implements UdpClientInterface, EncryptableTransportInterface
+{
+    /** @var list<string> */
+    public array $sent = [];
+
+    public ?string $key = null;
+
+    /** @param list<string|null> $responses */
+    public function __construct(public array $responses)
+    {
+    }
+
+    public function open(): void
+    {
+    }
+
+    public function send(string $data): ?string
+    {
+        $this->sent[] = $data;
+
+        return array_shift($this->responses);
+    }
+
+    public function close(): void
+    {
+    }
+
+    public function lastReplyHost(): ?string
+    {
+        return 'api.anidb.net';
+    }
+
+    public function lastReplyPort(): ?int
+    {
+        return 9000;
+    }
+
+    public function setCipherKey(?string $rawKey): void
+    {
+        $this->key = $rawKey;
+    }
+
+    public function hasCipherKey(): bool
+    {
+        return $this->key !== null;
     }
 }

@@ -456,6 +456,120 @@ DAT;
     }
 
     // -------------------------------------------------------------------------
+    // S-anidb-007 (finding anidb-009): hard abort of the refused transfer
+    // -------------------------------------------------------------------------
+
+    #[RunInSeparateProcess]
+    #[PreserveGlobalState(false)]
+    public function test_progressive_cap_hard_aborts_the_stream_so_post_cap_bytes_stop_accumulating(): void
+    {
+        // The law S-anidb-007 makes true: the cap refusal CLOSES the body
+        // stream before settle(null), so the library's next append hits the
+        // detached-stream guard and its error path destroys the connection.
+        // The fake models that append (progressLast writes to the response
+        // stream after the arm returns), which is what these assertions
+        // observe: bytes delivered after the cap do NOT keep accumulating.
+        $log = $this->loadDoubles();
+        \Workerman\Worker::$globalEvent = new \stdClass();
+
+        $drive = $this->driveDefaultHttpClient('https://mirror.example.invalid/anime-titles.dat.gz');
+        ($drive['call'])();
+        $deadlineId = array_key_first(\Workerman\Timer::$registrations);
+
+        \Workerman\Http\Client::driveResponseLast('200');
+        // Pin the buffer the library is appending to — succeedLast below
+        // hands the fake a NEW response object, and the law is about the
+        // transfer that was already streaming.
+        $stream = \Workerman\Http\Client::$lastResponse->getBody();
+
+        $half = intdiv(TitleDumpIndexer::MAX_DOWNLOAD_BYTES, 2);
+
+        \Workerman\Http\Client::progressLast(str_repeat('a', $half));
+        $this->assertSame(0, $drive['state']['calls'], 'half the ceiling is a legal download in progress');
+        $this->assertSame($half, strlen($stream->getBuffer()), 'the library buffer holds the legal chunk');
+
+        // Crossing the cap: the arm refuses and closes the stream, so the
+        // very chunk that crossed never lands in the buffer either.
+        \Workerman\Http\Client::progressLast(str_repeat('b', $half + 1));
+
+        $this->assertSame(1, $drive['state']['calls'], 'crossing the cap settles the attempt as failed mid-stream');
+        $this->assertNull($drive['state']['body']);
+        $this->assertContains($deadlineId, \Workerman\Timer::$deleted, 'the cap refusal retires the armed deadline');
+        $this->assertSame(1, \Workerman\Http\Client::$abortedWrites, 'the post-cap append was rejected by the closed stream (hard abort, not just a settle)');
+        $this->assertSame($half, strlen($stream->getBuffer()), 'the crossing bytes were NOT appended to the library buffer');
+
+        // The rest of the transfer keeps arriving: further chunks are
+        // rejected the same way and the buffer is frozen at the refusal point.
+        \Workerman\Http\Client::progressLast(str_repeat('c', 4096));
+        \Workerman\Http\Client::succeedLast(str_repeat('d', 1024));
+
+        $this->assertSame(1, $drive['state']['calls'], 'the settle gate stays exactly-once after a cap refusal');
+        $this->assertSame(0, \Workerman\Http\Response::$bodyReads, 'post-cap refusal never materialises the body');
+        $this->assertSame(2, \Workerman\Http\Client::$abortedWrites, 'every post-cap append is rejected — nothing accumulates after the refusal');
+        $this->assertSame($half, strlen($stream->getBuffer()), 'the buffer stopped growing at the cap');
+
+        $contents = (string) file_get_contents($log);
+        $this->assertStringContainsString('passed the 16 MiB (16777216-byte) compressed cap while accumulating', $contents);
+        $this->assertStringNotContainsString('not valid gzip', $contents);
+    }
+
+    #[RunInSeparateProcess]
+    #[PreserveGlobalState(false)]
+    public function test_deadline_hard_aborts_a_streamed_response_before_settle(): void
+    {
+        // The deadline arm closes the response body (when headers already
+        // arrived) before settle(null): a stalled-then-resuming transfer
+        // cannot refill the buffer after the attempt is dead.
+        $log = $this->loadDoubles();
+        \Workerman\Worker::$globalEvent = new \stdClass();
+
+        $drive = $this->driveDefaultHttpClient('https://mirror.example.invalid/anime-titles.dat.gz');
+        ($drive['call'])();
+        $deadlineId = array_key_first(\Workerman\Timer::$registrations);
+
+        \Workerman\Http\Client::driveResponseLast('200');
+        \Workerman\Http\Client::progressLast(str_repeat('a', 1024));
+
+        \Workerman\Timer::fire($deadlineId);
+
+        $this->assertSame(1, $drive['state']['calls'], 'the deadline settles the continuation exactly once');
+        $this->assertNull($drive['state']['body']);
+
+        // The transfer resumes after the deadline: the append is rejected.
+        \Workerman\Http\Client::progressLast(str_repeat('b', 2048));
+
+        $this->assertSame(1, $drive['state']['calls'], 'a post-deadline chunk cannot re-settle the attempt');
+        $this->assertSame(1, \Workerman\Http\Client::$abortedWrites, 'the deadline closed the stream — the resumed append was rejected');
+        $this->assertSame(1024, strlen(\Workerman\Http\Client::$lastResponse->getBody()->getBuffer()), 'no bytes accumulated after the deadline settle');
+        $this->assertSame(0, \Workerman\Http\Response::$bodyReads);
+
+        $contents = (string) file_get_contents($log);
+        $this->assertStringContainsString('hit its 60 s wall-clock deadline', $contents);
+    }
+
+    #[RunInSeparateProcess]
+    #[PreserveGlobalState(false)]
+    public function test_deadline_without_arrived_headers_aborts_nothing_and_still_settles(): void
+    {
+        // The best-effort half of the law: the deadline fired before any
+        // response object existed, so there is no stream to close — the
+        // settle must still fire exactly once and never touch a buffer.
+        $this->loadDoubles();
+        \Workerman\Worker::$globalEvent = new \stdClass();
+
+        $drive = $this->driveDefaultHttpClient('https://mirror.example.invalid/anime-titles.dat.gz');
+        ($drive['call'])();
+        $deadlineId = array_key_first(\Workerman\Timer::$registrations);
+
+        \Workerman\Timer::fire($deadlineId);
+
+        $this->assertSame(1, $drive['state']['calls'], 'the headerless deadline settles the attempt as failed');
+        $this->assertNull($drive['state']['body']);
+        $this->assertSame(0, \Workerman\Http\Client::$abortedWrites, 'nothing to abort — no response had arrived');
+        $this->assertContains($deadlineId, \Workerman\Timer::$deleted);
+    }
+
+    // -------------------------------------------------------------------------
     // State machine: schedule → deferred body → async request → settle
     // -------------------------------------------------------------------------
 

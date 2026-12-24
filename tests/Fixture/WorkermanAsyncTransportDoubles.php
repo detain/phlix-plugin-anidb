@@ -118,6 +118,21 @@ final class Client
     /** @var list<array{url: string, options: array}> requests recorded, in order, never sent */
     public static array $requests = [];
 
+    /**
+     * S-anidb-007 (finding anidb-009): the response object the last driven
+     * event carried — the fake counterpart of the vendor's $this->response
+     * that Request::writeToResponse() appends streamed chunks to, so a test
+     * can observe whether bytes keep accumulating after a refusal.
+     */
+    public static ?Response $lastResponse = null;
+
+    /**
+     * S-anidb-007: count of library appends REJECTED by a closed body
+     * stream (the fake counterpart of handleData()'s catch → emitError() →
+     * connection-destroy path). Non-zero proves the hard abort landed.
+     */
+    public static int $abortedWrites = 0;
+
     public static ?\Throwable $throwOnRequest = null;
 
     /** @var list<array> */
@@ -127,6 +142,8 @@ final class Client
     {
         self::$constructedWith = [];
         self::$requests = [];
+        self::$lastResponse = null;
+        self::$abortedWrites = 0;
         self::$throwOnRequest = null;
     }
 
@@ -168,7 +185,8 @@ final class Client
     public static function succeedLast(string $body, string $status = '200', array $headers = []): void
     {
         $index = count(self::$requests) - 1;
-        (self::$requests[$index]['options']['success'])(new Response($body, $status, $headers));
+        self::$lastResponse = new Response($body, $status, $headers);
+        (self::$requests[$index]['options']['success'])(self::$lastResponse);
     }
 
     /**
@@ -184,13 +202,21 @@ final class Client
         $index = count(self::$requests) - 1;
         $options = self::$requests[$index]['options'];
         self::assertHasArm($options, 'response');
-        ($options['response'])(new Response('', $status, $headers));
+        self::$lastResponse = new Response('', $status, $headers);
+        ($options['response'])(self::$lastResponse);
     }
 
     /**
      * Drive the LAST recorded request's 'progress' arm with one streamed body
      * chunk (the real library emits it per receive-buffer, before appending to
      * its own response stream).
+     *
+     * S-anidb-007 (finding anidb-009): after the arm returns, the fake models
+     * the vendor's append (Request::writeToResponse() → body stream write).
+     * If production's refusal CLOSED that stream, the append throws into the
+     * vendor's catch → emitError() path — counted here as an aborted write,
+     * which is the observable proof of the hard abort. Without a driven
+     * response arm there is no buffer yet, exactly like the real library.
      */
     public static function progressLast(string $chunk): void
     {
@@ -198,6 +224,18 @@ final class Client
         $options = self::$requests[$index]['options'];
         self::assertHasArm($options, 'progress');
         ($options['progress'])($chunk);
+
+        if (self::$lastResponse === null) {
+            return;
+        }
+
+        try {
+            self::$lastResponse->getBody()->append($chunk);
+        } catch (\RuntimeException) {
+            // The stream is detached — the library's error path fires here
+            // and the request connection is destroyed.
+            self::$abortedWrites++;
+        }
     }
 
     /**
@@ -222,8 +260,15 @@ final class Client
 
 final class Response
 {
-    /** Counts getBody() calls so tests can pin "refused bodies are never materialised". */
+    /** Counts body MATERIALIZATIONS (the (string) cast, i.e. getBody()->__toString()) so tests can pin "refused bodies are never read into memory". */
     public static int $bodyReads = 0;
+
+    /**
+     * S-anidb-007: the one body stream this response owns — mirroring the
+     * vendor, where Request::writeToResponse() appends every received chunk
+     * to the same PSR-7 stream the success arm later stringifies.
+     */
+    private Stream $stream;
 
     /** @param array<string, string> $headers */
     public function __construct(
@@ -231,13 +276,12 @@ final class Response
         private string $status = '200',
         private array $headers = [],
     ) {
+        $this->stream = new Stream($this);
     }
 
     public function getBody(): Stream
     {
-        self::$bodyReads++;
-
-        return new Stream($this->body);
+        return $this->stream;
     }
 
     /**
@@ -263,16 +307,70 @@ final class Response
 
         return '';
     }
+
+    /**
+     * Called by Stream::__toString() — the only shape that counts as
+     * materialising the body (what the success arm's (string) cast does).
+     */
+    public function noteMaterialisation(): void
+    {
+        self::$bodyReads++;
+    }
+
+    public function initialBody(): string
+    {
+        return $this->body;
+    }
 }
 
 final class Stream
 {
-    public function __construct(private string $contents)
+    /**
+     * S-anidb-007: mirrors the vendor's Workerman\Psr7\Stream contract the
+     * abort law rides on — chunks APPEND to this buffer, close() detaches
+     * it, and any write after close throws (the vendor's Stream::write()
+     * detached guard).
+     */
+    private string $buffer;
+
+    private bool $closed = false;
+
+    public function __construct(private Response $response)
     {
+        $this->buffer = $response->initialBody();
+    }
+
+    /** The vendor's append target (Request::writeToResponse). */
+    public function append(string $chunk): void
+    {
+        if ($this->closed) {
+            throw new \RuntimeException('Stream is detached');
+        }
+
+        $this->buffer .= $chunk;
+    }
+
+    /** The vendor's Stream::close() — detaches; further appends throw. */
+    public function close(): void
+    {
+        $this->closed = true;
+    }
+
+    public function isClosed(): bool
+    {
+        return $this->closed;
+    }
+
+    /** Bytes accumulated in the library buffer so far (test observation). */
+    public function getBuffer(): string
+    {
+        return $this->buffer;
     }
 
     public function __toString(): string
     {
-        return $this->contents;
+        $this->response->noteMaterialisation();
+
+        return $this->buffer;
     }
 }

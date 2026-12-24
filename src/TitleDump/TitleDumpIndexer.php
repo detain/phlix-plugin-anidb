@@ -2725,11 +2725,14 @@ final class TitleDumpIndexer
          * best-effort retires the deadline once any arm settles. `received`
          * counts streamed body bytes so the compressed cap binds PROGRESSIVELY
          * while chunks accumulate (S-anidb-13) instead of only against the
-         * fully-buffered final body.
+         * fully-buffered final body. `response` holds the final response whose
+         * body stream the library appends those chunks to — the buffer the cap
+         * and deadline arms close for the hard-abort (S-anidb-007, finding
+         * anidb-009).
          *
-         * @var array{settled: bool, deadline: int, received: int} $gate
+         * @var array{settled: bool, deadline: int, received: int, response: mixed} $gate
          */
-        $gate = ['settled' => false, 'deadline' => 0, 'received' => 0];
+        $gate = ['settled' => false, 'deadline' => 0, 'received' => 0, 'response' => null];
         $startNs = hrtime(true);
 
         $settle = static function (?string $body) use (&$gate, $onResult): void {
@@ -2773,6 +2776,13 @@ final class TitleDumpIndexer
                     $elapsedSeconds,
                 ), $logger);
 
+                // S-anidb-007 (finding anidb-009): hard-abort, not just a
+                // settle — if headers already arrived, close their body
+                // stream so the abandoned download stops accumulating; a
+                // response that arrives LATER is closed on sight by the
+                // response arm above.
+                self::closeResponseBody($gate['response']);
+
                 $settle(null);
             },
             [],
@@ -2788,7 +2798,18 @@ final class TitleDumpIndexer
                 // flows into the gzip/parse path, so an outage can no longer be
                 // misattributed to dump corruption.
                 'response' => static function ($response) use (&$gate, $url, $settle, $logger, $onBackoff): void {
+                    // S-anidb-007 (finding anidb-009): hold the response whose
+                    // body stream the library appends chunks to — the cap and
+                    // deadline arms close it to hard-abort a refused transfer.
+                    $gate['response'] = $response;
+
                     if ($gate['settled']) {
+                        // The attempt already failed (cap or deadline) while
+                        // these headers were still in flight: a late body must
+                        // never accumulate in the library buffer, so the
+                        // stream is closed on sight and the arm stays inert.
+                        self::closeResponseBody($response);
+
                         return;
                     }
 
@@ -2839,11 +2860,22 @@ final class TitleDumpIndexer
                 // against the fully-buffered final body. Once the ceiling is
                 // passed the attempt settles as failed, so the success arm
                 // never materialises the body and a multi-gigabyte off-domain
-                // response is bounded by peak memory. (The rest of the transfer
-                // is left to the library's own connection lifecycle; this
-                // process refuses and discards without ever reading it.)
+                // response is bounded by peak memory. S-anidb-007 (finding
+                // anidb-009) made the refusal a HARD abort: the body stream
+                // is closed before the settle, so the library's next append
+                // throws into its own error path and the request connection
+                // is destroyed — what this process bounded was never just its
+                // reading of the transfer; the post-cap bytes no longer
+                // accumulate in the library buffer at all.)
                 'progress' => static function ($chunk) use (&$gate, $url, $settle, $logger): void {
                     if ($gate['settled']) {
+                        // S-anidb-007 (finding anidb-009): the attempt is
+                        // already refused (status, declared-length or cap) —
+                        // bytes still arriving must NOT keep accumulating in
+                        // the library buffer, so the stream is closed on
+                        // sight (idempotent) and the arm stays inert.
+                        self::closeResponseBody($gate['response']);
+
                         return;
                     }
 
@@ -2864,12 +2896,28 @@ final class TitleDumpIndexer
                         self::mebibytes($gate['received']),
                     ), $logger);
 
+                    // S-anidb-007 (finding anidb-009): close the stream the
+                    // library is appending to BEFORE the settle — the vendor's
+                    // next write then throws into emitError(), which destroys
+                    // the request connection, so post-cap bytes stop arriving
+                    // instead of buffering in a body nobody will read.
+                    self::closeResponseBody($gate['response']);
+
                     $settle(null);
                 },
                 'success' => static function ($response) use (&$gate, $url, $settle, $logger, $onBackoff): void {
+                    // S-anidb-007: hold the final response too — on
+                    // transports that only ever emit success there is no
+                    // response-arm capture, and a settled gate must still be
+                    // able to close the stream the body arrived on.
+                    $gate['response'] = $response;
+
                     if ($gate['settled']) {
                         // Already resolved by a refusal (status or cap) or the
-                        // deadline: do NOT materialise the body to throw it away.
+                        // deadline: do NOT materialise the body to throw it
+                        // away; retire its stream instead (hard abort).
+                        self::closeResponseBody($response);
+
                         return;
                     }
 
@@ -2928,6 +2976,37 @@ final class TitleDumpIndexer
             $gate['settled'] = true;
 
             throw $failure;
+        }
+    }
+
+    /**
+     * S-anidb-007 (finding anidb-009): hard-abort a refused or timed-out
+     * dump transfer by closing the PSR-7 body stream the library appends
+     * received chunks to.
+     *
+     * Settling the gate alone only stops THIS process from ever reading the
+     * body — the vendor keeps buffering every byte still in flight
+     * (Request::writeToResponse() → Stream::write()). Once the stream is
+     * closed, the library's next append hits Stream::write()'s detached
+     * guard, handleData()/handleChunkedData() routes that throw to
+     * emitError(), and the request connection is destroyed: the transfer
+     * actually stops instead of streaming into a buffer nobody reads.
+     *
+     * Best-effort by shape: a null response (the deadline fired before any
+     * header arrived) or an object without close semantics is a silent
+     * no-op — the exactly-once settle law is the hard part, and it holds
+     * either way.
+     */
+    private static function closeResponseBody(mixed $response): void
+    {
+        if (!is_object($response) || !method_exists($response, 'getBody')) {
+            return;
+        }
+
+        $body = $response->getBody();
+
+        if (is_object($body) && method_exists($body, 'close')) {
+            $body->close();
         }
     }
 

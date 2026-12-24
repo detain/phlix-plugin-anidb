@@ -146,20 +146,33 @@ So an enabled anidb plugin participates in movie/series enrichment today via
 the ONE real route: the typed `MetadataSourceInterface` → `SourceRegistry`
 path, consulted by `PluginSourceConsultation` and drained by the background
 `PluginMetadataEnricher`. Consumption itself needs no further cross-repo
-wiring, but two server-side items found during this audit remain OPEN and are
-tracked in the phlix-server repo, not here. They carry no ticket number in a
-tracker this document can link; the locator for each is the phlix-server code
-the item sits on (file + symbol, per the no-line-numbers rule above):
+wiring, but two server-side items found during this audit are tracked in the
+phlix-server repo, not here — one remains OPEN, the other has since been
+resolved by a host change. They carry no ticket number in a tracker this
+document can link; the locator for each is the phlix-server code the item sits
+on (file + symbol, per the no-line-numbers rule above):
 
 - **R-anidb-01** — the container `MetadataManager` exposes no
   `unregisterProvider()`, so its registry API is asymmetric (inert for anidb
   now that self-registration is gone, still a host gap). Locator:
   `phlix-server/src/Media/Metadata/MetadataManager.php` — `registerProvider()`
   exists with no counterpart removal method.
-- **R-anidb-02** — `provider_priority['anime']` is dead config: nothing on the
-  plugin-source consultation path reads it. Locator: the priority map is read
-  only inside `MetadataManager` (`sanitizePriorityMap()` in
-  `phlix-server/src/Media/Metadata/MetadataManager.php`);
-  `SourceRegistry::forMediaType()` (`phlix-server/src/Media/Metadata/Resolution/SourceRegistry.php`)
-  names `provider_priority` only as a caller-side hint, and
-  `PluginSourceConsultation` never consults it.
+- **R-anidb-02** — RESOLVED by a host change: this audit found
+  `provider_priority['anime']` unread on the plugin-source consultation path,
+  but the host now consumes it, so it is live config, not dead. Locator for
+  the consumption: the `PriorityConfig` binding in
+  `phlix-server/src/Common/Container/Providers/MediaServicesProvider.php`
+  builds the map from `SettingsRepository::getDefault('metadata.provider_priority')`
+  (config default `'anime' => ['anidb', 'myanimelist', 'tvdb', 'fanart', 'local']`
+  in `phlix-server/config/metadata.php`) merged with the admin override;
+  `PriorityConfig::orderFor()`
+  (`phlix-server/src/Media/Metadata/Resolution/PriorityConfig.php`) reads it,
+  and `PluginMetadataEnricher::enrichOne()`
+  (`phlix-server/src/Media/Metadata/Enrichment/PluginMetadataEnricher.php`)
+  hands `orderFor($type)` to `PluginSourceConsultation::consult()`, whose
+  `orderedSources()`
+  (`phlix-server/src/Media/Metadata/Resolution/PluginSourceConsultation.php`)
+  sorts the consulted plugin sources by it — so the anime list decides whether
+  anidb or myanimelist answers first. `MetadataManager::sanitizePriorityMap()`
+  (`phlix-server/src/Media/Metadata/MetadataManager.php`) is a second,
+  separate reader.

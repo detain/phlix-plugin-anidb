@@ -289,7 +289,9 @@ operator should plan around (all of it is pinned by the constants in
   lookup reads a cached index if one exists and otherwise arms the download as
   a real off-loop async fetch on the pumping event loop (there is no busy-wait
   at all): the worker keeps serving while the response or its
-  deadline settles inside the loop.
+  deadline settles inside the loop. With no pumping loop (plain CLI, unit
+  tests) the download is skipped, not blocked — the fetch is refused rather
+  than waited for, and the UDP path serves.
 - **24-hour cadence.** `title_index.json` counts as stale when its file
   mtime is older than 24 hours. Inside a resident process the freshness check
   rides the lookup path but is itself throttled to at most once per 60-second

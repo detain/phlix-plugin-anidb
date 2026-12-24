@@ -273,16 +273,18 @@ final class SocketUdpClient implements UdpClientInterface, EncryptableTransportI
 
     /**
      * The A records the last successful {@see primeDestination()} saw, in
-     * resolver order, with the currently dialed one first (phlix-anidb-010).
+     * resolver order, with the dial cursor pointing at the one currently
+     * dialed (phlix-anidb-010).
      *
      * The memo used to pin `$records[0]` and ride it for a full TTL: when
      * that single address went silent, every sibling stayed untried. The
-     * timeout-streak heal rotates the dial through this list — the prime
-     * stamps a fresh set (rotated list, fresh stamp) and the streak-heal
-     * re-stamps the memo with the NEXT record of the same set (same stamp,
-     * no resolver entry), so a dead edge costs two budgets per candidate
-     * instead of one TTL. Null while unresolved; a numeric-host dial never
-     * populates it (there is nothing to rotate).
+     * timeout-streak heal rotates the dial through this list: the mark
+     * advances the cursor and parks the stamp on the expired sentinel,
+     * and the next {@see primeDestination()} re-resolves once and dials
+     * the NEXT record of the set — so a dead edge is left behind at the
+     * next prime instead of being ridden for a full TTL. Null while
+     * unresolved; a numeric-host dial never populates it (there is
+     * nothing to rotate).
      *
      * @var list<string>|null
      */

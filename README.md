@@ -349,8 +349,7 @@ operator should plan around (all of it is pinned by the constants in
   canonicalized copy: the decoded file is drained slot by slot as it is
   canonicalized, and the exact-match map is derived from that copy (its keys
   are the memo's own lowercase strings, not a second set of texts). Measured on
-  are the memo's own lowercase strings, not a second set of texts). Measured on
-  a 60,000-title fixture, a load costs ≈680 bytes per stored title resident and
+  a 60,000-title fixture, a load costs ≈682 bytes per stored title resident and
   peaks under **900 bytes per stored title** (≈704 observed) with its transient
   overhead under **1.25×** the final footprint (≈1.03 observed) — all pinned by
   `tests/Unit/TitleDump/TitleDumpManagerMemoryTest.php`. For scale: the real

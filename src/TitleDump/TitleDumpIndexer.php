@@ -302,13 +302,44 @@ final class TitleDumpIndexer
      *      would let every subsequent scheduling attempt start a new download
      *      immediately — a slower storm, but still a storm, and AniDB bans on
      *      request floods.
+     *
+     * S-anidb-038 (finding anidb-075): a mirror answering 429/503 with a
+     * Retry-After longer than this floor EXTENDS the marker's hold instead of
+     * replacing it — see {@see MAX_RETRY_AFTER_SECONDS} and
+     * {@see stampMarkerBackoff()}. The floor itself never shrinks: a
+     * Retry-After of 0 still waits out these 120 s.
      */
     public const IN_FLIGHT_TTL_SECONDS = 120;
 
     /**
+     * Ceiling for a mirror-requested Retry-After backoff, in seconds (24 h).
+     *
+     * S-anidb-038 (finding anidb-075): AniDB's dump mirror answers floods with
+     * 429s and asks for a wait via Retry-After, and the pre-fix code ignored
+     * the header entirely — the only backoff was the 120 s marker TTL, so a
+     * mirror asking for hours got re-fetched ~11 times a day. Honoring the
+     * header without a ceiling would hand the fleet's download gate to any
+     * buggy or hostile endpoint, so the ask is clamped to one day; beyond
+     * that an operator, not a response header, should decide.
+     */
+    public const MAX_RETRY_AFTER_SECONDS = 86400;
+
+    /**
      * Name of the cross-process in-flight marker, kept beside the index file.
+     *
+     * Zero bytes while an attempt is merely in flight; a mirror Retry-After
+     * backoff is recorded inside it as a single `retry-at <epoch>` line
+     * (S-anidb-038) so the extended hold spans processes, exactly like the
+     * mtime-based TTL floor does.
      */
     private const IN_FLIGHT_MARKER = 'title_index.download.lock';
+
+    /**
+     * Read ceiling for the marker's backoff record in {@see
+     * markerBackoffPending()} — the record this class writes is ~25 bytes,
+     * so anything beyond this window is foreign filler, never a retry-at.
+     */
+    private const MARKER_BACKOFF_READ_BYTES = 64;
 
     /**
      * phlix-anidb-056 (S-anidb-031): age floor for orphaned
@@ -440,6 +471,17 @@ final class TitleDumpIndexer
     private bool $attemptOutcome = false;
 
     /**
+     * S-anidb-038 (finding anidb-075): epoch until which the dump mirror asked
+     * us to wait, captured from a 429/503 Retry-After by the transport's
+     * backoff arm and consumed by {@see settleAttempt()} — a failed attempt
+     * extends the marker's hold to it (clamped to
+     * {@see MAX_RETRY_AFTER_SECONDS}) instead of resting on the plain
+     * {@see IN_FLIGHT_TTL_SECONDS} floor. Per-attempt like the fields above:
+     * reset at the start of every {@see runDeferredDownload()}.
+     */
+    private ?int $mirrorRetryAt = null;
+
+    /**
      * Schedulers in this process holding an armed, unfinished one-shot.
      *
      * Keyed by timer id, so the entry and its cancellation travel together.
@@ -527,7 +569,16 @@ final class TitleDumpIndexer
             // setLogger() must reach the fetch sink too, so the default
             // closure forwards $this->logger at CALL time, not the
             // constructor value captured at build time.
-            self::defaultHttpClient($fetchUrl, $onResult, $this->logger);
+            //
+            // S-anidb-038 (finding anidb-075): the 4th arm is the mirror's
+            // Retry-After ask travelling from the transport's status gates
+            // back to this instance's settle — the seam contract
+            // (string $url, callable(?string): void) carries a body or null
+            // and nothing else, so the backoff rides a dedicated callback
+            // instead of widening the seam every injected fake implements.
+            self::defaultHttpClient($fetchUrl, $onResult, $this->logger, function (int $retryAt): void {
+                $this->mirrorRetryAt = $retryAt;
+            });
         };
         $this->logger = $logger;
     }
@@ -818,6 +869,11 @@ final class TitleDumpIndexer
      * double-settle an inert no-op rather than a second marker release. The
      * marker is released only on success (retry-floor law); failure leaves it
      * for {@see IN_FLIGHT_TTL_SECONDS}.
+     *
+     * S-anidb-038 (finding anidb-075): a failure that carries a mirror
+     * Retry-After ask extends that floor — the ask is recorded inside the
+     * marker so every worker sharing the cache dir waits it out, not just the
+     * one that was refused.
      */
     private function settleAttempt(bool $succeeded): void
     {
@@ -832,7 +888,11 @@ final class TitleDumpIndexer
 
         if ($succeeded) {
             $this->releaseInFlightMarker();
+
+            return;
         }
+
+        $this->stampMarkerBackoff();
     }
 
     /**
@@ -872,6 +932,9 @@ final class TitleDumpIndexer
         $this->attemptSettled = false;
         $this->attemptOutcome = false;
         $this->deferredAbandoned = false;
+        // S-anidb-038: the backoff ask belongs to THIS attempt's response; a
+        // stale stamp from an earlier one must never extend a later hold.
+        $this->mirrorRetryAt = null;
 
         try {
             $indexFile = $this->indexFilePath();
@@ -1304,7 +1367,7 @@ final class TitleDumpIndexer
             // owner — the root-owned-plugin-dir landmine — or a read-only
             // mount). A live one is ordinary contention; a stale one we cannot
             // open is a directory we cannot use, so refuse and log.
-            return $this->markerIsLive(@filemtime($marker))
+            return $this->markerIsLive(@filemtime($marker), $marker)
                 ? self::ACQUIRE_BUSY
                 : self::ACQUIRE_REFUSED;
         }
@@ -1328,7 +1391,7 @@ final class TitleDumpIndexer
                 return self::ACQUIRE_BUSY;
             }
 
-            if ($this->markerIsLive($locked['mtime'])) {
+            if ($this->markerIsLive($locked['mtime'], $marker)) {
                 return self::ACQUIRE_BUSY;
             }
 
@@ -1374,16 +1437,31 @@ final class TitleDumpIndexer
      * worst case is one download, not one per racer.
      *
      * @param int|false $mtime Marker mtime, or false when it cannot be read.
+     * @param string|null $marker Marker path, so a stamped mirror Retry-After
+     *     backoff (S-anidb-038, {@see markerBackoffPending()}) can extend the
+     *     hold past the TTL floor. Null keeps the pure-mtime reading.
      *
      * phlix-anidb-040 posture: this arm deliberately compares with wall-clock
      * time(), unlike the UdpClient flood gate which moved to monotonic hrtime.
      * A FILE mtime is a host-wide wall-clock artifact written across processes
      * (and survives restarts); process-uptime seconds cannot be meaningfully
      * differenced against it. The forward-step hazard hrtime closes for packet
-     * pacing is closed HERE by the future-dated / unknown-age arms above.
+     * pacing is closed HERE by the future-dated / unknown-age arms above —
+     * and the same wall-clock posture governs the retry-at stamp, which is
+     * clamped at both write and read time so a skewed or planted stamp can
+     * never hold the gate past {@see MAX_RETRY_AFTER_SECONDS}.
      */
-    private function markerIsLive(int|false $mtime): bool
+    private function markerIsLive(int|false $mtime, ?string $marker = null): bool
     {
+        // S-anidb-038 (finding anidb-075): a live mirror backoff outranks the
+        // TTL floor — the mirror asked for hours and gets them, whatever the
+        // mtime says. (touch() on reclaim refreshes the mtime but never
+        // clears a stamp, and a stamp can only be pending while the marker
+        // is live, so a reclaimed marker carries at worst an expired one.)
+        if ($this->markerBackoffPending($marker)) {
+            return true;
+        }
+
         if ($mtime === false) {
             return false; // unknown age → reclaimable (exclusively)
         }
@@ -1611,6 +1689,209 @@ final class TitleDumpIndexer
     private function inFlightMarkerPath(): string
     {
         return $this->cacheDir . '/' . self::IN_FLIGHT_MARKER;
+    }
+
+    /**
+     * Record a mirror Retry-After ask inside the kept marker (S-anidb-038,
+     * finding anidb-075).
+     *
+     * A failed attempt already leaves its marker in place as the
+     * {@see IN_FLIGHT_TTL_SECONDS} retry floor; when the failure was a 429/503
+     * carrying a Retry-After, the mirror asked for more than the floor gives,
+     * and the ask must survive THIS process — the whole fleet shares one cache
+     * dir, and a 120 s floor against an hour-long ask is exactly the 11x/day
+     * hammering the finding names. The stamp is a single `retry-at <epoch>`
+     * line in the marker, consulted by {@see markerBackoffPending()} through
+     * {@see markerIsLive()}.
+     *
+     * Identity law: the write happens only while this instance still holds
+     * the claim (same fstat-vs-token check as {@see releaseInFlightMarker()}),
+     * under the same non-blocking flock the reclaim uses, and `fopen('r+')`
+     * never creates — an amendment to our own claim, never a file minted at a
+     * path a dangling symlink may have become (the claimInFlightMarker()
+     * analysis names that primitive). Every skip leaves the plain TTL floor
+     * exactly as it was: the stamp can only EXTEND a hold, never weaken one.
+     */
+    private function stampMarkerBackoff(): void
+    {
+        $retryAt = $this->mirrorRetryAt;
+
+        if ($retryAt === null) {
+            return; // ordinary failure — the plain TTL floor stands
+        }
+
+        $ownership = $this->markerOwnership;
+        // The ask is consumed here either way: a failed attempt never releases
+        // the marker, so nothing else ever owns it later. The claim token is
+        // consumed only when this method runs at all (a null retryAt leaves
+        // every pre-existing path byte-ident, token included).
+        $this->mirrorRetryAt = null;
+        $this->markerOwnership = null;
+
+        $marker = $this->inFlightMarkerPath();
+
+        if ($ownership === null) {
+            // Unreachable on shipping paths (every ACQUIRE_OK arm captures a
+            // token, and the backoff only arrives from a claimed attempt's
+            // transport). Fail soft on the stamp, never on the fleet.
+            $this->logNotice(
+                'TitleDumpIndexer: BACKOFF-UNPROVED - a mirror Retry-After ask arrived without a claim '
+                . 'identity to write it against; leaving the marker at its plain TTL floor',
+            );
+
+            return;
+        }
+
+        $handle = @fopen($marker, 'r+');
+
+        if ($handle === false) {
+            return; // vanished or unopenable — the TTL floor already covers it
+        }
+
+        try {
+            if (!@flock($handle, LOCK_EX | LOCK_NB)) {
+                // A racer is inside the reclaim critical section right now.
+                // Skip the stamp; the floor this attempt already earned holds.
+                return;
+            }
+
+            $st = fstat($handle);
+            clearstatcache(true, $marker);
+            $onDisk = @lstat($marker);
+
+            if (
+                $st === false
+                || $onDisk === false
+                || (((int) $onDisk['mode']) & 0170000) !== 0100000 // not a regular file (lstat: a link fails here)
+                || $st['ino'] !== $ownership['ino']
+                || $st['mtime'] !== $ownership['mtime']
+                || $onDisk['ino'] !== $st['ino']
+            ) {
+                // Not ours any more — later reclaim (fresh mtime), replaced
+                // inode, or a planted link (lstat sees a non-regular type).
+                return;
+            }
+
+            $written = @ftruncate($handle, 0) && @fwrite($handle, sprintf("retry-at %d\n", $retryAt));
+
+            if ($written === false) {
+                return;
+            }
+
+            @fflush($handle);
+            // The write re-births the content; keep the 0600 claim mode the
+            // tighten-on-every-open law states at every other marker write.
+            @chmod($marker, 0600);
+
+            $this->logNotice(sprintf(
+                'TitleDumpIndexer: BACKOFF STAMPED - the mirror asked to be left alone for %d more second(s); '
+                . 'the download gate holds until epoch %d — no worker re-fetches before then (S-anidb-038).',
+                max($retryAt - time(), 0),
+                $retryAt,
+            ));
+        } finally {
+            @flock($handle, LOCK_UN);
+            fclose($handle);
+        }
+    }
+
+    /**
+     * Whether the marker carries a mirror Retry-After stamp that has not
+     * expired yet (S-anidb-038).
+     *
+     * Fail-soft toward the pre-existing law: anything that is not a
+     * canonical, in-window `retry-at <epoch>` line — absent path, directory,
+     * planted symlink (lstat-gated, never read through), unparseable body,
+     * past epoch, or a stamp further out than {@see MAX_RETRY_AFTER_SECONDS}
+     * (which this class's own writes can never produce, so it can only be
+     * foreign filler) — reads as "no backoff", leaving the plain TTL floor
+     * in charge. A stamp can only EXTEND a hold, never weaken one, and the
+     * read window is {@see MARKER_BACKOFF_READ_BYTES} so a 40 MiB planted
+     * blob is never slurped on the scheduling path.
+     */
+    private function markerBackoffPending(?string $marker): bool
+    {
+        if ($marker === null) {
+            return false;
+        }
+
+        clearstatcache(true, $marker);
+        $meta = @lstat($marker);
+
+        if ($meta === false || (((int) $meta['mode']) & 0170000) !== 0100000) {
+            return false; // absent, or not a regular file — lstat never follows a planted link
+        }
+
+        // Bounded local read via fopen/fread, NOT file_get_contents: the
+        // boot-hang pin in AnidbBootAndOriginConsequenceTest forbids that
+        // call shape in this file outright, and the 64-byte window is
+        // honored at the read itself either way.
+        $handle = @fopen($marker, 'r');
+
+        if ($handle === false) {
+            return false;
+        }
+
+        try {
+            $head = fread($handle, self::MARKER_BACKOFF_READ_BYTES);
+        } finally {
+            fclose($handle);
+        }
+
+        if (!is_string($head) || $head === '') {
+            return false;
+        }
+
+        if (preg_match('/^retry-at ([0-9]{1,12})$/m', $head, $matches) !== 1) {
+            return false;
+        }
+
+        $retryAt = (int) $matches[1];
+        $now = time();
+
+        return $retryAt > $now && ($retryAt - $now) <= self::MAX_RETRY_AFTER_SECONDS;
+    }
+
+    /**
+     * Parse a Retry-After header value into the epoch until which the mirror
+     * asked to be left alone (S-anidb-038, finding anidb-075).
+     *
+     * RFC 9110 allows two forms and both appear in the wild: delta-seconds
+     * (`Retry-After: 3600`) and an HTTP-date
+     * (`Retry-After: Wed, 21 Oct 2026 07:28:00 GMT`). Either way the answer is
+     * clamped into [now, now + {@see MAX_RETRY_AFTER_SECONDS}] — a 0 or a
+     * past date still waits out the plain TTL floor, and no header, however
+     * absurd, holds the gate longer than a day. Returns null when the value
+     * is absent or unparseable, which the callers read as "no ask".
+     */
+    private static function parseRetryAfterValue(string $headerValue, int $now): ?int
+    {
+        $value = trim($headerValue);
+
+        if ($value === '' || strlen($value) > 64) {
+            return null;
+        }
+
+        if (preg_match('/^[0-9]{1,12}$/', $value) === 1) {
+            $seconds = (int) $value;
+        } elseif (preg_match('/^[A-Za-z]{3}, /', $value) === 1) {
+            // The HTTP-date form is an IMF-fixdate and ALWAYS carries the
+            // day-name + comma prefix (RFC 9110 §5.4). The gate is not
+            // pedantry: PHP's relative-format parser reads bare signed
+            // tokens like '-60' as timezone quirks near NOW, so an
+            // un-gated fallback would turn garbage into a future ask.
+            try {
+                $date = new \DateTimeImmutable($value, new \DateTimeZone('UTC'));
+            } catch (\Throwable) {
+                return null;
+            }
+
+            $seconds = $date->getTimestamp() - $now;
+        } else {
+            return null;
+        }
+
+        return $now + min(max($seconds, 0), self::MAX_RETRY_AFTER_SECONDS);
     }
 
     /**
@@ -2410,8 +2691,17 @@ final class TitleDumpIndexer
      * @param string                $url       URL to fetch.
      * @param callable(?string): void $onResult Callback invoked EXACTLY ONCE with raw gzipped bytes or null.
      * @param LoggerInterface|null    $logger  phlix-anidb-058 seam; null = error_log.
+     * @param (callable(int): void)|null $onBackoff S-anidb-038 (finding
+     *     anidb-075): invoked with the clamped epoch when a 429/503 carries a
+     *     parseable Retry-After, BEFORE $onResult(null) settles the attempt —
+     *     the settle consults it when it stamps the marker.
      */
-    private static function defaultHttpClient(string $url, callable $onResult, ?LoggerInterface $logger = null): void
+    private static function defaultHttpClient(
+        string $url,
+        callable $onResult,
+        ?LoggerInterface $logger = null,
+        ?callable $onBackoff = null,
+    ): void
     {
         // No blocking fallback, and no wait: Workerman\Http\Client on a
         // pumping loop is the ONLY shape in which this fetch can complete.
@@ -2497,7 +2787,7 @@ final class TitleDumpIndexer
                 // is refused as the upstream status failure it is and never
                 // flows into the gzip/parse path, so an outage can no longer be
                 // misattributed to dump corruption.
-                'response' => static function ($response) use (&$gate, $url, $settle, $logger): void {
+                'response' => static function ($response) use (&$gate, $url, $settle, $logger, $onBackoff): void {
                     if ($gate['settled']) {
                         return;
                     }
@@ -2512,6 +2802,14 @@ final class TitleDumpIndexer
 
                     if ($status >= 300) {
                         self::notice(self::statusRefusalLine($status, $url), $logger);
+                        // S-anidb-038: the refusal (body discarded) is
+                        // unchanged; the header ask rides on top of it.
+                        self::honorMirrorBackoff(
+                            (string) $response->getHeaderLine('Retry-After'),
+                            $status,
+                            $onBackoff,
+                            $logger,
+                        );
                         $settle(null);
 
                         return;
@@ -2568,7 +2866,7 @@ final class TitleDumpIndexer
 
                     $settle(null);
                 },
-                'success' => static function ($response) use (&$gate, $url, $settle, $logger): void {
+                'success' => static function ($response) use (&$gate, $url, $settle, $logger, $onBackoff): void {
                     if ($gate['settled']) {
                         // Already resolved by a refusal (status or cap) or the
                         // deadline: do NOT materialise the body to throw it away.
@@ -2592,6 +2890,13 @@ final class TitleDumpIndexer
                         // arm, for any final response reaching success without
                         // one (or on transports that only emit success).
                         self::notice(self::statusRefusalLine($status, $url), $logger);
+                        // S-anidb-038: same belt as the header-complete arm.
+                        self::honorMirrorBackoff(
+                            (string) $response->getHeaderLine('Retry-After'),
+                            $status,
+                            $onBackoff,
+                            $logger,
+                        );
                         $settle(null);
 
                         return;
@@ -2641,5 +2946,47 @@ final class TitleDumpIndexer
             $status,
             self::hostForLog($url),
         );
+    }
+
+    /**
+     * Honor a 429/503 Retry-After ask from the dump mirror (S-anidb-038,
+     * finding anidb-075) at either status arm of {@see defaultHttpClient()}.
+     *
+     * The refusal itself is untouched — the body is still discarded unexamined
+     * and the attempt still settles failed; this only reads the header the
+     * mirror addressed to US and hands the clamped epoch to the settle path,
+     * which extends the in-flight marker's hold so no worker re-fetches before
+     * the ask expires. Other >=300 statuses (404, 3xx, 500) deliberately get
+     * no special treatment: Retry-After is defined for 429/503 and the plain
+     * TTL floor is the right answer for everything else.
+     *
+     * @param string                   $retryAfterHeader the raw Retry-After
+     *     header value ('' when absent — the doubles and the vendor both
+     *     render a missing header as the empty string).
+     * @param (callable(int): void)|null $onBackoff
+     */
+    private static function honorMirrorBackoff(string $retryAfterHeader, int $status, ?callable $onBackoff, ?LoggerInterface $logger): void
+    {
+        if ($onBackoff === null || ($status !== 429 && $status !== 503)) {
+            return;
+        }
+
+        $retryAt = self::parseRetryAfterValue($retryAfterHeader, time());
+
+        if ($retryAt === null) {
+            return;
+        }
+
+        self::notice(sprintf(
+            'TitleDumpIndexer: mirror backoff honored — HTTP %d asked for %d s of quiet via Retry-After '
+            . '(clamped to %d); the download gate holds until epoch %d (S-anidb-038: a mirror asking for '
+            . 'hours is waited out, not refetched 11 times a day).',
+            $status,
+            max($retryAt - time(), 0),
+            self::MAX_RETRY_AFTER_SECONDS,
+            $retryAt,
+        ), $logger);
+
+        $onBackoff($retryAt);
     }
 }

@@ -158,12 +158,17 @@ final class Client
      * Drive the LAST recorded request's success arm with a real-shaped
      * response (the production arm does (string) $response->getBody()).
      * The status mirrors the vendor's STRING start-line value; the '200'
-     * default keeps every pre-S-anidb-13 caller honest.
+     * default keeps every pre-S-anidb-13 caller honest. The headers array
+     * (S-anidb-038) rides through to getHeaderLine() the same way
+     * driveResponseLast()'s does, so the success belt can be driven with a
+     * Retry-After-bearing 429.
+     *
+     * @param array<string, string> $headers
      */
-    public static function succeedLast(string $body, string $status = '200'): void
+    public static function succeedLast(string $body, string $status = '200', array $headers = []): void
     {
         $index = count(self::$requests) - 1;
-        (self::$requests[$index]['options']['success'])(new Response($body, $status));
+        (self::$requests[$index]['options']['success'])(new Response($body, $status, $headers));
     }
 
     /**

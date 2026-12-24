@@ -27,6 +27,10 @@ use Psr\Log\LoggerInterface;
  * - getTitleCachePath() replaces inline path construction
  * - ensureFresh() re-arms the 24 h download decision on the search hot path
  *   (review anidb__srphp M5) — the in-memory memo is no longer permanent.
+ * - reload-on-moved now SERVES the stale memo and schedules the re-read
+ *   off-request while a Workerman loop pumps, jittered per worker by
+ *   hash(pid) so the daily swap does not convoy the fleet, and the exact
+ *   map is built at end-of-load instead of on the first miss (anidb-014).
  */
 final class TitleDumpManager
 {
@@ -68,15 +72,26 @@ final class TitleDumpManager
     /**
      * Lowercase title → AID map backing O(1) exact-match lookups.
      *
-     * Built once from the loaded index on the first search() (review
-     * anidb__srphp item 5: the exact match, i.e. the common case after the
-     * filename extract, must not pay a full scan). First entry wins on title
-     * collisions — the same AID the pre-map scan returned first. Invalidated
-     * by {@see injectIndex()}; see {@see search()} for the build point.
+     * Built at END-OF-LOAD from the loaded index (anidb-014: the build no
+     * longer waits for the first search() miss — a 300k-entry map must not
+     * be minted inside a request). Review anidb__srphp item 5 stands: the
+     * exact match, i.e. the common case after the filename extract, must not
+     * pay a full scan. First entry wins on title collisions — the same AID
+     * the pre-map scan returned first. Minted by {@see ensureLoaded()} and
+     * {@see injectIndex()}; only {@see reloadMemoNow()} nulls it, and only
+     * for the microseconds between drop and re-read.
      *
      * @var array<string, int>|null
      */
     private ?array $exactIndex = null;
+
+    /**
+     * Timer id of the pending off-request reload (anidb-014), null when no
+     * arm is outstanding. One arm per swap: while set, freshness passes that
+     * still see the move skip re-arming — the armed body re-reads whatever
+     * the disk holds when it fires, so a later swap rides the same arm.
+     */
+    private ?int $reloadTimerId = null;
 
     /**
      * Path to the cache directory.
@@ -108,6 +123,16 @@ final class TitleDumpManager
      * is a stat plus — only when stale — a short-circuiting downloadAndIndex().
      */
     private const FRESHNESS_CHECK_INTERVAL_SECONDS = 60;
+
+    /**
+     * Window the off-request reload jitter is spread over (seconds,
+     * anidb-014/PERF-010). Each worker reloads at hash(pid) over this window
+     * after its freshness pass notices the daily swap, so the ~14 resident
+     * workers sharing the cache dir spread their re-decodes instead of
+     * convoying on the one swap instant. 30 s is invisible next to the 24 h
+     * dump period and far outside a single reload's cost.
+     */
+    private const RELOAD_JITTER_WINDOW_SECONDS = 30.0;
 
     /**
      * Titles the LAST {@see search()} scan visited — a measurement seam.
@@ -265,7 +290,9 @@ final class TitleDumpManager
     {
         $this->ensureLoaded();
         // Throttled staleness re-entry (review anidb__srphp M5): may replace
-        // the memo via reload-on-moved before this search consults it.
+        // the memo via reload-on-moved before this search consults it — or,
+        // while a Workerman loop pumps, leave the stale memo in service and
+        // schedule the replacement off-request (anidb-014).
         $this->ensureFresh();
 
         if ($this->titleIndex === null) {
@@ -278,11 +305,9 @@ final class TitleDumpManager
 
         $queryLower = mb_strtolower($query);
 
-        // Exact match: O(1) from the per-load map (owns every exact hit now —
+        // Exact match: O(1) from the map built at end-of-load (anidb-014 —
+        // the first miss no longer pays the build; owns every exact hit, and
         // the scan below deliberately no longer re-checks equality).
-        if ($this->exactIndex === null) {
-            $this->exactIndex = $this->buildExactIndex($this->titleIndex);
-        }
         if (isset($this->exactIndex[$queryLower])) {
             return $this->exactIndex[$queryLower];
         }
@@ -344,8 +369,9 @@ final class TitleDumpManager
      *
      * First entry wins: a title can repeat across AIDs in the dump, and the
      * pre-map scan returned the first indexed exact match, so insertion order
-     * is preserved deliberately. Called lazily from {@see search()} once per
-     * loaded index; {@see injectIndex()} resets the memo.
+     * is preserved deliberately. Called at the end of every load —
+     * {@see ensureLoaded()} and {@see injectIndex()} (anidb-014: end-of-load,
+     * never the first search miss).
      *
      * @param list<array{aid: int, titles: list<array{title: string, lower: string, len: int}>}> $index
      *
@@ -419,6 +445,9 @@ final class TitleDumpManager
                     $validEntries = $this->validateSchema($decoded);
                     if ($validEntries !== []) {
                         $this->titleIndex = $validEntries;
+                        // anidb-014: end-of-load — the derived exact map is
+                        // minted with the memo, never on the first miss.
+                        $this->exactIndex = $this->buildExactIndex($validEntries);
                         return;
                     }
 
@@ -441,6 +470,9 @@ final class TitleDumpManager
         // longer terminal: ensureFresh() re-reads the disk when a valid file
         // appears later in the process's life (M5, the 2-byte-incident class).
         $this->titleIndex = [];
+        // The map is derived state of the memo, so it is minted here too
+        // (anidb-014 end-of-load): the empty memo's map is the empty map.
+        $this->exactIndex = $this->buildExactIndex([]);
     }
 
     /**
@@ -480,7 +512,8 @@ final class TitleDumpManager
     }
 
     /**
-     * Drop and re-read the memo when the on-disk index moved under us.
+     * Drop and re-read the memo when the on-disk index moved under us — or,
+     * while a Workerman loop pumps, schedule the re-read off-request.
      *
      * "Moved" is one of two shapes (M5): the file is NEWER than the load-time
      * provenance (an async download in THIS process completed, or a sibling
@@ -493,6 +526,17 @@ final class TitleDumpManager
      * (phlix-anidb-044): filemtime() ticks in whole seconds, so two writes
      * inside the same second were indistinguishable to the bare `>` compare
      * and pinned the worker to the stale memo until the next TTL reload.
+     *
+     * anidb-014 (PERF-006 + PERF-010): the re-decode + canonicalization +
+     * 300k-entry map build no longer runs INSIDE the search() that happened
+     * to notice the swap. When a loop pumps, this request keeps serving the
+     * stale memo and the reload rides a pid-jittered one-shot timer so the
+     * ~14 workers sharing the cache dir spread across the jitter window
+     * instead of convoying on the one swap instant. Every shape without a
+     * loop that will fire the arm (CLI/tests, loaded-but-not-pumping per
+     * phlix-anidb-053, refused arm per phlix-anidb-005's posture) reloads
+     * synchronously, exactly as before — a phantom timer must never pin the
+     * memo stale.
      */
     private function reloadIfDiskMoved(string $indexFile): void
     {
@@ -516,9 +560,118 @@ final class TitleDumpManager
             return;
         }
 
+        if (self::workermanIsPumping() && $this->scheduleReload()) {
+            return;
+        }
+
+        $this->reloadMemoNow();
+    }
+
+    /**
+     * Run the reload the scheduled arm exists to defer: drop the memo and
+     * re-read the disk. Whichever call reaches it — the timer body or the
+     * synchronous fallback — the next search() pays nothing extra: the exact
+     * map is already minted at end-of-load (anidb-014).
+     */
+    private function reloadMemoNow(): void
+    {
         $this->titleIndex = null;
         $this->exactIndex = null;
         $this->ensureLoaded();
+    }
+
+    /**
+     * Arm the one-shot off-request reload (anidb-014).
+     *
+     * SM-0.3a law: the 4th argument is FALSE — `persistent = true` is
+     * `repeat()`, a timer that fires forever (the 2026-07-28 incident); the
+     * reload is `delay()`, once. The interval is this worker's pid jitter
+     * over {@see RELOAD_JITTER_WINDOW_SECONDS} so the fleet's reloads spread.
+     *
+     * One arm per pending swap: while {@see $reloadTimerId} is set, later
+     * freshness windows that still see the move return true without a second
+     * registration — the armed body re-reads the disk when it FIRES, so a
+     * swap landing after the arm rides the same reload.
+     *
+     * @return bool True when the loop accepted the registration (or already
+     *     ran the body inline — the autoRun-double shape); false on a refused
+     *     arm (id 0, phlix-anidb-005's posture) or a throw from a
+     *     non-Workerman runtime, either of which sends the caller to the
+     *     synchronous fallback so the reload is never lost.
+     */
+    private function scheduleReload(): bool
+    {
+        if ($this->reloadTimerId !== null) {
+            return true;
+        }
+
+        $fired = false;
+
+        try {
+            $timerId = \Workerman\Timer::add(
+                self::reloadJitterSeconds((int) getmypid()),
+                function () use (&$fired): void {
+                    $fired = true;
+                    $this->reloadTimerId = null;
+                    $this->reloadMemoNow();
+                },
+                [],
+                false, // ← $persistent = false: ONE-SHOT. See the SM-0.3a box.
+            );
+        } catch (\Throwable) {
+            // The real Timer throws outside a Workerman runtime even when the
+            // pumping signal looks set; the synchronous fallback still runs
+            // the reload, so a failed arm is never a lost refresh.
+            return false;
+        }
+
+        if ($timerId === 0) {
+            // The event loop refused the registration: nothing will ever
+            // fire, so the memo must not stay pinned behind a phantom id.
+            return false;
+        }
+
+        // A runner that invokes the body INSIDE add() (the autoRun double)
+        // has already reloaded by the time the id is known — do not park a
+        // dead id in the field and deafen every later swap to re-arming.
+        if (!$fired) {
+            $this->reloadTimerId = $timerId;
+        }
+
+        return true;
+    }
+
+    /**
+     * Is a Workerman event loop actually running in this process?
+     *
+     * The same signal {@see \Phlix\Anidb\Udp\CooperativeWaiter} (phlix-
+     * anidb-038) and {@see TitleDumpIndexer} (phlix-anidb-053) consult:
+     * Worker::$globalEvent is set when a worker's event loop initialises and
+     * stays null in plain CLI and on the master. class_exists() alone proves
+     * only that the classes were autoloaded — a timer armed in a loopless
+     * process would never fire.
+     */
+    private static function workermanIsPumping(): bool
+    {
+        if (!class_exists(\Workerman\Timer::class) || !class_exists(\Workerman\Worker::class)) {
+            return false;
+        }
+
+        return \Workerman\Worker::$globalEvent !== null;
+    }
+
+    /**
+     * This worker's reload slot: hash(pid) over the jitter window (seconds).
+     *
+     * crc32b over the decimal pid — cheap, stable for the worker's life, and
+     * spread so consecutive pids (one forked fleet) land in different slots
+     * instead of convoying on the daily swap instant (anidb-014/PERF-010).
+     * The fraction is [0, 1), so the delay is [0, RELOAD_JITTER_WINDOW_SECONDS).
+     */
+    private static function reloadJitterSeconds(int $pid): float
+    {
+        return self::RELOAD_JITTER_WINDOW_SECONDS
+            * (hexdec(hash('crc32b', (string) $pid)) / 4294967296.0);
     }
 
     /**
@@ -738,9 +891,10 @@ final class TitleDumpManager
         }
 
         $this->titleIndex = $normalized;
-        // The exact-match memo is derived state: a fresh index must rebuild it
-        // on the next search() (otherwise stale titles would keep resolving).
-        $this->exactIndex = null;
+        // The exact-match memo is derived state and is minted WITH the index
+        // at end-of-inject (anidb-014: end-of-load everywhere), so stale
+        // titles can never resolve and the next search() pays no build.
+        $this->exactIndex = $this->buildExactIndex($normalized);
     }
 
     /**

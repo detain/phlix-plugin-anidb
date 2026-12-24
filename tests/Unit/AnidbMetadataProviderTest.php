@@ -13,7 +13,7 @@ namespace Phlix\Anidb\Tests\Unit;
 use Phlix\Anidb\AnidbMetadataProvider;
 use Phlix\Anidb\Dto\AnimeDto;
 use Phlix\Shared\Metadata\MetadataSourceInterface;
-use PHPUnit\Framework\TestCase;
+use Phlix\Anidb\Tests\Support\SilentErrorLogTestCase;
 use PHPUnit\Framework\Attributes\DataProvider;
 
 /**
@@ -22,7 +22,7 @@ use PHPUnit\Framework\Attributes\DataProvider;
  * These tests cover the filename-parsing logic, response mapping,
  * and unit-testable helpers without requiring network access.
  */
-final class AnidbMetadataProviderTest extends TestCase
+final class AnidbMetadataProviderTest extends SilentErrorLogTestCase
 {
     #[DataProvider('filenameProvider')]
     public function test_extracts_anime_name_from_various_release_naming_patterns(

@@ -35,9 +35,9 @@ use Phlix\Anidb\TitleDump\TitleDumpIndexer;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\PreserveGlobalState;
 use PHPUnit\Framework\Attributes\RunInSeparateProcess;
-use PHPUnit\Framework\TestCase;
+use Phlix\Anidb\Tests\Support\SilentErrorLogTestCase;
 
-final class TitleDumpRetryAfterTest extends TestCase
+final class TitleDumpRetryAfterTest extends SilentErrorLogTestCase
 {
     private string $tmpDir = '';
 

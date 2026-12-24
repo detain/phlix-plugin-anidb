@@ -10,16 +10,16 @@ declare(strict_types=1);
 
 namespace Phlix\Anidb\Tests\Unit\TitleDump;
 
+use Phlix\Anidb\Tests\Support\SilentErrorLogTestCase;
 use Phlix\Anidb\TitleDump\TitleDumpIndexer;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\RunInSeparateProcess;
 use PHPUnit\Framework\Attributes\PreserveGlobalState;
-use PHPUnit\Framework\TestCase;
 
 /**
  * Tests for TitleDumpIndexer private method branches via reflection.
  */
-final class TitleDumpIndexerMethodsTest extends TestCase
+final class TitleDumpIndexerMethodsTest extends SilentErrorLogTestCase
 {
     private const FIXTURE_DAT = "1|main|x-jat|Bokura no Leader\n2|main|x-jat|Utena\n";
 

@@ -16,7 +16,7 @@ use Phlix\Anidb\Udp\SocketUdpClient;
 use Phlix\Anidb\Udp\UdpClient;
 use Phlix\Anidb\Udp\UdpClientInterface;
 use Phlix\Anidb\Udp\WaiterInterface;
-use PHPUnit\Framework\TestCase;
+use Phlix\Anidb\Tests\Support\SilentErrorLogTestCase;
 use PHPUnit\Framework\Attributes\DataProvider;
 
 /**
@@ -26,7 +26,7 @@ use PHPUnit\Framework\Attributes\DataProvider;
  * Driven through the {@see UdpClient} + fake transport seam so no
  * network I/O occurs.
  */
-final class AnidbUdpRetryAndOriginTest extends TestCase
+final class AnidbUdpRetryAndOriginTest extends SilentErrorLogTestCase
 {
     /**
      * Build a UdpClient wired to the supplied fake transport and waiter.

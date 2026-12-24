@@ -10,10 +10,10 @@ declare(strict_types=1);
 
 namespace Phlix\Anidb\Tests\Unit;
 
+use Phlix\Anidb\Tests\Support\SilentErrorLogTestCase;
 use Phlix\Anidb\Udp\UdpClient;
 use Phlix\Anidb\Udp\UdpClientInterface;
 use Phlix\Anidb\Udp\WaiterInterface;
-use PHPUnit\Framework\TestCase;
 use PHPUnit\Framework\Attributes\DataProvider;
 
 /**
@@ -25,7 +25,7 @@ use PHPUnit\Framework\Attributes\DataProvider;
  * key append, 506 retry, flood protection) in isolation from the god-class
  * {@see \Phlix\Anidb\AnidbMetadataProvider}.
  */
-final class AnidbUdpSeamTest extends TestCase
+final class AnidbUdpSeamTest extends SilentErrorLogTestCase
 {
     use SessionKeyProbe;
 

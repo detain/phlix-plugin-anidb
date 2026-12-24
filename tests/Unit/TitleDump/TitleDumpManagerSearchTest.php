@@ -10,14 +10,14 @@ declare(strict_types=1);
 
 namespace Phlix\Anidb\Tests\Unit\TitleDump;
 
+use Phlix\Anidb\Tests\Support\SilentErrorLogTestCase;
 use Phlix\Anidb\TitleDump\TitleDumpManager;
 use PHPUnit\Framework\Attributes\DataProvider;
-use PHPUnit\Framework\TestCase;
 
 /**
  * Unit tests for TitleDumpManager search scoring logic.
  */
-final class TitleDumpManagerSearchTest extends TestCase
+final class TitleDumpManagerSearchTest extends SilentErrorLogTestCase
 {
     private string $tempDir;
 

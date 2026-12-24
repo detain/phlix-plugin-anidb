@@ -13,7 +13,7 @@ namespace Phlix\Anidb\Tests\Unit;
 use Phlix\Anidb\Udp\UdpClient;
 use Phlix\Anidb\Udp\UdpClientInterface;
 use Phlix\Anidb\Udp\WaiterInterface;
-use PHPUnit\Framework\TestCase;
+use Phlix\Anidb\Tests\Support\SilentErrorLogTestCase;
 use PHPUnit\Framework\Attributes\DataProvider;
 
 /**
@@ -27,7 +27,7 @@ use PHPUnit\Framework\Attributes\DataProvider;
  * transport sees any bytes — proven here with a recording transport that must
  * stay silent.
  */
-final class UdpClientCredentialGuardTest extends TestCase
+final class UdpClientCredentialGuardTest extends SilentErrorLogTestCase
 {
     use SessionKeyProbe;
 

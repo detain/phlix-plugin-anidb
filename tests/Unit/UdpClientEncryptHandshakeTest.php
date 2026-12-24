@@ -20,13 +20,13 @@ use Phlix\Anidb\Udp\AnidbCipher;
 use Phlix\Anidb\Udp\EncryptableTransportInterface;
 use Phlix\Anidb\Udp\UdpClient;
 use Phlix\Anidb\Udp\UdpClientInterface;
-use PHPUnit\Framework\TestCase;
+use Phlix\Anidb\Tests\Support\SilentErrorLogTestCase;
 
 /**
  * ENCRYPT-before-AUTH handshake (ANI-S19/S21). Reply shapes follow the live
  * capture in docs/captures/anidb-udp-wire-2026-11-13.md (placeholders only).
  */
-final class UdpClientEncryptHandshakeTest extends TestCase
+final class UdpClientEncryptHandshakeTest extends SilentErrorLogTestCase
 {
     /**
      * @param list<string|null> $responses

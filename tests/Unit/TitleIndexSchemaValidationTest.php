@@ -10,15 +10,15 @@ declare(strict_types=1);
 
 namespace Phlix\Anidb\Tests\Unit;
 
+use Phlix\Anidb\Tests\Support\SilentErrorLogTestCase;
 use Phlix\Anidb\TitleDump\TitleDumpIndexer;
 use Phlix\Anidb\TitleDump\TitleDumpManager;
 use PHPUnit\Framework\Attributes\DataProvider;
-use PHPUnit\Framework\TestCase;
 
 /**
  * Unit tests for title_index.json schema validation in TitleDumpManager.
  */
-final class TitleIndexSchemaValidationTest extends TestCase
+final class TitleIndexSchemaValidationTest extends SilentErrorLogTestCase
 {
     private string $tempDir;
 

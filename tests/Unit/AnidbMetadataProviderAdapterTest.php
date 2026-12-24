@@ -125,7 +125,11 @@ final class AnidbMetadataProviderAdapterTest extends TestCase
 
         /** @var list<string> $consulted */
         $consulted = [];
-        $container = $this->createMock(ContainerInterface::class);
+        // anidb-064: createStub, not createMock — the fake carries the two
+        // behaviors the code path uses (has/get callbacks below) and NO
+        // expectations; an expectation-less mock is exactly what the PHPUnit
+        // notice measured in the serial suite flags.
+        $container = $this->createStub(ContainerInterface::class);
         $container->method('has')
             ->willReturnCallback(
                 /** @param mixed $id */

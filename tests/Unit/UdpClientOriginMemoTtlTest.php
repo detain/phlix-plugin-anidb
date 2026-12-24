@@ -27,10 +27,10 @@ namespace Phlix\Anidb\Tests\Unit;
 
 use Phlix\Anidb\Udp\UdpClient;
 use Phlix\Anidb\Udp\UdpClientInterface;
-use PHPUnit\Framework\TestCase;
+use Phlix\Anidb\Tests\Support\SilentErrorLogTestCase;
 use RuntimeException;
 
-final class UdpClientOriginMemoTtlTest extends TestCase
+final class UdpClientOriginMemoTtlTest extends SilentErrorLogTestCase
 {
     /** @var string|false The ini error_log value as found, restored by tearDown(). */
     private string|false $originalErrorLog;

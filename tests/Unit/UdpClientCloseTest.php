@@ -14,7 +14,7 @@ use Phlix\Anidb\Udp\UdpClient;
 use Phlix\Anidb\Udp\UdpClientInterface;
 use Phlix\Anidb\Udp\UdpCoordinatorInterface;
 use Phlix\Anidb\Udp\WaiterInterface;
-use PHPUnit\Framework\TestCase;
+use Phlix\Anidb\Tests\Support\SilentErrorLogTestCase;
 use Psr\Log\LoggerInterface;
 use Psr\Log\LoggerTrait;
 
@@ -35,7 +35,7 @@ use Psr\Log\LoggerTrait;
  *
  * Nothing here touches the network: every leg runs on injected seams.
  */
-final class UdpClientCloseTest extends TestCase
+final class UdpClientCloseTest extends SilentErrorLogTestCase
 {
     /** @return LoggerInterface&object{messages: list<string>} */
     private static function captureLogger(): LoggerInterface

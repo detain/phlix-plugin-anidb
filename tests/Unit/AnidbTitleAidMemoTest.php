@@ -23,9 +23,9 @@ use Phlix\Anidb\TitleDump\TitleDumpManager;
 use Phlix\Anidb\Udp\UdpClient;
 use Phlix\Anidb\Udp\UdpClientInterface;
 use Phlix\Anidb\Udp\WaiterInterface;
-use PHPUnit\Framework\TestCase;
+use Phlix\Anidb\Tests\Support\SilentErrorLogTestCase;
 
-final class AnidbTitleAidMemoTest extends TestCase
+final class AnidbTitleAidMemoTest extends SilentErrorLogTestCase
 {
     private const AUTH_OK = '200 SESSIONKEY LOGIN ACCEPTED';
 

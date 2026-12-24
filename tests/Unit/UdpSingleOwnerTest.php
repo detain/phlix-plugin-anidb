@@ -18,11 +18,11 @@ use Phlix\Anidb\Udp\FileUdpCoordinator;
 use Phlix\Anidb\Udp\UdpClient;
 use Phlix\Anidb\Udp\UdpClientInterface;
 use Phlix\Anidb\Udp\WaiterInterface;
-use PHPUnit\Framework\TestCase;
+use Phlix\Anidb\Tests\Support\SilentErrorLogTestCase;
 use Psr\Log\LoggerInterface;
 use Psr\Log\LoggerTrait;
 
-final class UdpSingleOwnerTest extends TestCase
+final class UdpSingleOwnerTest extends SilentErrorLogTestCase
 {
     private const OWNER_FILE = 'anidb-udp-owner.lock';
     private const LEDGER_FILE = 'anidb-udp-ledger';

@@ -13,7 +13,7 @@ namespace Phlix\Anidb\Tests\Unit\TitleDump;
 use Phlix\Anidb\Tests\Unit\FakePacingClock;
 use Phlix\Anidb\TitleDump\TitleDumpIndexer;
 use Phlix\Anidb\TitleDump\TitleDumpManager;
-use PHPUnit\Framework\TestCase;
+use Phlix\Anidb\Tests\Support\SilentErrorLogTestCase;
 
 /**
  * Freshness re-entry for the resident-process title index
@@ -36,7 +36,7 @@ use PHPUnit\Framework\TestCase;
  * gone; a throttle that only a poke can release is a throttle no test can
  * honestly prove still ticks.
  */
-final class TitleDumpManagerFreshnessTest extends TestCase
+final class TitleDumpManagerFreshnessTest extends SilentErrorLogTestCase
 {
     private string $tmpDir;
 

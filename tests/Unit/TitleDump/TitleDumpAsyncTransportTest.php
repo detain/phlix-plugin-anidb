@@ -43,10 +43,10 @@ namespace Phlix\Anidb\Tests\Unit\TitleDump;
 use Phlix\Anidb\TitleDump\TitleDumpIndexer;
 use PHPUnit\Framework\Attributes\PreserveGlobalState;
 use PHPUnit\Framework\Attributes\RunInSeparateProcess;
-use PHPUnit\Framework\TestCase;
+use Phlix\Anidb\Tests\Support\SilentErrorLogTestCase;
 use RuntimeException;
 
-final class TitleDumpAsyncTransportTest extends TestCase
+final class TitleDumpAsyncTransportTest extends SilentErrorLogTestCase
 {
     private const FIXTURE_DAT = <<<'DAT'
 # aid|type|lang|title

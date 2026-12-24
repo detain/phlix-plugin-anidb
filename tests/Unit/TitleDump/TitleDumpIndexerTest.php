@@ -13,7 +13,7 @@ namespace Phlix\Anidb\Tests\Unit\TitleDump;
 use Phlix\Anidb\AnimeResponseParser;
 use Phlix\Anidb\TitleDump\TitleDumpIndexer;
 use Phlix\Anidb\TitleDump\TitleDumpManager;
-use PHPUnit\Framework\TestCase;
+use Phlix\Anidb\Tests\Support\SilentErrorLogTestCase;
 use PHPUnit\Framework\Attributes\DataProvider;
 
 /**
@@ -21,7 +21,7 @@ use PHPUnit\Framework\Attributes\DataProvider;
  *
  * Covers parsing of anime-titles.dat.gz format, index building, and mtime guard.
  */
-final class TitleDumpIndexerTest extends TestCase
+final class TitleDumpIndexerTest extends SilentErrorLogTestCase
 {
     /**
      * Sample anime-titles.dat content (uncompressed).

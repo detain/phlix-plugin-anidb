@@ -16,7 +16,7 @@ use Phlix\Anidb\TitleDump\TitleDumpIndexer;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\PreserveGlobalState;
 use PHPUnit\Framework\Attributes\RunInSeparateProcess;
-use PHPUnit\Framework\TestCase;
+use Phlix\Anidb\Tests\Support\SilentErrorLogTestCase;
 use Workerman\Timer;
 use Workerman\Worker;
 
@@ -52,7 +52,7 @@ use Workerman\Worker;
  * double for the latter lives in this file, because the SM-0.3a fixture predates
  * it and is outside this lane's editable paths.
  */
-final class TitleDumpIndexerSchedulingTest extends TestCase
+final class TitleDumpIndexerSchedulingTest extends SilentErrorLogTestCase
 {
     private const FIXTURE_DAT = "1|main|x-jat|Bokura no Leader\n2|main|x-jat|Utena\n";
 
@@ -299,7 +299,7 @@ final class TitleDumpIndexerSchedulingTest extends TestCase
         $this->assertFileExists($log, 'the guard refused silently — an operator cannot see why');
 
         $lines = array_values(array_filter(
-            (array) file($log),
+            (array) (is_file($log) ? file($log) : []),
             static fn (string $line): bool => str_contains($line, 'TitleDumpIndexer: REFUSING'),
         ));
 
@@ -893,7 +893,7 @@ final class TitleDumpIndexerSchedulingTest extends TestCase
         );
 
         $lines = array_values(array_filter(
-            (array) file($log),
+            (array) (is_file($log) ? file($log) : []),
             static fn (string $line): bool => str_contains($line, 'deferred download attempt threw RuntimeException'),
         ));
         $this->assertCount(1, $lines, 'the absorbed throw was not logged with its class and message');
@@ -923,7 +923,7 @@ final class TitleDumpIndexerSchedulingTest extends TestCase
         $this->assertFileExists($dir . '/title_index.download.lock');
 
         $lines = array_values(array_filter(
-            (array) file($log),
+            (array) (is_file($log) ? file($log) : []),
             static fn (string $line): bool => str_contains($line, 'deferred download attempt threw RuntimeException'),
         ));
         $this->assertCount(1, $lines);
@@ -1006,7 +1006,7 @@ final class TitleDumpIndexerSchedulingTest extends TestCase
         );
 
         $lines = array_values(array_filter(
-            (array) file($log),
+            (array) (is_file($log) ? file($log) : []),
             static fn (string $line): bool => str_contains($line, 'TitleDumpIndexer: RELEASE-SKIPPED'),
         ));
         $this->assertCount(1, $lines, 'the skipped unlink was left silent');
@@ -1044,7 +1044,7 @@ final class TitleDumpIndexerSchedulingTest extends TestCase
         $this->assertFileDoesNotExist($marker, 'the reclaimed claim was not released under its captured token');
 
         $strays = array_values(array_filter(
-            (array) file($log),
+            (array) (is_file($log) ? file($log) : []),
             static fn (string $line): bool => str_contains($line, 'TitleDumpIndexer: RELEASE-'),
         ));
         $this->assertSame([], $strays, 'the reclaim arm left the release without an ownership proof');

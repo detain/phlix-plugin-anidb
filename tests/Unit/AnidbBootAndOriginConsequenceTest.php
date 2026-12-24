@@ -12,10 +12,10 @@ namespace Phlix\Anidb\Tests\Unit;
 
 use Phlix\Anidb\AnidbMetadataProvider;
 use Phlix\Anidb\TitleDump\TitleDumpManager;
+use Phlix\Anidb\Tests\Support\SilentErrorLogTestCase;
 use Phlix\Anidb\Udp\UdpClient;
 use Phlix\Anidb\Udp\UdpClientInterface;
 use Phlix\Anidb\Udp\WaiterInterface;
-use PHPUnit\Framework\TestCase;
 use Psr\Container\ContainerInterface;
 
 /**
@@ -26,7 +26,7 @@ use Psr\Container\ContainerInterface;
  * the 506-retry key-strip bug, the wrong poster CDN host, and a blocking HTTP
  * fallback in place of the cooperative-wait Workerman\Http\Client.
  */
-final class AnidbBootAndOriginConsequenceTest extends TestCase
+final class AnidbBootAndOriginConsequenceTest extends SilentErrorLogTestCase
 {
     private const SETTINGS = [
         'username' => 'testuser',

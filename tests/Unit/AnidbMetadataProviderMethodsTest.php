@@ -12,17 +12,17 @@ namespace Phlix\Anidb\Tests\Unit;
 
 use Phlix\Anidb\AnidbMetadataProvider;
 use Phlix\Anidb\Dto\AnimeDto;
+use Phlix\Anidb\Tests\Support\SilentErrorLogTestCase;
 use Phlix\Anidb\Udp\UdpClient;
 use Phlix\Anidb\Udp\UdpClientInterface;
 use Phlix\Anidb\Udp\UdpCoordinatorInterface;
 use Phlix\Anidb\Udp\WaiterInterface;
-use PHPUnit\Framework\TestCase;
 use PHPUnit\Framework\Attributes\DataProvider;
 
 /**
  * Additional tests for AnidbMetadataProvider methods.
  */
-final class AnidbMetadataProviderMethodsTest extends TestCase
+final class AnidbMetadataProviderMethodsTest extends SilentErrorLogTestCase
 {
     #[DataProvider('mapTypeProvider')]
     public function test_map_type_normalizes_type_strings(string $input, ?string $expected): void

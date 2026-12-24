@@ -38,6 +38,16 @@ use Psr\Log\LoggerInterface;
  *   next A record), so a silent edge or a stale allowlist costs one heal per
  *   streak instead of a full hourly TTL of 10 s budgets
  * - Keep-alive pings to maintain the session
+ * - In-flight serialization (phlix-anidb-001, S-anidb-001): the transport is
+ *   single-outstanding by construction — one socket, one cipher, one session
+ *   key, and lastReplyHost()/lastReplyPort() memos describing only the most
+ *   recent received datagram — so a second exchange entering while one is
+ *   pending in this process (the host runs request handlers in Fibers on a
+ *   per-worker singleton provider) is DECLINED, never interleaved: sendCommand()
+ *   returns null exactly like the non-owner contract, authenticate() names the
+ *   refusal, and the courtesy LOGOUT is skipped. The guard is set before the
+ *   exchange's first yield and cleared in a finally; the 506 re-auth recursion
+ *   runs under the same acquisition (one logical exchange, one guard hold).
  *
  * This class is the "high-level" UDP client that sits above the raw
  * {@see UdpClientInterface} transport seam. It adds:
@@ -230,6 +240,23 @@ final class UdpClient
         'username' => 'AniDB Username',
         'api_key' => 'AniDB UDP API Key',
     ];
+
+    /**
+     * Whether a whole UDP exchange is currently in flight on this client
+     * (phlix-anidb-001, S-anidb-001).
+     *
+     * The host runs request handlers in Fibers against one per-worker
+     * provider singleton, so two fibers can enter sendCommand()/
+     * authenticate() on this same object while an earlier exchange is parked
+     * at the flood wait or mid-wire in the transport's reply budget. The
+     * transport is single-outstanding: the second entrant would drain the
+     * first one's reply as a stale frame, origin-validate it against the
+     * other command's lastReplyHost/Port memo, and cross-write the cipher and
+     * session key mid-ladder. This flag serializes whole logical exchanges —
+     * set at entry before the first yield, cleared in a finally, and re-entrant
+     * for the internal 506 re-auth/retry legs, which are the SAME exchange.
+     */
+    private bool $exchangeInFlight = false;
 
     /**
      * Active AniDB session key (null if not authenticated).
@@ -604,10 +631,44 @@ final class UdpClient
      * @param int    $retryCount Tracks recursion depth for 506 re-auth retries (max 3).
      *
      * @return string|null Response string or null on timeout, invalid reply
-     *                      origin, or while an AUTH-refusal cooldown window is
-     *                      running (phlix-anidb-009).
+     *                      origin, while an AUTH-refusal cooldown window is
+     *                      running (phlix-anidb-009), or while another
+     *                      exchange is in flight on this client
+     *                      (phlix-anidb-001 — the same degrade contract the
+     *                      non-owner posture already gives callers).
      */
     public function sendCommand(string $command, int $retryCount = 0): ?string
+    {
+        // phlix-anidb-001 (S-anidb-001): the guard is taken BEFORE anything
+        // can yield (the flood wait, the transport reply budget) — a second
+        // Fiber arriving mid-exchange returns null without touching the
+        // socket, the ledger or the waiter: exactly the non-owner degrade.
+        if ($this->exchangeInFlight) {
+            return null;
+        }
+        $this->exchangeInFlight = true;
+
+        try {
+            return $this->runCommand($command, $retryCount);
+        } finally {
+            // The finally belt: a thrown ladder must not strand the guard,
+            // or one failed exchange would wedge the session single forever.
+            $this->exchangeInFlight = false;
+        }
+    }
+
+    /**
+     * The sendCommand() body, running under the caller's guard acquisition.
+     *
+     * Private legs reached here (lazy AUTH, keep-alive PING, the command
+     * itself, the 506 re-auth recursion) all belong to the SAME logical
+     * exchange and must never re-acquire — re-entering through the public
+     * methods would self-block against the guard this exchange holds.
+     *
+     * @param string $command   The command to send (without session key).
+     * @param int    $retryCount Tracks recursion depth for 506 re-auth retries (max 3).
+     */
+    private function runCommand(string $command, int $retryCount): ?string
     {
         // phlix-anidb-009: an AUTH-refusal cooldown suspends all sending. The
         // caller sees the same null degrade contract as a non-owner (offline
@@ -623,8 +684,10 @@ final class UdpClient
         }
 
         // Lazy AUTH: authenticate on first command if not yet authenticated.
+        // (runAuthenticate, not the public authenticate(): this exchange
+        // already holds the in-flight guard — phlix-anidb-001.)
         if ($this->sessionKey === null) {
-            $this->authenticate();
+            $this->runAuthenticate();
         }
 
         // Attach session key
@@ -660,13 +723,15 @@ final class UdpClient
                     'AniDB session expired: re-authentication failed after 3 retries'
                 );
             }
-            $this->authenticate();
+            $this->runAuthenticate();
             // Retry with the ORIGINAL command (which carries no session key);
-            // sendCommand() re-appends the freshly-minted key. NB: authenticate()
+            // runCommand() re-appends the freshly-minted key. NB: authenticate()
             // has already replaced $this->sessionKey, so str_replace()-ing the
             // NEW key out of $fullCommand (which still holds the OLD key) stripped
             // the wrong key and left a stale &s= in the retried command.
-            $result = $this->sendCommand($command, $retryCount + 1);
+            // (Private recursion, not sendCommand(): the 506 rebuild is the
+            // same logical exchange, one guard hold — phlix-anidb-001.)
+            $result = $this->runCommand($command, $retryCount + 1);
         }
 
         return $result;
@@ -694,11 +759,44 @@ final class UdpClient
      *
      * @return void
      *
+     * @throws \RuntimeException If credentials are unusable, AUTH fails, the
+     *                           call lands inside a running AUTH-refusal
+     *                           cooldown window (phlix-anidb-009), or another
+     *                           exchange is in flight on this client
+     *                           (phlix-anidb-001 — a concurrent ladder would
+     *                           cross-write cipherKey/sessionKey).
+     */
+    public function authenticate(): void
+    {
+        // phlix-anidb-001 (S-anidb-001): the ladder mutates transport cipher
+        // state and the session key — two interleaved cold ladders corrupt
+        // both. Reaching authenticate() while an exchange is pending is
+        // refused by name; unlike sendCommand()'s silent-null degrade this
+        // public entry has a throw channel, and a caller that treats AUTH as
+        // a hard step must learn WHY it did not run.
+        if ($this->exchangeInFlight) {
+            throw new \RuntimeException(
+                'AniDB AUTH refused: another UDP exchange is in flight on this client'
+                . ' (the transport is single-outstanding)'
+            );
+        }
+        $this->exchangeInFlight = true;
+
+        try {
+            $this->runAuthenticate();
+        } finally {
+            $this->exchangeInFlight = false;
+        }
+    }
+
+    /**
+     * The authenticate() ladder, running under the caller's guard acquisition.
+     *
      * @throws \RuntimeException If credentials are unusable, AUTH fails, or the
      *                           call lands inside a running AUTH-refusal
      *                           cooldown window (phlix-anidb-009).
      */
-    public function authenticate(): void
+    private function runAuthenticate(): void
     {
         // phlix-anidb-009: the cooldown covers the ladder itself, not just
         // commands — reaching for authenticate() inside a window is the exact
@@ -903,7 +1001,24 @@ final class UdpClient
             return;
         }
 
-        $this->udpSend('LOGOUT s=' . $this->sessionKey, self::LOGOUT_FLOOD_BUDGET_SEC);
+        // phlix-anidb-001: LOGOUT rides the same socket, so it takes the same
+        // guard. A pending exchange declines the courtesy packet exactly like
+        // the phlix-anidb-050 flood budget does — nothing leaves the socket,
+        // the session is merely cleared locally.
+        if ($this->exchangeInFlight) {
+            $this->sessionKey = null;
+            $this->lastActivityTime = null;
+
+            return;
+        }
+        $this->exchangeInFlight = true;
+
+        try {
+            $this->udpSend('LOGOUT s=' . $this->sessionKey, self::LOGOUT_FLOOD_BUDGET_SEC);
+        } finally {
+            $this->exchangeInFlight = false;
+        }
+
         $this->sessionKey = null;
         $this->lastActivityTime = null;
     }

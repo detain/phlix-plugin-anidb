@@ -5,6 +5,8 @@
  * Fail-closed election + cached negatives (phlix-anidb-017, phlix-anidb-047).
  * Control-file creation modes (phlix-anidb-045).
  * Read-side symlink refusal on both control files (S-anidb-023).
+ * Pid guard on fork-inherited handles + lock-swap split-brain detection with
+ * upstream transportOpen clearing (S-anidb-005 / anidb-006, anidb-007).
  *
  * @copyright 2026 Joe Huss <detain@interserver.net>
  * @license   MIT
@@ -857,6 +859,193 @@ final class UdpSingleOwnerTest extends SilentErrorLogTestCase
     }
 
     /**
+     * S-anidb-005 (anidb-006) conviction: a fork-inherited ownerHandle is a
+     * carry-over, not an election win — the kernel flock rides the shared fd,
+     * so the parent's lock makes every child self-declare owner and fan out
+     * source ports (the AniDB ban pattern). The pid stamp catches it: a
+     * mismatch closes the inherited handle, clears the flag, and re-stands
+     * for election like any other contender. Red at the parent on every
+     * assertion: "ownerHandle !== null" self-passed without consulting pid.
+     */
+    public function test_fork_inherited_owner_handle_is_closed_and_election_re_attempted(): void
+    {
+        $lock = $this->dir . '/' . self::OWNER_FILE;
+        $parent = new FileUdpCoordinator($this->dir);
+        $this->assertTrue($parent->tryBecomeOwner());
+
+        // Simulate the fork: a child coordinator whose object state carries
+        // the handle property (as a forked copy would) but a foreign pid
+        // stamp. The inherited fd is its own open here, but the parent's
+        // flock on the same inode still bars a fresh acquisition.
+        $child = new FileUdpCoordinator($this->dir);
+        $inherited = fopen($lock, 'c');
+        $this->assertNotFalse($inherited);
+        (new \ReflectionProperty(FileUdpCoordinator::class, 'ownerHandle'))->setValue($child, $inherited);
+        (new \ReflectionProperty(FileUdpCoordinator::class, 'ownerPid'))->setValue($child, getmypid() + 1);
+
+        $this->assertFalse($child->tryBecomeOwner(), 'a pid-mismatched carry-over must not self-declare owner');
+        $this->assertFalse($child->isOwner(), 'the carry-over clears the flag before the re-attempt');
+        $this->assertNull(
+            (new \ReflectionProperty(FileUdpCoordinator::class, 'ownerHandle'))->getValue($child),
+            'the inherited handle must be closed and cleared, not kept',
+        );
+        $this->assertNotNull(
+            (new \ReflectionProperty(FileUdpCoordinator::class, 'ownerHandle'))->getValue($parent),
+            'the parent keeps its own lock through the child\'s discard',
+        );
+        $this->assertNotNull(
+            (new \ReflectionProperty(FileUdpCoordinator::class, 'observerHandle'))->getValue($child),
+            'the re-attempt parked the child as observer: it re-stood for election',
+        );
+
+        $parent->release();
+        $this->assertTrue($child->tryBecomeOwner(), 'the child wins the re-elected lock once the parent releases');
+        $this->assertSame(
+            getmypid(),
+            (int) (new \ReflectionProperty(FileUdpCoordinator::class, 'ownerPid'))->getValue($child),
+            'the re-won ownership is stamped with the electing pid',
+        );
+        $child->release();
+    }
+
+    /**
+     * S-anidb-005 (anidb-006, second half): release() is the teardown point,
+     * so the parked observer handle must be fclosed there too — the parent
+     * left it open until destruct, leaking an fd per losing worker across
+     * every coordinator rebuild (reconfigure, retired sessions).
+     */
+    public function test_release_closes_the_parked_observer_handle(): void
+    {
+        $a = new FileUdpCoordinator($this->dir);
+        $b = new FileUdpCoordinator($this->dir);
+        $this->assertTrue($a->tryBecomeOwner());
+        $this->assertFalse($b->tryBecomeOwner()); // observer parked on the lock inode
+
+        $this->assertNotNull(
+            (new \ReflectionProperty(FileUdpCoordinator::class, 'observerHandle'))->getValue($b),
+            'the losing probe parked an observer handle',
+        );
+
+        $b->release();
+        $this->assertNull(
+            (new \ReflectionProperty(FileUdpCoordinator::class, 'observerHandle'))->getValue($b),
+            'release() must close the parked observer, not leak it to destruct',
+        );
+
+        // Closing the observer must not strand the worker: a fresh probe
+        // still elects it once the lock frees.
+        $a->release();
+        $this->assertTrue($b->tryBecomeOwner(), 'the worker re-probes the path after its observer was closed');
+        $b->release();
+    }
+
+    /**
+     * S-anidb-005 (anidb-007) conviction: with the lock file swept or replaced
+     * underneath it (systemd-tmpfiles over a temp-dir cache, rm -rf operator
+     * recovery), the original owner still self-passed tryBecomeOwner() while
+     * a fresh elector won the NEW inode — two owners, sliding bind window,
+     * nothing logged. The owner path now re-validates path identity (stat vs
+     * fstat dev/ino), throttled to one check per packet interval, and on
+     * mismatch demotes self and names it once. Red at the parent on the
+     * post-swap assertions: the self-pass never looked at the path.
+     */
+    public function test_owner_demotes_when_the_lock_path_is_replaced_underneath(): void
+    {
+        $lock = $this->dir . '/' . self::OWNER_FILE;
+        $now = 1000.0;
+        $clock = static function () use (&$now): float {
+            return $now;
+        };
+
+        $owner = new FileUdpCoordinator($this->dir, $clock);
+        $this->assertTrue($owner->tryBecomeOwner());
+
+        rename($lock, $lock . '.orphan');       // the owned inode leaves the path, still flocked
+        file_put_contents($lock, '');           // a replacement inode at the path, unlocked
+        clearstatcache();
+
+        $now = 1000.5; // inside the throttle window: no re-check is due yet
+        $this->assertTrue($owner->tryBecomeOwner(), 'identity revalidation is throttled to one check per packet interval');
+
+        $fresh = new FileUdpCoordinator($this->dir);
+        $this->assertTrue($fresh->tryBecomeOwner(), 'a fresh worker wins election on the replacement inode');
+
+        $log = $this->dir . '/split-brain.log';
+        $prev = ini_set('error_log', $log);
+        try {
+            $now = 1004.1; // past OWNER_LOCK_REPROBE_SEC: the re-check is due
+            $this->assertFalse($owner->tryBecomeOwner(), 'the swept owner must demote instead of self-passing beside a fresh elector');
+            $this->assertFalse($owner->isOwner(), 'demotion clears the ownership flag');
+
+            $logged = (string) file_get_contents($log);
+            $this->assertStringContainsString('split-brain', $logged);
+            $this->assertSame(1, substr_count($logged, 'split-brain'), 'the demotion is named once per process');
+
+            $fresh->release();
+            $now = 1008.3;
+            $this->assertTrue($owner->tryBecomeOwner(), 'the demoted owner re-stands for election and wins the current path once it frees');
+        } finally {
+            ini_set('error_log', (string) $prev);
+        }
+
+        $owner->release();
+    }
+
+    /**
+     * S-anidb-005 upstream leg: when the coordinator refuses a client whose
+     * transport is still stamped open — a fork carry-over or a split-brain
+     * demotion just took ownership away — the bound socket must not outlive
+     * the lost election. ensureOwnership() closes the transport best-effort
+     * and clears transportOpen regardless, so a later re-win re-binds and the
+     * source-port law holds end to end. Red at the parent: the refusal
+     * returned false with the stamp (and the socket) left open.
+     */
+    public function test_ownership_demotion_closes_the_client_transport(): void
+    {
+        $lock = $this->dir . '/' . self::OWNER_FILE;
+        $now = 1000.0;
+        $clock = static function () use (&$now): float {
+            return $now;
+        };
+
+        $coordinator = new FileUdpCoordinator($this->dir, $clock);
+        $transport = new CountingTransport();
+        $client = new UdpClient(
+            ['username' => 'u', 'api_key' => 'k'],
+            $transport,
+            new NoWaitWaiter(),
+            null,
+            null,
+            $coordinator,
+        );
+
+        $this->assertTrue($client->ensureOwnership());
+        $this->assertSame(1, $transport->opens);
+
+        // Swap the lock underneath the owner and let a fresh elector take the
+        // replacement inode (the anidb-007 split-brain shape).
+        rename($lock, $lock . '.orphan');
+        file_put_contents($lock, '');
+        clearstatcache();
+        $fresh = new FileUdpCoordinator($this->dir);
+        $this->assertTrue($fresh->tryBecomeOwner());
+
+        $now = 1004.1;
+        $this->assertFalse($client->ensureOwnership(), 'the demoted owner must be refused');
+        $this->assertSame(1, $transport->closes, 'the refusal must close the transport the lost election no longer owns');
+        $this->assertFalse(
+            (new \ReflectionProperty(UdpClient::class, 'transportOpen'))->getValue($client),
+            'the transportOpen stamp must clear upstream of the demoted coordinator',
+        );
+
+        $fresh->release();
+        $now = 1008.3;
+        $this->assertTrue($client->ensureOwnership(), 'a re-elected owner re-binds through the cleared stamp');
+        $this->assertSame(2, $transport->opens, 'the transport opens once per ownership, again after the heal');
+        $client->close();
+    }
+
+    /**
      * Spawn a decoy PROCESS (not a same-process handle: production wedges are
      * cross-process flocks) that takes the ledger's LOCK_EX, signals ready,
      * and holds for $holdUs microseconds. The handle stays opaque: PHP 8.5
@@ -919,6 +1108,7 @@ final class CountingTransport implements UdpClientInterface
 {
     public int $opens = 0;
     public int $sends = 0;
+    public int $closes = 0;
 
     public function open(): void
     {
@@ -934,6 +1124,7 @@ final class CountingTransport implements UdpClientInterface
 
     public function close(): void
     {
+        $this->closes++;
     }
 
     public function lastReplyHost(): ?string

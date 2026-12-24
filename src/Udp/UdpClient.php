@@ -570,6 +570,23 @@ final class UdpClient
         }
 
         if (!$this->coordinator->tryBecomeOwner()) {
+            if ($this->transportOpen) {
+                // S-anidb-005 (anidb-006/007): the coordinator refused a
+                // process whose transport is still stamped open — a fork
+                // carry-over guard or a split-brain demotion just took
+                // ownership away upstream. A bound socket must not outlive
+                // the lost election (the source port is exactly what the
+                // single-owner law protects): close it best-effort and
+                // clear the stamp regardless, so a later re-win re-binds.
+                try {
+                    $this->transport->close();
+                } catch (\Throwable) {
+                    // Teardown is belt-and-suspenders: the clear below is
+                    // the load-bearing arm.
+                }
+                $this->transportOpen = false;
+            }
+
             return false;
         }
 

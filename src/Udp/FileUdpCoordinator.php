@@ -23,6 +23,15 @@ use Psr\Log\LoggerInterface;
  *   owns the socket and sends are refused. Degrading to "standalone owner"
  *   — the old behaviour — turned every worker into an owner at once: ~14
  *   processes, 14 source ports, exactly the multi-port pattern AniDB bans.
+ *   Ownership is stamped with the winning pid (anidb-006): a fork-inherited
+ *   handle shares the parent's flock through the inherited fd, so a pid
+ *   mismatch fails the guard — the child closes the handle and re-stands for
+ *   election like any other contender. The owner path additionally
+ *   re-validates path identity once per packet interval (anidb-007, the same
+ *   dev/ino law promoteObserver() applies on the other side): when a sweep or
+ *   replacement moves the lock off the owned inode, the stale owner demotes
+ *   itself, names the split-brain once, and re-probes instead of self-passing
+ *   beside a fresh elector.
  * - Cached negatives (phlix-anidb-047): a worker that loses the flock parks
  *   its open handle as an OBSERVER and re-checks it with a single flock()
  *   call per attempt (promotion also verifies the path still names the
@@ -143,6 +152,24 @@ final class FileUdpCoordinator implements UdpCoordinatorInterface
      */
     private float $degradedReprobeNotBefore = 0.0;
 
+    /**
+     * PID stamped when ownership was won (anidb-006). Ownership is
+     * per-process, but the handle property survives fork and the kernel
+     * flock rides the inherited fd — a process that finds this stamped with
+     * someone else's pid holds a carry-over, not an election win.
+     */
+    private ?int $ownerPid = null;
+
+    /**
+     * Clock reading of the last owner-side path-identity revalidation
+     * (anidb-007); 0.0 before the first check. Throttled to one packet
+     * interval — no send may legally happen faster than that anyway.
+     */
+    private float $ownerIdentityCheckedAt = 0.0;
+
+    /** True once the split-brain demotion notice has been logged (log-once, degraded idiom). */
+    private bool $splitBrainLogged = false;
+
     /** @var callable(): float */
     private $clock;
 
@@ -197,8 +224,31 @@ final class FileUdpCoordinator implements UdpCoordinatorInterface
 
     public function tryBecomeOwner(): bool
     {
+        // anidb-006: the handle property survives fork and the kernel flock
+        // rides the inherited fd, so "ownerHandle !== null" alone does NOT
+        // prove this process won the election. A handle stamped with another
+        // pid is a carry-over: close it, clear the flag, and re-stand for
+        // election like any other contender.
+        if ($this->ownerHandle !== null && $this->ownerPid !== (int) getmypid()) {
+            fclose($this->ownerHandle);
+            $this->ownerHandle = null;
+            $this->ownerPid = null;
+        }
+
         if ($this->ownerHandle !== null) {
-            return true;
+            if (!$this->ownerPathIdentityStale()) {
+                return true;
+            }
+
+            // anidb-007: the lock path no longer names the inode this handle
+            // flocked — a sweep or replacement put a fresh elector in play
+            // beside us. Demote self, name it once, and fall through to a
+            // re-attempt against the current path instead of silently
+            // self-passing as one of two owners.
+            fclose($this->ownerHandle);
+            $this->ownerHandle = null;
+            $this->ownerPid = null;
+            $this->logSplitBrainOnce();
         }
 
         if ($this->observerHandle !== null) {
@@ -410,6 +460,8 @@ final class FileUdpCoordinator implements UdpCoordinatorInterface
         }
 
         $this->ownerHandle = $handle;
+        $this->ownerPid = (int) getmypid();
+        $this->ownerIdentityCheckedAt = ($this->clock)();
 
         return true;
     }
@@ -443,8 +495,60 @@ final class FileUdpCoordinator implements UdpCoordinatorInterface
 
         $this->ownerHandle = $observer;
         $this->observerHandle = null;
+        $this->ownerPid = (int) getmypid();
+        $this->ownerIdentityCheckedAt = ($this->clock)();
 
         return true;
+    }
+
+    /**
+     * Throttled owner-side revalidation (anidb-007): stat the lock path and
+     * fstat the held handle, compare dev/ino — the same path-identity law
+     * promoteObserver() applies on the other side of the election. Runs at
+     * most once per packet interval ({@see self::OWNER_LOCK_REPROBE_SEC}): no
+     * send may legally outpace that anyway, so a faster check buys detection
+     * nobody can observe. Returns true only when the path names a different
+     * inode than the owned handle (or either stat fails — an owner that
+     * cannot prove its lock stands is not one).
+     */
+    private function ownerPathIdentityStale(): bool
+    {
+        $now = ($this->clock)();
+        if ($now < $this->ownerIdentityCheckedAt + self::OWNER_LOCK_REPROBE_SEC) {
+            return false;
+        }
+        $this->ownerIdentityCheckedAt = $now;
+
+        $handle = $this->ownerHandle;
+        if ($handle === null) {
+            return false;
+        }
+
+        $path = @stat($this->dir . '/' . self::OWNER_FILE);
+        $open = fstat($handle);
+
+        return $path === false || $open === false
+            || $path['dev'] !== $open['dev']
+            || $path['ino'] !== $open['ino'];
+    }
+
+    /**
+     * Split-brain demotion notice, named once per process (log-once, as for
+     * the degraded lock): two self-declared owners is the multi-port pattern
+     * the election exists to prevent, and an operator needs to know a sweep
+     * or manual replacement of the lock file triggered one.
+     */
+    private function logSplitBrainOnce(): void
+    {
+        if ($this->splitBrainLogged) {
+            return;
+        }
+        $this->splitBrainLogged = true;
+
+        $this->logNotice('AniDB UDP: owner lock in "' . $this->dir
+            . '" was replaced underneath this owner (the lock path no longer names the owned inode);'
+            . ' demoting self and re-standing for election against the current path — split-brain'
+            . ' with a fresh elector ends here (named once per process).');
     }
 
     /**
@@ -564,12 +668,20 @@ final class FileUdpCoordinator implements UdpCoordinatorInterface
 
     public function release(): void
     {
+        // anidb-006: the parked observer handle used to leak open until
+        // destruct — release() is the teardown point, so it closes here too.
+        if ($this->observerHandle !== null) {
+            fclose($this->observerHandle);
+            $this->observerHandle = null;
+        }
+
         if ($this->ownerHandle === null) {
             return;
         }
         flock($this->ownerHandle, LOCK_UN);
         fclose($this->ownerHandle);
         $this->ownerHandle = null;
+        $this->ownerPid = null;
     }
 
     public function __destruct()

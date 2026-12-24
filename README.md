@@ -194,12 +194,20 @@ worker's one-shot `Workerman\Timer` first, else `Revolt\EventLoop` when present
 `SocketUdpClient` waits for AniDB replies with non-blocking `socket_select()`
 polls that yield between polls. A silent AniDB therefore never parks the worker
 for the 10 s budget or the flood-protection reservation when the lookup runs inside
-a Fiber (Workerman 5 request handlers do): the reply is polled in yielding slices,
+a Fiber: the reply is polled in yielding slices,
 and pacing waits are taken through the waiter seam in chunks of at most one 4 s
 flood interval, so neither a silent server nor a throttled sender parks the worker
-beyond one chunk. Outside a Fiber (plain CLI, unit
-tests) there is no loop to yield to, so the wait is a bounded blocking
-select/`usleep`. Hosts can inject their own `WaiterInterface` /
+beyond one chunk. The blocking case is a **pumped loop without a Fiber**: a
+resident worker whose loop pumps but calls the provider from a plain (non-Fiber)
+callback has nothing to suspend, so every wait degrades to a bounded blocking
+select/`usleep` that parks the whole worker — the waiter names that posture once
+in the error log (a blocking wait chosen inside a pumping loop, and `canYield()`
+false while the loop pumps) instead of failing silently. A plain CLI or unit-test
+process has no pumping loop at all: that is the legitimate degrade and stays
+silent. Loop discovery is lazy, never latched at construction — a waiter built
+before the host loop starts pumping (DI warm-up, a boot-time provider handed
+across fork) re-detects on the next `canYield()`/`wait()` and self-heals.
+Hosts can inject their own `WaiterInterface` /
 `CooperativeWaiterInterface`; `ProductionWaiter` is the explicit blocking
 choice for dedicated UDP workers.
 

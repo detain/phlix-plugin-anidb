@@ -21,9 +21,9 @@ cooperative and pinned by seam tests.
 | Piece | Behaviour |
 |-------|-----------|
 | `Udp\CooperativeWaiter` (default) | Inside a Fiber, suspends the Fiber and resumes it from the event loop; the worker serves other requests meanwhile |
-| Loop discovery | Never a declared dependency. Prefers the loop actually pumping this process (phlix-anidb-038): a running Workerman worker first (`Workerman\Worker::$globalEvent` set), using `Workerman\Timer::add($s, $resume, [], false)` (one-shot: the 4th argument defaults to persistent = true) + `Fiber::suspend()`; else `Revolt\EventLoop` (`getSuspension()` + `delay()`) when present; else none. The old "`Workerman\Timer` class exists" arm is retired (S-anidb-11): `Timer::add` throws outside a running Workerman environment, and a loop merely installed is not a loop that runs |
+| Loop discovery | Never a declared dependency. Prefers the loop actually pumping this process (phlix-anidb-038): a running Workerman worker first (`Workerman\Worker::$globalEvent` set), using `Workerman\Timer::add($s, $resume, [], false)` (one-shot: the 4th argument defaults to persistent = true) + `Fiber::suspend()`; else `Revolt\EventLoop` (`getSuspension()` + `delay()`) when present; else none. The old "`Workerman\Timer` class exists" arm is retired (S-anidb-11): `Timer::add` throws outside a running Workerman environment, and a loop merely installed is not a loop that runs. Discovery is LAZY and never latched at construction (phlix-anidb-004): while the blocking arm is selected, the next `canYield()`/`wait()` re-runs it and a success is cached, so a waiter built pre-loop (DI warm-up, a boot-time provider handed across fork) self-heals once the host loop starts pumping |
 | Host injection | `new CooperativeWaiter($closure)` accepts a host-supplied "suspend the current Fiber for N seconds" closure, bypassing discovery |
-| No loop reachable (CLI, tests, a dedicated blocking worker, or outside a Fiber) | Bounded `usleep` (<= 5 s) and `canYield()` reports `false` |
+| No loop reachable (CLI, tests, a dedicated blocking worker, or outside a Fiber) | Bounded `usleep` (<= 5 s) and `canYield()` reports `false`. **The blocking case is a pumped loop without a Fiber**: a resident worker whose loop pumps but whose call site is a plain callback has nothing to suspend, so the whole worker parks on every wait and every reply select. That posture is named once per instance in the error log (phlix-anidb-003) — one line for a blocking wait chosen inside a pumping loop, one for `canYield()` false while the loop pumps — instead of failing silently; a CLI/test process, where no loop pumps, is the legitimate degrade and stays silent |
 | `Udp\SocketUdpClient::send()` | Polls the reply with non-blocking `socket_select()` and yields to the waiter between empty polls, instead of one 10 s blocking select; when `canYield()` is false it keeps the blocking-select path |
 | `Udp\ProductionWaiter` | Remains as the explicit blocking choice (CLI / tests) |
 
@@ -46,7 +46,12 @@ non-blocking seams (breaks every host that has not been taught to inject), and
   a pumping Workerman wins over Revolt when both exist (phlix-anidb-038),
   while Revolt wins when both classes exist but Workerman is not pumping
   (S-anidb-11); the Workerman closure is a no-op outside a Fiber; with neither
-  present the waiter degrades to the bounded blocking fallback.
+  present the waiter degrades to the bounded blocking fallback; an instance
+  built while nothing pumps self-heals once the loop starts pumping — once via
+  `canYield()` and once driven through `wait()` alone (phlix-anidb-004); a
+  blocking wait inside a pumping loop and `canYield()` false inside a pumping
+  loop are each named in the log exactly once, never per call, while a plain
+  CLI blocking fallback writes no log line at all (phlix-anidb-003).
 
 ## Interaction with ANI-S23
 

@@ -225,4 +225,187 @@ final class CooperativeWaiterAutodetectTest extends TestCase
         $this->assertFalse($result, 'inside a Fiber but with no loop, still not able to yield');
         $this->assertTrue($fiber->isTerminated(), 'the bounded usleep fallback returns');
     }
+
+    /**
+     * phlix-anidb-004 (S-anidb-003): loop discovery must NOT latch at
+     * construction. A provider (and its default waiter) is legally built
+     * pre-loop — DI warm-up, master-side boot load handed across fork — so
+     * while the blocking arm is selected the next canYield()/wait() re-runs
+     * discovery; a successful detection is cached. An instance built before
+     * the loop pumps self-heals the moment the loop starts pumping.
+     */
+    #[RunInSeparateProcess]
+    #[PreserveGlobalState(false)]
+    public function test_instance_built_pre_loop_self_heals_once_the_loop_pumps(): void
+    {
+        require_once self::FIXTURES . 'WorkermanTimerSpy.php';
+        \Workerman\Timer::reset();
+        \Workerman\Worker::reset();
+        \Workerman\Timer::$autoRun = false;
+
+        // Built while nothing pumps: the constructor latches the blocking arm.
+        $waiter = new CooperativeWaiter();
+        $this->assertFalse($waiter->canYield(), 'pre-loop and outside a Fiber: still blocking');
+
+        // The worker starts pumping — the instance must re-detect, not stay stuck.
+        \Workerman\Worker::$globalEvent = new \stdClass();
+
+        $done = false;
+        $fiber = new \Fiber(function () use ($waiter, &$done): void {
+            $this->assertTrue($waiter->canYield(), 'a pre-loop instance must self-heal once the loop pumps');
+            $waiter->wait(1.0);
+            $done = true;
+        });
+        $fiber->start();
+
+        $this->assertCount(1, \Workerman\Timer::$registrations, 'the re-detected Workerman arm must arm the resume timer');
+        $this->assertTrue($fiber->isSuspended(), 'the healed wait must park the Fiber, not sleep the worker');
+        $this->assertFalse($done);
+
+        \Workerman\Timer::runQueued();
+        $this->assertTrue($fiber->isTerminated());
+        $this->assertTrue($done);
+    }
+
+    /**
+     * The same self-heal driven purely through wait() — transports may poll
+     * the socket without ever consulting canYield() first, so the re-detect
+     * belongs in the wait path itself, not only in the query.
+     */
+    #[RunInSeparateProcess]
+    #[PreserveGlobalState(false)]
+    public function test_pre_loop_instance_self_heals_through_wait_alone(): void
+    {
+        require_once self::FIXTURES . 'WorkermanTimerSpy.php';
+        \Workerman\Timer::reset();
+        \Workerman\Worker::reset();
+        \Workerman\Timer::$autoRun = false;
+
+        $waiter = new CooperativeWaiter();
+
+        \Workerman\Worker::$globalEvent = new \stdClass();
+
+        $done = false;
+        $fiber = new \Fiber(function () use ($waiter, &$done): void {
+            $waiter->wait(0.05);
+            $done = true;
+        });
+        $fiber->start();
+
+        $this->assertCount(1, \Workerman\Timer::$registrations, 'wait() alone must re-run loop discovery while the blocking arm is selected');
+        $this->assertTrue($fiber->isSuspended());
+        $this->assertFalse($done);
+
+        \Workerman\Timer::runQueued();
+        $this->assertTrue($fiber->isTerminated());
+        $this->assertTrue($done);
+    }
+
+    /**
+     * phlix-anidb-003 (S-anidb-003): a pumping Workerman loop with no Fiber
+     * at the call site parks the WHOLE worker on every wait — the adverse
+     * posture must be named in the error log exactly once per instance, not
+     * spammed per poll.
+     */
+    #[RunInSeparateProcess]
+    #[PreserveGlobalState(false)]
+    public function test_blocking_wait_inside_a_pumping_loop_is_named_once(): void
+    {
+        require_once self::FIXTURES . 'WorkermanTimerSpy.php';
+        \Workerman\Timer::reset();
+        \Workerman\Worker::$globalEvent = new \stdClass();
+
+        $log = $this->captureErrorLog();
+        $waiter = new CooperativeWaiter();
+        $waiter->wait(0.01);
+        $waiter->wait(0.01);
+        $waiter->wait(0.01);
+        $written = $this->releaseErrorLog($log);
+
+        $this->assertSame(
+            1,
+            substr_count($written, 'AniDB UDP: blocking wait chosen inside a pumping Workerman loop'),
+            'the blocking-in-pumped-loop posture must be named exactly once, not spammed'
+        );
+        $this->assertStringContainsString('no Fiber at the call site', $written, 'the log must name the cause');
+    }
+
+    /**
+     * phlix-anidb-003: the transport's other blocking leg — canYield()
+     * reporting false while the loop pumps makes SocketUdpClient take one
+     * blocking socket_select for the full reply budget. Also named once.
+     */
+    #[RunInSeparateProcess]
+    #[PreserveGlobalState(false)]
+    public function test_canyield_false_inside_a_pumping_loop_is_named_once(): void
+    {
+        require_once self::FIXTURES . 'WorkermanTimerSpy.php';
+        \Workerman\Timer::reset();
+        \Workerman\Worker::$globalEvent = new \stdClass();
+
+        $log = $this->captureErrorLog();
+        $waiter = new CooperativeWaiter();
+        $this->assertFalse($waiter->canYield());
+        $this->assertFalse($waiter->canYield());
+        $this->assertFalse($waiter->canYield());
+        $written = $this->releaseErrorLog($log);
+
+        $this->assertSame(
+            1,
+            substr_count($written, 'AniDB UDP: canYield() false while the Workerman loop pumps'),
+            'the canYield-false-in-pumped-loop posture must be named exactly once, not spammed'
+        );
+    }
+
+    /**
+     * The legitimate degrade stays silent: a plain CLI/test process has no
+     * pumping loop, so a blocking wait there parks nothing but itself and
+     * must not add log noise.
+     */
+    #[RunInSeparateProcess]
+    #[PreserveGlobalState(false)]
+    public function test_plain_cli_blocking_fallback_stays_silent(): void
+    {
+        require_once self::FIXTURES . 'WorkermanTimerSpy.php';
+        \Workerman\Timer::reset();
+        \Workerman\Worker::reset();
+
+        $log = $this->captureErrorLog();
+        $waiter = new CooperativeWaiter();
+        $waiter->wait(0.01);
+        $this->assertFalse($waiter->canYield());
+        $written = $this->releaseErrorLog($log);
+
+        $this->assertSame('', $written, 'no pumping loop means no adverse posture to name');
+    }
+
+    /** @var string|false|null The error_log ini value displaced by {@see captureErrorLog()}. */
+    private string|false|null $previousErrorLog = null;
+
+    /**
+     * Point error_log at a fresh file so an emitted notice is assertable.
+     * PHPUnit 12 re-points error_log at its own capture file after setUp, so
+     * the sink must be set in-test (see
+     * {@see test_refused_workerman_timer_never_parks_the_fiber}).
+     */
+    private function captureErrorLog(): string
+    {
+        $log = (string) tempnam(sys_get_temp_dir(), 'anidb-posture-log');
+        $this->previousErrorLog = ini_set('error_log', $log);
+
+        return $log;
+    }
+
+    /**
+     * Restore the displaced sink and hand back everything the waiter logged.
+     */
+    private function releaseErrorLog(string $log): string
+    {
+        ini_set('error_log', is_string($this->previousErrorLog) ? $this->previousErrorLog : '');
+        $this->previousErrorLog = null;
+        $written = (string) @file_get_contents($log);
+        unlink($log);
+
+        return $written;
+    }
 }

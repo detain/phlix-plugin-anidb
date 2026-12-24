@@ -39,6 +39,20 @@ namespace Phlix\Anidb\Udp;
  * {@see canYield()} reports false so transports pick their blocking-select
  * path rather than polling. A host may inject its own suspend closure.
  *
+ * Two postures are named in the error log, once per instance, never spammed
+ * (phlix-anidb-003, S-anidb-003): a blocking wait chosen while a Workerman
+ * loop pumps this process, and {@see canYield()} answering false in the same
+ * pumped context — the adverse case is a PUMPED LOOP WITHOUT A FIBER at the
+ * call site (a plain host callback), which silently parks the whole worker
+ * on every wait. A plain CLI/test process has no pumping loop and stays
+ * silent.
+ *
+ * Loop discovery is LAZY, not latched at construction (phlix-anidb-004,
+ * S-anidb-003): while the blocking arm is selected, every
+ * {@see canYield()}/{@see wait()} re-runs detection, and a success is
+ * cached — so an instance built pre-loop (DI warm-up, a boot-time provider
+ * handed across fork) self-heals the moment the host loop starts pumping.
+ *
  * @package Phlix\Anidb\Udp
  * @since 0.5.0
  */
@@ -60,17 +74,25 @@ final class CooperativeWaiter implements CooperativeWaiterInterface
     /** @var \Closure(float): void|null Suspends the current Fiber for N seconds. */
     private ?\Closure $suspend;
 
+    /** @var bool One-shot guard: the blocking-wait-in-pumped-loop notice (phlix-anidb-003). */
+    private bool $loggedBlockingWait = false;
+
+    /** @var bool One-shot guard: the canYield()-false-in-pumped-loop notice (phlix-anidb-003). */
+    private bool $loggedCanYieldFalse = false;
+
     /**
      * @param (\Closure(float): void)|null $suspend Host-supplied "suspend the
-     *     current Fiber for N seconds via the event loop" closure. Null
-     *     auto-detects the pumping loop first: Workerman while its event loop
-     *     is initialized, then Revolt when present — never a workerman class
-     *     that is merely installed (S-anidb-11); none found means blocking
-     *     fallback.
+     *     current Fiber for N seconds via the event loop" closure. Null defers
+     *     auto-detection to the first use: Workerman while its event loop is
+     *     initialized, then Revolt when present — never a workerman class that
+     *     is merely installed (S-anidb-11); none found means blocking
+     *     fallback, and while the blocking arm is selected every later
+     *     {@see canYield()}/{@see wait()} re-runs detection (phlix-anidb-004:
+     *     a pre-loop construction must not latch the wrong arm forever).
      */
     public function __construct(?\Closure $suspend = null)
     {
-        $this->suspend = $suspend ?? self::detectSuspend();
+        $this->suspend = $suspend;
     }
 
     /**
@@ -78,7 +100,16 @@ final class CooperativeWaiter implements CooperativeWaiterInterface
      */
     public function canYield(): bool
     {
-        return $this->suspend !== null && \Fiber::getCurrent() !== null;
+        $canYield = $this->resolveSuspend() !== null && \Fiber::getCurrent() !== null;
+
+        if (!$canYield && self::workermanIsPumping()) {
+            $this->logOnce(
+                $this->loggedCanYieldFalse,
+                'AniDB UDP: canYield() false while the Workerman loop pumps — no Fiber at the call site; transports take the one-shot blocking socket_select path and park the whole worker.'
+            );
+        }
+
+        return $canYield;
     }
 
     /**
@@ -91,13 +122,53 @@ final class CooperativeWaiter implements CooperativeWaiterInterface
         }
         $seconds = min($seconds, self::MAX_WAIT_SECONDS);
 
-        if ($this->suspend !== null && \Fiber::getCurrent() !== null) {
-            ($this->suspend)($seconds);
+        $suspend = $this->resolveSuspend();
+        if ($suspend !== null && \Fiber::getCurrent() !== null) {
+            ($suspend)($seconds);
             return;
+        }
+
+        if (self::workermanIsPumping()) {
+            $this->logOnce(
+                $this->loggedBlockingWait,
+                'AniDB UDP: blocking wait chosen inside a pumping Workerman loop — no Fiber at the call site; this parks the worker for the whole wait (up to ' . self::MAX_WAIT_SECONDS . 's per chunk).'
+            );
         }
 
         // No event loop reachable from this call stack: bounded blocking wait.
         usleep((int) ($seconds * 1_000_000));
+    }
+
+    /**
+     * The suspend closure in force right now, re-running loop discovery while
+     * the blocking arm is selected (phlix-anidb-004). A successful detection
+     * is cached in {@see $suspend}; a still-null result leaves the retry open
+     * for the next call, so an instance constructed before the host loop
+     * starts pumping self-heals once it pumps.
+     *
+     * @return (\Closure(float): void)|null
+     */
+    private function resolveSuspend(): ?\Closure
+    {
+        if ($this->suspend === null) {
+            $this->suspend = self::detectSuspend();
+        }
+
+        return $this->suspend;
+    }
+
+    /**
+     * Emit an adverse-posture notice exactly once per instance: the transports
+     * poll the loop posture on every exchange, and a per-call line would be
+     * spam (phlix-anidb-003).
+     */
+    private function logOnce(bool &$flag, string $message): void
+    {
+        if ($flag) {
+            return;
+        }
+        $flag = true;
+        error_log($message);
     }
 
     /**
